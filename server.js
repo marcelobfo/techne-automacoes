@@ -1939,6 +1939,53 @@ boot();
 /* Servidor                                                            */
 /* ================================================================== */
 
+
+const LEGAL_STYLE = `<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#050b1d;color:#e8ecf8;line-height:1.65}
+header{padding:28px 24px;border-bottom:1px solid rgba(255,255,255,.12);background:linear-gradient(120deg,#071331,#0b1e4b)}
+header .brand{font-weight:800;letter-spacing:.18em;font-size:13px;color:#22d3ee}
+header h1{margin:8px 0 0;font-size:30px;color:#fff}
+main{max-width:820px;margin:0 auto;padding:32px 24px 64px}
+h2{color:#fff;margin:32px 0 8px;font-size:20px}p,li{color:#c7cfe6}a{color:#22d3ee}
+.meta{color:#8fa0c4;font-size:14px}footer{max-width:820px;margin:0 auto;padding:0 24px 40px;color:#8fa0c4;font-size:13px;letter-spacing:.14em}
+</style>`;
+function legalPage(title, bodyHtml) {
+  return `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title} — Techne Automações</title>${LEGAL_STYLE}</head><body><header><div class="brand">TECHNE DIGITAL</div><h1>${title}</h1></header><main>${bodyHtml}</main><footer>TECHNE AUTOMAÇÕES · TECHNE DIGITAL</footer></body></html>`;
+}
+const PRIVACY_PAGE = legalPage('Política de Privacidade', `
+<p class="meta"><strong>Última atualização: 15 de dezembro de 2026</strong></p>
+<p>A Techne Automações é uma plataforma da Techne Digital que permite a empresas automatizar o atendimento no Instagram: respostas automáticas a palavras-chave no direct e em comentários, coleta de dados de contato com consentimento e organização dos leads gerados.</p>
+<h2>Quais dados tratamos</h2>
+<ul>
+<li><strong>Dados da conta conectada:</strong> quando uma empresa conecta o Instagram dela à plataforma, recebemos da Meta o identificador e o nome de usuário da conta profissional e um token de acesso, guardado de forma restrita e nunca exibido na interface. Usamos esse token apenas para operar as automações daquela empresa.</li>
+<li><strong>Mensagens e comentários:</strong> recebemos, via webhook da Meta, as mensagens e os comentários dirigidos à conta conectada, para identificar a palavra-chave, executar o fluxo configurado pela empresa e registrar a conversa na caixa de entrada dela.</li>
+<li><strong>Dados informados pelo lead:</strong> durante a conversa automatizada, a pessoa pode informar nome, WhatsApp e e-mail. Esses dados ficam disponíveis apenas para a empresa dona da conta do Instagram que ela contatou.</li>
+<li><strong>Dados de acesso à plataforma:</strong> nome, e-mail e senha (guardada somente como hash) dos usuários cadastrados pela Techne Digital ou pela empresa cliente, além de registros de auditoria (logins, conexões e alterações administrativas).</li>
+</ul>
+<h2>Como usamos os dados</h2>
+<p>Usamos os dados exclusivamente para: executar as automações configuradas pela empresa, responder às pessoas que interagiram com a conta dela, organizar leads e conversas, manter a segurança da plataforma e cumprir obrigações legais. Não vendemos dados pessoais e não usamos as mensagens para publicidade própria nem para treinar modelos de inteligência artificial.</p>
+<h2>Compartilhamento</h2>
+<p>Os dados de cada empresa ficam isolados no espaço dela e só são acessíveis aos usuários autorizados daquela empresa e à administração da Techne Digital. Compartilhamos dados apenas com a Meta (para operar a integração com o Instagram), com provedores de infraestrutura necessários para hospedar a plataforma e quando exigido por lei ou ordem de autoridade competente.</p>
+<h2>Retenção e exclusão</h2>
+<p>Mantemos os dados enquanto a empresa usar a plataforma. Ao encerrar o uso, ou mediante solicitação, excluímos os dados pessoais tratados, ressalvados os que precisarmos manter por obrigação legal. As instruções estão na página de <a href="/exclusao-de-dados">Exclusão de Dados</a>.</p>
+<h2>Direitos do titular</h2>
+<p>Nos termos da LGPD, você pode solicitar acesso, correção, anonimização ou exclusão dos seus dados, bem como informações sobre o tratamento, pelo e-mail <a href="mailto:marcelo@technedigital.com.br">marcelo@technedigital.com.br</a>. Se os dados foram coletados pela conta de uma empresa cliente, encaminharemos o pedido a ela, que é a controladora daqueles dados.</p>
+<h2>Segurança</h2>
+<p>Senhas são guardadas apenas como hash, sessões são assinadas, tokens do Instagram nunca são exibidos e os eventos recebidos da Meta são validados por assinatura criptográfica. O acesso é restrito por empresa (multi-tenant).</p>
+<h2>Alterações</h2>
+<p>Podemos atualizar esta política; a data no topo indica a versão vigente. Mudanças relevantes serão comunicadas aos clientes da plataforma.</p>
+<p><strong>Contato:</strong> <a href="mailto:marcelo@technedigital.com.br">marcelo@technedigital.com.br</a></p>`);
+const DELETION_PAGE = legalPage('Exclusão de Dados', `
+<p>Se você interagiu com uma conta do Instagram que usa a Techne Automações, ou se é cliente da plataforma, pode pedir a exclusão dos seus dados pessoais a qualquer momento:</p>
+<ol>
+<li>Envie um e-mail para <a href="mailto:marcelo@technedigital.com.br">marcelo@technedigital.com.br</a> com o assunto <strong>"Exclusão de dados"</strong>, informando o seu nome de usuário do Instagram e, se souber, a empresa com a qual você interagiu.</li>
+<li>Confirmaremos o recebimento e poderemos pedir uma verificação simples de identidade para evitar exclusões indevidas.</li>
+<li>Excluiremos os dados pessoais associados (mensagens registradas, nome, WhatsApp e e-mail informados e demais registros) e confirmaremos a conclusão pelo mesmo e-mail.</li>
+</ol>
+<p>Empresas clientes que encerram o uso da plataforma também podem solicitar, pelo mesmo e-mail, a exclusão completa do espaço delas, incluindo a desconexão da conta do Instagram e a remoção do token de acesso guardado.</p>
+<p>Você também pode revogar o acesso do aplicativo diretamente no Instagram, em <strong>Configurações → Apps e sites</strong>, o que interrompe imediatamente as automações daquela conta.</p>
+<p>Veja também a nossa <a href="/privacidade">Política de Privacidade</a>.</p>`);
+
 loadDb();
 
 const server = http.createServer(async (req, res) => {
@@ -1952,6 +1999,14 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/webhook/instagram') return await handleWebhook(req, res, url);
     if (url.pathname === '/auth/instagram/connect') return handleInstagramConnect(req, res, url);
     if (url.pathname === '/auth/instagram/callback') return await handleInstagramCallback(req, res, url);
+    if (url.pathname === '/privacidade' || url.pathname === '/privacidade/') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(PRIVACY_PAGE);
+    }
+    if (url.pathname === '/exclusao-de-dados' || url.pathname === '/exclusao-de-dados/') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(DELETION_PAGE);
+    }
     if (url.pathname.startsWith('/api/')) return await handleApi(req, res, url);
     if (url.pathname === '/' || url.pathname === '/index.html') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
