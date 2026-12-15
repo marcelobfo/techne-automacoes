@@ -1,0 +1,34 @@
+name: Build e deploy
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository }}:latest
+            ghcr.io/${{ github.repository }}:${{ github.sha }}
+      - name: Avisar o Easypanel para atualizar
+        if: ${{ vars.EASYPANEL_WEBHOOK_ENABLED == 'true' }}
+        env:
+          WEBHOOK_URL: ${{ secrets.EASYPANEL_DEPLOY_WEBHOOK }}
+        run: |
+          test -n "$WEBHOOK_URL"
+          curl --fail --silent --show-error -X POST "$WEBHOOK_URL"
