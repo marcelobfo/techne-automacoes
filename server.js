@@ -35,7 +35,11 @@ const META_VERIFY_TOKEN = process.env.META_VERIFY_TOKEN || '';
 const META_APP_ID = process.env.META_APP_ID || '';
 const META_APP_SECRET = process.env.META_APP_SECRET || '';
 const META_REDIRECT_URI = process.env.META_REDIRECT_URI || '';
-const GRAPH_API_VERSION = process.env.GRAPH_API_VERSION || 'v21.0';
+const META_CONFIG_ID = process.env.META_CONFIG_ID || '';
+const GRAPH_API_VERSION = process.env.GRAPH_API_VERSION || 'v27.0';
+// Base da Graph API; o override existe só para testes locais com mock.
+const META_GRAPH_BASE = (process.env.META_GRAPH_BASE || 'https://graph.facebook.com').replace(/\/$/, '');
+const WEBHOOK_FIELDS = 'messages,messaging_postbacks,comments';
 const SESSION_TTL_MS = 7 * 24 * 3600 * 1000;
 const LOGIN_MAX_ATTEMPTS = Number(process.env.LOGIN_MAX_ATTEMPTS || 5);
 const LOGIN_LOCK_MS = Number(process.env.LOGIN_LOCK_MS || 15 * 60 * 1000);
@@ -82,7 +86,20 @@ function starterCampaigns(workspaceId, brand) {
 }
 
 function emptyInstagram() {
-  return { status: 'disconnected', accountId: '', username: '', accessToken: '', method: '', connectedAt: null };
+  return {
+    status: 'disconnected', accountId: '', username: '', accessToken: '', method: '',
+    connectedAt: null, availableAccounts: [],
+    webhookSubscription: { status: 'unknown', fields: '', checkedAt: null, detail: '' },
+  };
+}
+function normalizeInstagram(ig) {
+  const base = emptyInstagram();
+  if (!ig || typeof ig !== 'object') return base;
+  return {
+    ...base, ...ig,
+    availableAccounts: Array.isArray(ig.availableAccounts) ? ig.availableAccounts : [],
+    webhookSubscription: { ...base.webhookSubscription, ...(ig.webhookSubscription || {}) },
+  };
 }
 
 function seedDb() {
@@ -241,6 +258,8 @@ function publicWorkspace(ws) {
       status: ig.status, accountId: ig.accountId, username: ig.username,
       method: ig.method, connectedAt: ig.connectedAt,
       hasToken: Boolean(ig.accessToken),
+      availableAccounts: (ig.availableAccounts || []).map((a) => ({ id: String(a.id), username: a.username || '' })),
+      webhookSubscription: ig.webhookSubscription || { status: 'unknown', fields: '', checkedAt: null, detail: '' },
     },
     counters: {
       campaigns: db.campaigns.filter((c) => c.workspaceId === ws.id).length,
@@ -452,59 +471,175 @@ function handleUserMessage(workspace, { userId, username, channel, triggerType, 
 /* 6. Instagram/Meta: OAuth, envio e webhook roteado por workspace     */
 /* ================================================================== */
 
-function instagramOAuthUrl(workspace, user) {
-  if (!META_APP_ID || !META_REDIRECT_URI) return null;
-  const state = signPayload({
-    purpose: 'instagram_oauth', workspaceId: workspace.id, userId: user.id,
-    nonce: crypto.randomBytes(8).toString('hex'), exp: Date.now() + 10 * 60 * 1000,
-  });
-  const params = new URLSearchParams({
-    client_id: META_APP_ID,
-    redirect_uri: META_REDIRECT_URI,
-    response_type: 'code',
-    scope: 'instagram_business_basic,instagram_business_manage_messages',
-    state,
-  });
-  return `https://www.instagram.com/oauth/authorize?${params.toString()}`;
+// States de OAuth emitidos e ainda não usados (uso único, 10 minutos).
+const pendingOAuthStates = new Map();
+function pruneOAuthStates() {
+  const t = Date.now();
+  for (const [nonce, exp] of pendingOAuthStates) if (exp <= t) pendingOAuthStates.delete(nonce);
 }
-
-/* Troca o code do OAuth por token de longa duração e lê o perfil.
- * O token fica guardado só no workspace e nunca é exibido na interface. */
-async function exchangeInstagramCode(code) {
-  const form = new URLSearchParams({
-    client_id: META_APP_ID, client_secret: META_APP_SECRET,
-    grant_type: 'authorization_code', redirect_uri: META_REDIRECT_URI, code,
-  });
-  const tokenRes = await fetch('https://api.instagram.com/oauth/access_token', {
-    method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: form,
-  });
-  const tokenPayload = await tokenRes.json().catch(() => ({}));
-  if (!tokenRes.ok || !tokenPayload.access_token) {
-    throw new Error('A Meta não aceitou o código de autorização.');
-  }
-  let accessToken = tokenPayload.access_token;
-  const longRes = await fetch(
-    `https://graph.instagram.com/access_token?grant_type=ig_exchange_token&client_secret=${encodeURIComponent(META_APP_SECRET)}&access_token=${encodeURIComponent(accessToken)}`);
-  const longPayload = await longRes.json().catch(() => ({}));
-  if (longRes.ok && longPayload.access_token) accessToken = longPayload.access_token;
-  const meRes = await fetch(
-    `https://graph.instagram.com/${GRAPH_API_VERSION}/me?fields=user_id,username&access_token=${encodeURIComponent(accessToken)}`);
-  const me = await meRes.json().catch(() => ({}));
-  return {
-    accessToken,
-    accountId: String(me.user_id || me.id || tokenPayload.user_id || ''),
-    username: me.username || '',
-  };
+function sessionFingerprint(req) {
+  const match = /(?:^|;\s*)techne_session=([^;]+)/.exec((req && req.headers.cookie) || '');
+  return match ? crypto.createHash('sha256').update(match[1]).digest('hex').slice(0, 24) : '';
+}
+function oauthConfigured() {
+  return Boolean(META_APP_ID && META_CONFIG_ID && META_REDIRECT_URI);
+}
+function metaMissingVars() {
+  const missing = [];
+  if (!META_APP_ID) missing.push('META_APP_ID');
+  if (!META_APP_SECRET) missing.push('META_APP_SECRET');
+  if (!META_CONFIG_ID) missing.push('META_CONFIG_ID');
+  if (!META_REDIRECT_URI) missing.push('META_REDIRECT_URI');
+  if (!META_VERIFY_TOKEN) missing.push('META_VERIFY_TOKEN');
+  return missing;
 }
 
 /*
- * Envia mensagem usando o token DO WORKSPACE dono da conversa.
- * Sem token, registra em modo simulação (sem expor conteúdo sensível
- * além do texto da própria campanha).
+ * Login unificado da Meta: dialog/oauth com config_id da configuração
+ * personalizada (permissões e ativo já definidos nela), sem scope.
+ * O state é assinado, de uso único e ligado a workspace, usuário e sessão.
+ */
+function instagramOAuthUrl(req, workspace, user) {
+  if (!oauthConfigured()) return null;
+  pruneOAuthStates();
+  const nonce = crypto.randomBytes(16).toString('hex');
+  const exp = Date.now() + 10 * 60 * 1000;
+  pendingOAuthStates.set(nonce, exp);
+  const state = signPayload({
+    purpose: 'instagram_oauth', workspaceId: workspace.id, userId: user.id,
+    session: sessionFingerprint(req), nonce, exp,
+  });
+  const params = new URLSearchParams({
+    client_id: META_APP_ID,
+    config_id: META_CONFIG_ID,
+    redirect_uri: META_REDIRECT_URI,
+    response_type: 'code',
+    prompt: 'login',
+    state,
+  });
+  return `https://www.facebook.com/dialog/oauth?${params.toString()}`;
+}
+function consumeOAuthState(state) {
+  pruneOAuthStates();
+  if (!state || !state.nonce || !pendingOAuthStates.has(state.nonce)) return false;
+  pendingOAuthStates.delete(state.nonce);
+  return true;
+}
+
+async function graphFetch(pathWithQuery, { method = 'GET', token = '', body = null, form = null } = {}) {
+  const headers = {};
+  let payload;
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (form) {
+    headers['Content-Type'] = 'application/x-www-form-urlencoded';
+    payload = new URLSearchParams(form).toString();
+  } else if (body !== null) {
+    headers['Content-Type'] = 'application/json';
+    payload = JSON.stringify(body);
+  }
+  const res = await fetch(`${META_GRAPH_BASE}/${GRAPH_API_VERSION}${pathWithQuery}`, {
+    method, headers, body: payload,
+  });
+  const data = await res.json().catch(() => ({}));
+  return { ok: res.ok, status: res.status, data };
+}
+function graphErrorDetail(data, status) {
+  const err = (data && data.error) || {};
+  const parts = [];
+  if (err.code) parts.push(`código ${err.code}`);
+  if (err.message) parts.push(String(err.message).slice(0, 180));
+  return parts.join(': ') || `HTTP ${status}`;
+}
+
+/*
+ * Descobre as contas do Instagram atribuídas ao token (SUAT do login
+ * unificado). Tenta a rota principal e equivalentes documentadas,
+ * registrando no log só a rota e o resultado, nunca o token.
+ */
+async function discoverInstagramAccounts(accessToken) {
+  const attempts = [
+    { route: '/me/assigned_instagram_accounts?fields=id,username',
+      extract: (d) => (d.data || []).map((a) => ({ id: String(a.id || ''), username: a.username || '' })) },
+    { route: '/me/instagram_accounts?fields=id,username',
+      extract: (d) => (d.data || []).map((a) => ({ id: String(a.id || ''), username: a.username || '' })) },
+    { route: '/me/accounts?fields=id,name,instagram_business_account{id,username}',
+      extract: (d) => (d.data || [])
+        .map((p) => p.instagram_business_account)
+        .filter(Boolean)
+        .map((a) => ({ id: String(a.id || ''), username: a.username || '' })) },
+  ];
+  for (const attempt of attempts) {
+    try {
+      const { ok, status, data } = await graphFetch(attempt.route, { token: accessToken });
+      const accounts = ok ? attempt.extract(data).filter((a) => a.id) : [];
+      console.log(`[instagram] descoberta ${attempt.route.split('?')[0]}: HTTP ${status}, ${accounts.length} conta(s)`);
+      if (accounts.length) return accounts;
+    } catch (err) {
+      console.log(`[instagram] descoberta ${attempt.route.split('?')[0]}: falha de rede (${err.message})`);
+    }
+  }
+  return [];
+}
+
+/*
+ * Troca o code do login unificado pelo token de usuário do sistema
+ * (SUAT, sem expiração) e descobre as contas do Instagram dele.
+ * O token fica guardado só no workspace e nunca é exibido nem logado.
+ */
+async function exchangeInstagramCode(code) {
+  const params = new URLSearchParams({
+    client_id: META_APP_ID, client_secret: META_APP_SECRET,
+    redirect_uri: META_REDIRECT_URI, code,
+  });
+  const { ok, status, data } = await graphFetch(`/oauth/access_token?${params.toString()}`);
+  if (!ok || !data.access_token) {
+    console.error('[instagram] troca de code recusada:', graphErrorDetail(data, status));
+    throw new Error('A Meta não aceitou o código de autorização.');
+  }
+  const accessToken = data.access_token;
+  const accounts = await discoverInstagramAccounts(accessToken);
+  return { accessToken, accounts };
+}
+
+/*
+ * Assina a conta conectada nos webhooks do app. Sem isso o webhook pode
+ * estar verificado no painel e mesmo assim não receber eventos da conta.
+ */
+async function subscribeInstagramWebhooks(workspace) {
+  const ig = normalizeInstagram(workspace.instagram);
+  workspace.instagram = ig;
+  if (!ig.accessToken || !ig.accountId) {
+    ig.webhookSubscription = {
+      status: 'error', fields: WEBHOOK_FIELDS, checkedAt: now(),
+      detail: 'Sem conta/token conectado para assinar.',
+    };
+    return ig.webhookSubscription;
+  }
+  try {
+    const { ok, status, data } = await graphFetch(`/${encodeURIComponent(ig.accountId)}/subscribed_apps`, {
+      method: 'POST', token: ig.accessToken, form: { subscribed_fields: WEBHOOK_FIELDS },
+    });
+    ig.webhookSubscription = ok && data.success !== false
+      ? { status: 'ok', fields: WEBHOOK_FIELDS, checkedAt: now(), detail: 'Conta assinada nos campos do webhook.' }
+      : { status: 'error', fields: WEBHOOK_FIELDS, checkedAt: now(), detail: graphErrorDetail(data, status) };
+  } catch (err) {
+    ig.webhookSubscription = {
+      status: 'error', fields: WEBHOOK_FIELDS, checkedAt: now(),
+      detail: `Falha de rede ao assinar: ${err.message}`.slice(0, 220),
+    };
+  }
+  console.log(`[instagram] assinatura de webhook workspace=${workspace.slug}: ${ig.webhookSubscription.status}`);
+  return ig.webhookSubscription;
+}
+
+/*
+ * Envia mensagem usando o token DO WORKSPACE dono da conversa, pelo
+ * host do login unificado. Sem token, registra em modo simulação.
  */
 async function sendInstagramMessage(workspace, recipient, { text, buttons }) {
-  const token = workspace.instagram && workspace.instagram.accessToken;
-  if (!token) {
+  const ig = normalizeInstagram(workspace.instagram);
+  const token = ig.accessToken;
+  if (!token || !ig.accountId) {
     console.log(`[instagram:simulado] workspace=${workspace.slug} ->`, text,
       buttons && buttons.length ? `[botões: ${buttons.join(' | ')}]` : '');
     return { simulated: true };
@@ -515,20 +650,44 @@ async function sendInstagramMessage(workspace, recipient, { text, buttons }) {
       content_type: 'text', title: String(b).slice(0, 20), payload: String(b).slice(0, 1000),
     }));
   }
-  const res = await fetch(`https://graph.instagram.com/${GRAPH_API_VERSION}/me/messages`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-    body: JSON.stringify({ recipient, message }),
-  });
-  const payload = await res.json().catch(() => ({}));
-  if (!res.ok) console.error(`[instagram] erro ao enviar (workspace=${workspace.slug}):`, res.status);
-  return payload;
+  try {
+    const { ok, status, data } = await graphFetch(`/${encodeURIComponent(ig.accountId)}/messages`, {
+      method: 'POST', token, body: { recipient, message },
+    });
+    if (!ok) console.error(`[instagram] erro ao enviar (workspace=${workspace.slug}):`, graphErrorDetail(data, status));
+    return data;
+  } catch (err) {
+    console.error(`[instagram] falha de rede ao enviar (workspace=${workspace.slug}):`, err.message);
+    return { error: { message: err.message } };
+  }
 }
 
 function workspaceByInstagramAccount(accountId) {
   if (!accountId) return null;
   return db.workspaces.find(
     (w) => w.active && w.instagram && String(w.instagram.accountId) === String(accountId)) || null;
+}
+
+function readRawBody(req) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > 1e6) { req.destroy(); return; }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', () => resolve(Buffer.alloc(0)));
+  });
+}
+function validWebhookSignature(req, rawBody) {
+  const header = String(req.headers['x-hub-signature-256'] || '');
+  if (!header.startsWith('sha256=')) return false;
+  const expected = crypto.createHmac('sha256', META_APP_SECRET).update(rawBody).digest('hex');
+  const given = header.slice('sha256='.length).trim().toLowerCase();
+  return given.length === expected.length &&
+    crypto.timingSafeEqual(Buffer.from(given), Buffer.from(expected));
 }
 
 async function handleWebhook(req, res, url) {
@@ -544,7 +703,13 @@ async function handleWebhook(req, res, url) {
     return res.end('Forbidden');
   }
   if (req.method !== 'POST') { res.writeHead(405); return res.end(); }
-  const body = await readBody(req);
+  const rawBody = await readRawBody(req);
+  if (META_APP_SECRET && !validWebhookSignature(req, rawBody)) {
+    console.error('[webhook] assinatura X-Hub-Signature-256 inválida; evento recusado.');
+    return sendJson(res, 403, { ok: false, error: 'Assinatura inválida.' });
+  }
+  let body = {};
+  try { body = rawBody.length ? JSON.parse(rawBody.toString('utf8')) : {}; } catch { body = {}; }
   sendJson(res, 200, { ok: true }); // responde rápido para a Meta
   try {
     for (const entry of body.entry || []) {
@@ -553,8 +718,9 @@ async function handleWebhook(req, res, url) {
         const workspace = workspaceByInstagramAccount(accountId);
         if (!workspace) continue; // conta desconhecida ou workspace desativado
         const senderId = event.sender && event.sender.id;
-        const text = event.message && (event.message.text ||
-          (event.message.quick_reply && event.message.quick_reply.payload));
+        const text = (event.message && (event.message.text ||
+          (event.message.quick_reply && event.message.quick_reply.payload))) ||
+          (event.postback && (event.postback.payload || event.postback.title));
         if (!senderId || !text || (event.message && event.message.is_echo)) continue;
         const { replies } = handleUserMessage(workspace, {
           userId: 'ig:' + senderId, username: '', channel: 'instagram', triggerType: 'direct', text,
@@ -923,8 +1089,13 @@ async function handleApi(req, res, url) {
     if (req.method === 'GET' && !parts[2]) {
       return sendJson(res, 200, {
         workspace: publicWorkspace(workspace),
-        oauthConfigured: Boolean(META_APP_ID && META_REDIRECT_URI),
+        oauthConfigured: oauthConfigured(),
+        metaMissingVars: metaMissingVars(),
+        meta: user.role === 'admin'
+          ? { appId: META_APP_ID || null, configId: META_CONFIG_ID || null, redirectUri: META_REDIRECT_URI || null }
+          : undefined,
         webhookPath: '/webhook/instagram',
+        webhookFields: WEBHOOK_FIELDS,
         verifyTokenConfigured: Boolean(META_VERIFY_TOKEN),
         verifyToken: user.role === 'admin' ? (META_VERIFY_TOKEN || null) : undefined,
       });
@@ -941,11 +1112,46 @@ async function handleApi(req, res, url) {
         (w) => w.id !== workspace.id && w.instagram && String(w.instagram.accountId) === accountId);
       if (conflict) return sendJson(res, 409, { ok: false, error: 'Essa conta do Instagram já está conectada a outro cliente.' });
       workspace.instagram = {
-        status: 'connected', accountId, username, accessToken,
+        ...emptyInstagram(), status: 'connected', accountId, username, accessToken,
         method: 'manual', connectedAt: now(),
       };
+      await subscribeInstagramWebhooks(workspace);
       audit(user, 'instagram.connected_manual',
         `Instagram @${username || accountId} conectado manualmente em "${workspace.name}".`, workspace.id);
+      saveDb();
+      return sendJson(res, 200, { ok: true, workspace: publicWorkspace(workspace) });
+    }
+    if (req.method === 'POST' && parts[2] === 'resubscribe') {
+      const ig = normalizeInstagram(workspace.instagram);
+      if (ig.status !== 'connected' || !ig.accessToken) {
+        return sendJson(res, 400, { ok: false, error: 'Conecte o Instagram antes de assinar o webhook.' });
+      }
+      workspace.instagram = ig;
+      const subscription = await subscribeInstagramWebhooks(workspace);
+      audit(user, 'instagram.webhook_resubscribe',
+        `Assinatura de webhook refeita em "${workspace.name}": ${subscription.status}.`, workspace.id);
+      saveDb();
+      return sendJson(res, 200, { ok: subscription.status === 'ok', workspace: publicWorkspace(workspace) });
+    }
+    if (req.method === 'POST' && parts[2] === 'select') {
+      const body = await readBody(req);
+      const accountId = String(body.accountId || '').trim();
+      const ig = normalizeInstagram(workspace.instagram);
+      const chosen = (ig.availableAccounts || []).find((a) => String(a.id) === accountId);
+      if (!chosen) return sendJson(res, 404, { ok: false, error: 'Conta não está entre as disponíveis neste espaço.' });
+      const conflict = db.workspaces.find(
+        (w) => w.id !== workspace.id && w.instagram && String(w.instagram.accountId) === accountId);
+      if (conflict) return sendJson(res, 409, { ok: false, error: 'Essa conta do Instagram já está conectada a outro cliente.' });
+      const previous = ig.accountId ? { id: ig.accountId, username: ig.username || '' } : null;
+      ig.availableAccounts = ig.availableAccounts.filter((a) => String(a.id) !== accountId);
+      if (previous) ig.availableAccounts.push(previous);
+      ig.accountId = String(chosen.id);
+      ig.username = chosen.username || '';
+      ig.status = 'connected';
+      workspace.instagram = ig;
+      await subscribeInstagramWebhooks(workspace);
+      audit(user, 'instagram.account_selected',
+        `Conta @${ig.username || ig.accountId} selecionada em "${workspace.name}".`, workspace.id);
       saveDb();
       return sendJson(res, 200, { ok: true, workspace: publicWorkspace(workspace) });
     }
@@ -960,8 +1166,13 @@ async function handleApi(req, res, url) {
   if (resource === 'settings' && req.method === 'GET') {
     return sendJson(res, 200, {
       workspace: publicWorkspace(workspace),
-      oauthConfigured: Boolean(META_APP_ID && META_REDIRECT_URI),
+      oauthConfigured: oauthConfigured(),
+      metaMissingVars: metaMissingVars(),
+      meta: user.role === 'admin'
+        ? { appId: META_APP_ID || null, configId: META_CONFIG_ID || null, redirectUri: META_REDIRECT_URI || null }
+        : undefined,
       webhookPath: '/webhook/instagram',
+      webhookFields: WEBHOOK_FIELDS,
       verifyTokenConfigured: Boolean(META_VERIFY_TOKEN),
       graphApiVersion: GRAPH_API_VERSION,
     });
@@ -977,7 +1188,7 @@ function handleInstagramConnect(req, res, url) {
   if (!user) { res.writeHead(302, { Location: '/?login=1' }); return res.end(); }
   const workspace = resolveWorkspace(req, url, user);
   if (!workspace) { res.writeHead(404); return res.end('Workspace não encontrado.'); }
-  const oauthUrl = instagramOAuthUrl(workspace, user);
+  const oauthUrl = instagramOAuthUrl(req, workspace, user);
   if (!oauthUrl) { res.writeHead(302, { Location: '/?instagram=nao-configurado' }); return res.end(); }
   res.writeHead(302, { Location: oauthUrl });
   res.end();
@@ -988,22 +1199,33 @@ async function handleInstagramCallback(req, res, url) {
   const code = url.searchParams.get('code');
   const state = verifySigned(url.searchParams.get('state') || '');
   if (!code || !state || state.purpose !== 'instagram_oauth') return fail('autorizacao-invalida');
+  if (!consumeOAuthState(state)) return fail('autorizacao-expirada-ou-reutilizada');
   const workspace = db.workspaces.find((w) => w.id === state.workspaceId && w.active);
   const user = db.users.find((u) => u.id === state.userId);
-  if (!workspace || !user) return fail('workspace-invalido');
+  const sessionUser = currentUser(req);
+  if (!workspace || !user || !sessionUser || sessionUser.id !== user.id ||
+      (state.session && state.session !== sessionFingerprint(req))) {
+    return fail('workspace-invalido');
+  }
   if (!META_APP_SECRET) return fail('app-secret-nao-configurado');
   try {
     const result = await exchangeInstagramCode(code);
-    if (!result.accountId) return fail('conta-nao-identificada');
+    if (!result.accounts.length) return fail('conta-nao-identificada');
+    const [first, ...rest] = result.accounts;
     const conflict = db.workspaces.find(
-      (w) => w.id !== workspace.id && w.instagram && String(w.instagram.accountId) === result.accountId);
+      (w) => w.id !== workspace.id && w.instagram && String(w.instagram.accountId) === String(first.id));
     if (conflict) return fail('conta-ja-conectada-a-outro-cliente');
     workspace.instagram = {
-      status: 'connected', accountId: result.accountId, username: result.username,
+      ...emptyInstagram(), status: 'connected',
+      accountId: String(first.id), username: first.username || '',
       accessToken: result.accessToken, method: 'oauth', connectedAt: now(),
+      availableAccounts: rest.map((a) => ({ id: String(a.id), username: a.username || '' })),
     };
+    await subscribeInstagramWebhooks(workspace);
     audit(user, 'instagram.connected_oauth',
-      `Instagram @${result.username || result.accountId} conectado via OAuth em "${workspace.name}".`, workspace.id);
+      `Instagram @${first.username || first.id} conectado via login unificado em "${workspace.name}"` +
+      (rest.length ? ` (+${rest.length} conta(s) disponível(is) para seleção)` : '') +
+      `. Webhook: ${workspace.instagram.webhookSubscription.status}.`, workspace.id);
     saveDb();
     res.writeHead(302, { Location: '/?instagram=conectado' });
     res.end();
@@ -1288,7 +1510,7 @@ async function boot(){
   var banner=document.getElementById('banner');
   if(ig==='conectado')banner.innerHTML='<div class="banner ok">Instagram conectado com sucesso. Suas campanhas já podem responder por essa conta.</div>';
   else if(ig==='erro')banner.innerHTML='<div class="banner err">Não foi possível conectar o Instagram ('+esc(params.get('motivo')||'erro')+'). Tente de novo ou use a conexão manual.</div>';
-  else if(ig==='nao-configurado')banner.innerHTML='<div class="banner">A conexão automática ainda não foi configurada no servidor (META_APP_ID/META_REDIRECT_URI). Use a conexão manual por enquanto.</div>';
+  else if(ig==='nao-configurado')banner.innerHTML='<div class="banner">A conexão automática ainda não foi configurada no servidor (META_APP_ID/META_CONFIG_ID/META_REDIRECT_URI). Use a conexão manual por enquanto.</div>';
   else if(state.me.user.mustChangePassword)banner.innerHTML='<div class="banner">Você entrou com uma senha temporária. Troque sua senha em <strong>Minha conta</strong> para manter o acesso seguro.</div>';
   if(ig)history.replaceState(null,'','/');
   renderChrome();
@@ -1560,8 +1782,24 @@ async function viewInstagram(el){
     +(s.oauthConfigured
       ? '<a class="btn" href="'+connectHref+'">⬢ '+(ig.status==='connected'?'Reconectar Instagram':'Conectar Instagram')+'</a>'
       : '<span class="badge neutral">Conexão automática aguardando configuração do app Meta no servidor</span>')
+    +(ig.status==='connected'?'<button class="btn ghost" onclick="resubscribeInstagram()">Reassinar webhook</button>':'')
     +(ig.status==='connected'?'<button class="btn danger" onclick="disconnectInstagram()">Desconectar</button>':'')
-    +'</div></div>'
+    +'</div>'
+    +(ig.status==='connected'
+      ? '<p class="muted" style="line-height:1.6;margin:14px 0 0">Assinatura de webhook da conta: '
+        +((ig.webhookSubscription&&ig.webhookSubscription.status)==='ok'
+          ? '<span class="badge on">● Ativa</span> campos '+esc(ig.webhookSubscription.fields||'')
+          : '<span class="badge off">● '+(ig.webhookSubscription&&ig.webhookSubscription.status==='error'?'Com erro':'Não confirmada')+'</span> '
+            +esc((ig.webhookSubscription&&ig.webhookSubscription.detail)||'Use “Reassinar webhook”.'))
+        +'</p>'
+      : '')
+    +((ig.availableAccounts&&ig.availableAccounts.length)
+      ? '<p class="muted" style="line-height:1.6;margin:14px 0 0">Outras contas autorizadas neste espaço:</p>'
+        +ig.availableAccounts.map(function(a){
+          return '<div style="display:flex;gap:10px;align-items:center;margin-top:8px"><span>@'+esc(a.username||a.id)+'</span>'
+            +'<button class="btn ghost small" data-account-id="'+esc(a.id)+'" onclick="selectInstagramAccount(this.dataset.accountId)">Usar esta conta</button></div>'}).join('')
+      : '')
+    +'</div>'
     +'<div class="row"><div class="card"><h2>Conexão manual (contingência)</h2>'
     +'<p class="muted" style="line-height:1.6">Se o login oficial ainda não estiver liberado, cole o ID da conta profissional e um token de acesso gerado no painel da Meta. Ele é guardado sem exibição e usado só neste espaço.</p>'
     +'<label>ID da conta do Instagram</label><input id="igAccountId" placeholder="ex.: 17841400008460056">'
@@ -1569,12 +1807,14 @@ async function viewInstagram(el){
     +'<label>Token de acesso</label><input id="igToken" type="password" autocomplete="off" placeholder="Cole o token aqui">'
     +'<button class="btn" onclick="connectManual()">Salvar conexão</button></div>'
     +'<div class="card"><h2>Webhook da Meta</h2>'
-    +'<p class="muted" style="line-height:1.6">No app da Meta, cadastre esta URL e assine os campos <strong>messages</strong> e <strong>comments</strong>. Os eventos são roteados automaticamente para o cliente dono da conta.</p>'
+    +'<p class="muted" style="line-height:1.6">No app da Meta, cadastre esta URL e assine os campos <strong>messages</strong>, <strong>messaging_postbacks</strong> e <strong>comments</strong>. Os eventos são roteados automaticamente para o cliente dono da conta, e cada conta conectada é assinada nos webhooks pela plataforma.</p>'
+    +(s.meta?'<p class="muted" style="line-height:1.6">App Meta: <code>'+esc(s.meta.appId||'não configurado')+'</code> · Configuração de login: <code>'+esc(s.meta.configId||'não configurada')+'</code><br>Redirect URI: <code>'+esc(s.meta.redirectUri||'não configurada')+'</code></p>':'')
+    +((s.metaMissingVars&&s.metaMissingVars.length)?'<p class="muted">Variáveis faltando no servidor: <span class="warn">'+esc(s.metaMissingVars.join(', '))+'</span></p>':'')
     +'<label>URL do webhook</label><p><code>'+esc(webhookUrl)+'</code></p>'
     +(s.verifyToken
       ? '<label>Verify token</label><p><code>'+esc(s.verifyToken)+'</code></p>'
       : '<p class="muted">Verify token: '+(s.verifyTokenConfigured?'configurado no servidor.':'<span class="warn">META_VERIFY_TOKEN não definido no servidor.</span>')+'</p>')
-    +'<p class="muted" style="line-height:1.6">Permissões necessárias: <code>instagram_business_basic</code> e <code>instagram_business_manage_messages</code>, com revisão do app pela Meta.</p>'
+    +'<p class="muted" style="line-height:1.6">Login unificado da Meta com a configuração personalizada do app. Permissões: <code>instagram_basic</code>, <code>instagram_manage_messages</code> e <code>instagram_manage_comments</code>.</p>'
     +'</div></div>';
 }
 async function connectManual(){
@@ -1584,6 +1824,19 @@ async function connectManual(){
       username:document.getElementById('igUsername').value,
       accessToken:document.getElementById('igToken').value})});
     toast('Instagram conectado neste espaço.');render();
+  }catch(e){toast(e.message)}
+}
+async function resubscribeInstagram(){
+  try{
+    var d=await api(scoped('/api/instagram/resubscribe'),{method:'POST',body:'{}'});
+    toast(d.ok?'Webhook assinado para esta conta.':'A Meta recusou a assinatura; veja o status na tela.');
+    render();
+  }catch(e){toast(e.message)}
+}
+async function selectInstagramAccount(accountId){
+  try{
+    await api(scoped('/api/instagram/select'),{method:'POST',body:JSON.stringify({accountId:accountId})});
+    toast('Conta do Instagram selecionada neste espaço.');render();
   }catch(e){toast(e.message)}
 }
 async function disconnectInstagram(){
@@ -1718,5 +1971,5 @@ server.listen(PORT, () => {
     console.log('Aviso: ADMIN_EMAIL/ADMIN_PASSWORD não definidos; nenhum administrador será criado e o login ficará indisponível.');
   }
   if (!SESSION_SECRET) console.log('Aviso: SESSION_SECRET não definido; usando segredo derivado. Defina um valor longo e aleatório em produção.');
-  if (!META_APP_ID || !META_REDIRECT_URI) console.log('Aviso: OAuth do Instagram não configurado (META_APP_ID/META_REDIRECT_URI); conexão manual disponível.');
+  if (!oauthConfigured()) console.log('Aviso: login unificado do Instagram não configurado (META_APP_ID/META_CONFIG_ID/META_REDIRECT_URI); conexão manual disponível.');
 });
