@@ -148,3 +148,5 @@ com `DATA_DIR=/app/data`, domínio `automacoes.technedigital.com.br` e o host cr
 proxy apontando para a máquina do Easypanel na 443.
 
 <!-- deploy automático ativo -->
+
+<!-- redeploy automático confirmado -->
