@@ -21,12 +21,18 @@ Techne enxerga e gerencia todos os clientes; cada cliente só vê os dados do pr
   botões de resposta rápida, coleta de nome/WhatsApp/e-mail com validação, tags e mensagem
   final com link. Campanhas de exemplo: `AGENTE` no direct e `EU QUERO` em comentário.
 - **Simulador de conversa** dentro de cada workspace, para testar fluxos sem o Instagram.
-- **Conexão Instagram por cliente**: botão "Conectar Instagram" (OAuth oficial da Meta) ou
-  conexão manual de contingência (ID da conta + token). O token fica guardado só no workspace
-  e nunca é exibido na interface.
-- **Webhook roteado**: eventos da Meta são entregues ao workspace dono do ID da conta do
-  Instagram do evento; a resposta usa o token daquele cliente. Comentário respondido com
-  DM (private reply) na primeira mensagem.
+- **Conexão Instagram por cliente**: botão "Conectar Instagram" pelo **login unificado**
+  da Meta (configuração personalizada com token de usuário do sistema, que nunca expira)
+  ou conexão manual de contingência (ID da conta + token). O token fica guardado só no
+  workspace e nunca é exibido na interface. Se a autorização trouxer mais de uma conta,
+  a primeira conecta e as demais ficam disponíveis para seleção na tela de conexão.
+- **Webhook roteado e assinado**: eventos da Meta são entregues ao workspace dono do ID da
+  conta do Instagram do evento; a resposta usa o token daquele cliente. Comentário
+  respondido com DM (private reply) na primeira mensagem. Ao conectar, a plataforma
+  assina a conta nos webhooks (`subscribed_apps`: `messages`, `messaging_postbacks`,
+  `comments`), mostra o status na tela e permite reassinar manualmente. Com
+  `META_APP_SECRET` definido, todo evento é validado pela assinatura
+  `X-Hub-Signature-256` (HMAC-SHA256 do corpo bruto); assinatura inválida retorna 403.
 - **Dashboard** com métricas e gráfico dos últimos 7 dias, caixa de entrada, leads e
   **trilha de auditoria** (logins, cadastros, conexões, ativações) visível só para o admin.
 - **Interface** em português, identidade Techne (azul-marinho profundo, ciano e violeta),
@@ -75,10 +81,12 @@ nenhum administrador é criado e o login fica indisponível (de propósito: nada
 | `ADMIN_NAME` | não | Nome exibido do administrador |
 | `SESSION_SECRET` | sim em produção | Segredo longo e aleatório para assinar sessões e o state do OAuth |
 | `META_VERIFY_TOKEN` | para webhook | Token que você inventa e cola no app da Meta para validar o webhook |
-| `META_APP_ID` | para OAuth | ID do app da Meta (habilita o botão "Conectar Instagram") |
-| `META_APP_SECRET` | para OAuth | Segredo do app da Meta (troca do code por token no callback) |
+| `META_APP_ID` | para OAuth | ID do app da Meta: `2629240114226435` (app "Techne Automações") |
+| `META_APP_SECRET` | para OAuth | Segredo do app da Meta (troca do code por token e validação da assinatura do webhook). Nunca vai para o código nem para o chat: só nas variáveis do Easypanel |
+| `META_CONFIG_ID` | para OAuth | ID da configuração de login personalizada: `1837432410896887` ("Techne Automações Instagram") |
 | `META_REDIRECT_URI` | para OAuth | `https://automacoes.technedigital.com.br/auth/instagram/callback` |
-| `GRAPH_API_VERSION` | não | Versão da Graph API (padrão `v21.0`) |
+| `GRAPH_API_VERSION` | não | Versão da Graph API (padrão `v27.0`) |
+| `META_GRAPH_BASE` | só testes | Override da base da Graph API para mock local; não definir em produção |
 | `LOGIN_MAX_ATTEMPTS` | não | Tentativas de login antes do bloqueio (padrão 5) |
 | `LOGIN_LOCK_MS` | não | Duração do bloqueio de login em ms (padrão 15 min) |
 
@@ -97,30 +105,52 @@ nenhum administrador é criado e o login fica indisponível (de propósito: nada
 
 Pré-requisitos da conta do cliente: Instagram **profissional** (comercial ou criador).
 
-**Caminho oficial (OAuth):** com `META_APP_ID`, `META_APP_SECRET` e `META_REDIRECT_URI`
-configurados no servidor, o cliente (ou o admin dentro do espaço dele) clica em
-**Instagram → Conectar Instagram**, autoriza na tela da Meta e volta conectado.
-Escopos pedidos: `instagram_business_basic` e `instagram_business_manage_messages`.
+O app da Meta já existe e está configurado (IDs não são segredo):
+
+- App **Techne Automações**, App ID `2629240114226435`, tipo Business, portfólio
+  Techne Negócios Digitais conectado, modo de desenvolvimento.
+- Configuração de login personalizada **Techne Automações Instagram**,
+  `config_id` `1837432410896887`, token de usuário do sistema (SUAT) que nunca expira,
+  ativo somente Contas do Instagram, permissões `instagram_basic`,
+  `instagram_manage_messages` e `instagram_manage_comments`.
+- Redirect URI cadastrada:
+  `https://automacoes.technedigital.com.br/auth/instagram/callback`.
+- Webhook cadastrado e verificado:
+  `https://automacoes.technedigital.com.br/webhook/instagram`, campos `messages`,
+  `messaging_postbacks` e `comments`.
+- `@techne.digital` é testador aceito no app.
+
+**Caminho oficial (login unificado):** com `META_APP_ID`, `META_APP_SECRET`,
+`META_CONFIG_ID` e `META_REDIRECT_URI` no servidor, o cliente (ou o admin dentro do
+espaço dele) clica em **Instagram → Conectar Instagram**. A plataforma monta o
+`dialog/oauth` da Meta com `client_id`, `config_id`, `redirect_uri`,
+`response_type=code`, `prompt=login` e um `state` assinado de uso único ligado ao
+workspace e à sessão (sem parâmetro `scope`: as permissões vêm da configuração).
+No callback, o `code` é trocado em `graph.facebook.com/v27.0/oauth/access_token`
+pelo SUAT, as contas são descobertas em `/me/assigned_instagram_accounts` (com rotas
+equivalentes de contingência) e a conta conectada é assinada nos webhooks via
+`/<IG_ID>/subscribed_apps`. O envio de mensagens usa
+`graph.facebook.com/v27.0/<IG_ID>/messages` com o token do workspace.
 
 **Contingência manual:** em **Instagram → Conexão manual**, cole o ID da conta profissional
-e um token de acesso gerado no painel da Meta. O token é guardado sem exibição e usado só
-naquele workspace. Uma mesma conta não pode ser conectada a dois clientes.
+e um token de acesso gerado no painel da Meta. O token é guardado sem exibição, usado só
+naquele workspace, e a assinatura de webhook é tentada do mesmo jeito. Uma mesma conta
+não pode ser conectada a dois clientes (409).
 
 ## Próximos passos na Meta (App Review)
 
-1. Criar o app em developers.facebook.com e adicionar o produto **Instagram**
-   (API do Instagram com login do Instagram).
-2. Configurar a URI de redirecionamento OAuth:
-   `https://automacoes.technedigital.com.br/auth/instagram/callback`.
-3. Cadastrar o webhook `https://automacoes.technedigital.com.br/webhook/instagram` com o
-   `META_VERIFY_TOKEN` e assinar os campos **messages** e **comments**.
-4. Testar com contas de teste/funções do app e gravar o vídeo de demonstração.
-5. Submeter à **revisão do app** pedindo `instagram_business_basic` e
-   `instagram_business_manage_messages`, explicando o caso de uso (automação de atendimento
-   e captura de leads para empresas clientes, com consentimento de cada conta conectada).
-6. Após a aprovação, qualquer cliente conecta a própria conta pelo botão, sem depender de
-   token manual. Tokens de longa duração expiram em ~60 dias: planejar renovação automática
-   (`ig_refresh_token`) e alerta de reconexão no painel.
+1. Testar de verdade com o @techne.digital (testador aceito): conectar pelo botão,
+   mandar `AGENTE` no direct e comentar `EU QUERO`, conferindo resposta, lead e o
+   status "Assinatura de webhook: Ativa" na tela de conexão.
+2. Gravar o vídeo de demonstração do uso (conexão da conta, campanha por palavra-chave,
+   coleta com consentimento, caixa de entrada e leads).
+3. Submeter à **revisão do app** pedindo acesso avançado a `instagram_basic`,
+   `instagram_manage_messages` e `instagram_manage_comments`, com política de
+   privacidade e URL de exclusão de dados publicadas.
+4. Após a aprovação e o app em modo Live, qualquer cliente conecta a própria conta
+   pelo botão. Até lá, só contas com função/testadoras no app conectam.
+5. O SUAT não expira, mas pode ser revogado se o cliente remover o app ou trocar
+   permissões: a tela de conexão mostra o status e o botão de reconectar cobre esse caso.
 
 Respeite as políticas da Meta: responder dentro da janela de atendimento, nada de spam,
 opt-out respeitado e mensagens só para quem interagiu com a conta.
@@ -133,8 +163,9 @@ opt-out respeitado e mensagens só para quem interagiu com a conta.
   `conversations` e `audit`, sempre com `workspace_id` e índices por ele.
 - Fluxo linear: botões registram o interesse, mas ainda não ramificam para caminhos
   diferentes (próxima evolução do editor: ramificações e condições).
-- Assinatura HMAC do webhook (`X-Hub-Signature-256`) ainda não é verificada; adicionar
-  quando o app Meta existir, usando `META_APP_SECRET`.
+- A descoberta de contas do login unificado tenta `/me/assigned_instagram_accounts` e
+  rotas equivalentes; qual delas responde para o SUAT deste app só o teste real confirma
+  (o log registra a rota tentada e quantas contas vieram, sem token).
 - Sem sequência de follow-up fora da janela de 24h (exige tags de mensagem aprovadas).
 - Backup: copie o `db.json` do volume periodicamente; ele contém hashes de senha e tokens
   de Instagram dos clientes, então trate como arquivo sensível.
