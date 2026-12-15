@@ -146,3 +146,5 @@ chamando o webhook do Easypanel (fluxo já validado em `teste.technedigital.com.
 No Easypanel: serviço com a imagem, `PORT=3000`, variáveis acima, volume em `/app/data`
 com `DATA_DIR=/app/data`, domínio `automacoes.technedigital.com.br` e o host criado no
 proxy apontando para a máquina do Easypanel na 443.
+
+<!-- deploy automático ativo -->
