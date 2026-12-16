@@ -711,11 +711,13 @@ async function handleWebhook(req, res, url) {
   let body = {};
   try { body = rawBody.length ? JSON.parse(rawBody.toString('utf8')) : {}; } catch { body = {}; }
   sendJson(res, 200, { ok: true }); // responde rápido para a Meta
+  console.log(`[webhook] evento recebido: object=${body.object || '?'} entries=${(body.entry || []).length}`);
   try {
     for (const entry of body.entry || []) {
       for (const event of entry.messaging || []) {
         const accountId = entry.id || (event.recipient && event.recipient.id);
         const workspace = workspaceByInstagramAccount(accountId);
+        console.log(`[webhook] direct entry=${entry.id || '?'} workspace=${workspace ? workspace.slug : 'NAO-ENCONTRADO'}`);
         if (!workspace) continue; // conta desconhecida ou workspace desativado
         const senderId = event.sender && event.sender.id;
         const text = (event.message && (event.message.text ||
@@ -725,11 +727,16 @@ async function handleWebhook(req, res, url) {
         const { replies } = handleUserMessage(workspace, {
           userId: 'ig:' + senderId, username: '', channel: 'instagram', triggerType: 'direct', text,
         });
-        for (const reply of replies) await sendInstagramMessage(workspace, { id: senderId }, reply);
+        console.log(`[webhook] direct processado workspace=${workspace.slug} respostas=${replies.length}`);
+        for (const reply of replies) {
+          const sent = await sendInstagramMessage(workspace, { id: senderId }, reply);
+          console.log(`[webhook] envio direct workspace=${workspace.slug}: ${sent && sent.message_id ? 'ok' : JSON.stringify(sent).slice(0, 160)}`);
+        }
       }
       for (const change of entry.changes || []) {
         if (change.field !== 'comments') continue;
         const workspace = workspaceByInstagramAccount(entry.id);
+        console.log(`[webhook] comentario entry=${entry.id || '?'} workspace=${workspace ? workspace.slug : 'NAO-ENCONTRADO'}`);
         if (!workspace) continue;
         const value = change.value || {};
         const from = value.from || {};
