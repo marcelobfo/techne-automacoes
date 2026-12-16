@@ -2537,13 +2537,13 @@ async function viewSchedules(el){
     var st=SCHEDULE_STATUS[sch.status]||[sch.status,'neutral'];
     var actions='';
     if(sch.status==='agendado'||sch.status==='erro'||sch.status==='cancelado'){
-      actions+='<button class="btn ghost small" onclick="editSchedule(\''+sch.id+'\')">Editar</button> '
-        +'<button class="btn small" onclick="publishScheduleNow(\''+sch.id+'\')">Publicar agora</button> ';
+      actions+='<button class="btn ghost small" onclick="editSchedule(\\''+sch.id+'\\')">Editar</button> '
+        +'<button class="btn small" onclick="publishScheduleNow(\\''+sch.id+'\\')">Publicar agora</button> ';
     }
     if(sch.status==='agendado'||sch.status==='erro')
-      actions+='<button class="btn ghost small" onclick="cancelSchedule(\''+sch.id+'\')">Cancelar</button> ';
+      actions+='<button class="btn ghost small" onclick="cancelSchedule(\\''+sch.id+'\\')">Cancelar</button> ';
     if(sch.status!=='publicando')
-      actions+='<button class="btn danger small" onclick="deleteSchedule(\''+sch.id+'\')">Excluir</button>';
+      actions+='<button class="btn danger small" onclick="deleteSchedule(\\''+sch.id+'\\')">Excluir</button>';
     return '<tr><td><strong>'+esc(SCHEDULE_LABELS[sch.type]||sch.type)+'</strong>'
       +'<div class="muted" style="font-size:13px;max-width:340px">'+esc((sch.caption||'').slice(0,110))+'</div>'
       +'<div style="font-size:12px"><a href="'+esc(sch.mediaUrl)+'" target="_blank" rel="noopener">ver mídia</a></div></td>'
