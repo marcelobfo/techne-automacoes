@@ -39,7 +39,9 @@ const META_CONFIG_ID = process.env.META_CONFIG_ID || '';
 const GRAPH_API_VERSION = process.env.GRAPH_API_VERSION || 'v27.0';
 // Base da Graph API; o override existe só para testes locais com mock.
 const META_GRAPH_BASE = (process.env.META_GRAPH_BASE || 'https://graph.facebook.com').replace(/\/$/, '');
-const WEBHOOK_FIELDS = 'messages,messaging_postbacks,comments,messaging_handover,standby';
+// Campos da assinatura DA CONTA (subscribed_apps). messaging_handover/standby
+// são só do app (painel da Meta); a conta recusa esses campos (erro 100).
+const WEBHOOK_FIELDS = 'messages,messaging_postbacks,comments';
 const SESSION_TTL_MS = 7 * 24 * 3600 * 1000;
 const LOGIN_MAX_ATTEMPTS = Number(process.env.LOGIN_MAX_ATTEMPTS || 5);
 const LOGIN_LOCK_MS = Number(process.env.LOGIN_LOCK_MS || 15 * 60 * 1000);
