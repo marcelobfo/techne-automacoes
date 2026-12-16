@@ -155,6 +155,7 @@ function seedDb() {
     campaigns: starterCampaigns(TECHNE_WORKSPACE_ID, 'Techne Digital'),
     leads: [],
     conversations: [],
+    schedules: [],
     audit: [],
   };
 }
@@ -177,6 +178,7 @@ function loadDb() {
     db = seedDb();
     saveDb();
   }
+  if (!Array.isArray(db.schedules)) db.schedules = [];
   ensureAdminUser();
 }
 function saveDb() {
@@ -927,6 +929,149 @@ async function handleWebhook(req, res, url) {
   }
 }
 
+
+/* ================================================================== */
+/* 6.5 Agendamento de postagens no Instagram                           */
+/* ================================================================== */
+
+const SCHEDULE_TYPES = ['reel', 'post', 'carrossel'];
+const SCHEDULE_POLL_MS = Number(process.env.SCHEDULE_POLL_MS || 5000);
+const SCHEDULE_POLL_MAX = Number(process.env.SCHEDULE_POLL_MAX || 24);
+
+function sanitizeSchedule(input, workspaceId, existing) {
+  const type = SCHEDULE_TYPES.includes(input.type) ? input.type : 'post';
+  const mediaUrl = String(input.mediaUrl || '').trim().slice(0, 1000);
+  let parsed = null;
+  try { parsed = new URL(mediaUrl); } catch { /* inválida */ }
+  if (!parsed || parsed.protocol !== 'https:') {
+    return { error: 'Informe a URL pública da mídia começando com https:// (a Meta baixa o arquivo desse endereço).' };
+  }
+  const when = new Date(input.scheduledAt || '');
+  if (Number.isNaN(when.getTime())) return { error: 'Informe a data e a hora da publicação.' };
+  return {
+    schedule: {
+      id: existing ? existing.id : uid('post'),
+      workspaceId, type, mediaUrl,
+      caption: String(input.caption || '').slice(0, 2200),
+      scheduledAt: when.toISOString(),
+      status: 'agendado',
+      containerId: null, mediaId: null, error: '',
+      publishedAt: null,
+      createdAt: existing ? existing.createdAt : now(),
+      updatedAt: now(),
+    },
+  };
+}
+function publicSchedule(sch) { return { ...sch }; }
+
+/* Mensagem clara para os erros mais comuns de publicação. */
+function publishErrorMessage(data, status) {
+  const err = (data && data.error) || {};
+  const msg = String(err.message || '');
+  if (err.code === 10 || /permission|instagram_content_publish/i.test(msg)) {
+    return 'A Meta recusou por falta de permissão de publicação (instagram_content_publish). ' +
+      'Essa permissão precisa ser aprovada no App Review e a conta reconectada depois. Detalhe: ' +
+      graphErrorDetail(data, status);
+  }
+  if (err.code === 190) {
+    return 'O token da conta conectada expirou ou foi revogado. Reconecte o Instagram e tente de novo. Detalhe: ' +
+      graphErrorDetail(data, status);
+  }
+  return 'A Meta recusou a publicação (' + graphErrorDetail(data, status) + '). ' +
+    'Confira se a mídia está em URL pública, no formato aceito pelo Instagram.';
+}
+
+/*
+ * Publica um agendamento via Graph API: cria o container, aguarda ficar
+ * pronto (polling com limite) e publica. Marca "publicando" ANTES para o
+ * scheduler nunca duplicar. Erro fica guardado no próprio agendamento.
+ */
+async function publishSchedule(schedule, actor) {
+  const workspace = db.workspaces.find((w) => w.id === schedule.workspaceId);
+  const fail = (message) => {
+    schedule.status = 'erro';
+    schedule.error = String(message).slice(0, 600);
+    schedule.updatedAt = now();
+    audit(actor || null, 'schedule.publish_failed',
+      `Falha ao publicar agendamento em "${workspace ? workspace.name : '?'}": ${schedule.error}`,
+      schedule.workspaceId);
+    saveDb();
+    console.log(`[agendamentos] erro workspace=${workspace ? workspace.slug : '?'} id=${schedule.id}`);
+    return schedule;
+  };
+  if (!workspace || !workspace.active) return fail('Espaço do cliente desativado ou não encontrado.');
+  const ig = normalizeInstagram(workspace.instagram);
+  if (ig.status !== 'connected' || !ig.accountId || !ig.accessToken) {
+    return fail('Instagram não conectado neste espaço. Conecte a conta antes de publicar.');
+  }
+  schedule.status = 'publicando';
+  schedule.error = '';
+  schedule.updatedAt = now();
+  saveDb();
+  console.log(`[agendamentos] publicando workspace=${workspace.slug} tipo=${schedule.type} id=${schedule.id}`);
+  try {
+    const form = schedule.type === 'reel'
+      ? { media_type: 'REELS', video_url: schedule.mediaUrl, caption: schedule.caption, share_to_feed: 'true' }
+      : { image_url: schedule.mediaUrl, caption: schedule.caption };
+    const created = await graphFetch(`/${encodeURIComponent(ig.accountId)}/media`, {
+      method: 'POST', token: ig.accessToken, form,
+    });
+    if (!created.ok || !created.data.id) return fail(publishErrorMessage(created.data, created.status));
+    schedule.containerId = String(created.data.id);
+    schedule.updatedAt = now();
+    saveDb();
+    let ready = false;
+    for (let i = 0; i < SCHEDULE_POLL_MAX; i++) {
+      const st = await graphFetch(
+        `/${encodeURIComponent(schedule.containerId)}?fields=status_code`, { token: ig.accessToken });
+      const code = st.data && st.data.status_code;
+      if (code === 'FINISHED') { ready = true; break; }
+      if (code === 'ERROR' || code === 'EXPIRED') {
+        return fail('A Meta não conseguiu processar a mídia (status ' + code + '). ' +
+          'Confira formato, tamanho e se a URL é pública.');
+      }
+      if (i < SCHEDULE_POLL_MAX - 1) await new Promise((r) => setTimeout(r, SCHEDULE_POLL_MS));
+    }
+    if (!ready) return fail('A mídia demorou demais para processar na Meta. Tente publicar de novo em alguns minutos.');
+    const published = await graphFetch(`/${encodeURIComponent(ig.accountId)}/media_publish`, {
+      method: 'POST', token: ig.accessToken, form: { creation_id: schedule.containerId },
+    });
+    if (!published.ok || !published.data.id) return fail(publishErrorMessage(published.data, published.status));
+    schedule.status = 'publicado';
+    schedule.mediaId = String(published.data.id);
+    schedule.publishedAt = now();
+    schedule.error = '';
+    schedule.updatedAt = now();
+    audit(actor || null, 'schedule.published',
+      `Postagem (${schedule.type}) publicada em "${workspace.name}".`, schedule.workspaceId);
+    saveDb();
+    console.log(`[agendamentos] publicado workspace=${workspace.slug} id=${schedule.id}`);
+    return schedule;
+  } catch (err) {
+    return fail('Falha de rede ao falar com a Meta. Tente de novo em instantes.');
+  }
+}
+
+/* Scheduler: a cada 60s publica os vencidos; roda também na subida. */
+let schedulerRunning = false;
+async function runScheduler() {
+  if (schedulerRunning) return;
+  schedulerRunning = true;
+  try {
+    const due = db.schedules
+      .filter((sch) => sch.status === 'agendado' && new Date(sch.scheduledAt).getTime() <= Date.now())
+      .sort((a, b) => a.scheduledAt.localeCompare(b.scheduledAt));
+    for (const sch of due) {
+      if (sch.status !== 'agendado') continue; // já tratado em paralelo
+      await publishSchedule(sch, null);
+    }
+  } catch (err) {
+    console.error('[agendamentos] erro no scheduler:', err.message);
+  } finally {
+    schedulerRunning = false;
+  }
+}
+
 /* ================================================================== */
 /* 7. Rotas da API                                                     */
 /* ================================================================== */
@@ -1386,6 +1531,74 @@ async function handleApi(req, res, url) {
     }
   }
 
+  /* ---------- agendamentos de postagem ---------- */
+  if (resource === 'schedules') {
+    if (req.method === 'GET' && !parts[2]) {
+      const list = db.schedules
+        .filter((sch) => sch.workspaceId === workspace.id)
+        .sort((a, b) => a.scheduledAt.localeCompare(b.scheduledAt))
+        .map(publicSchedule);
+      const ig = normalizeInstagram(workspace.instagram);
+      return sendJson(res, 200, {
+        schedules: list,
+        instagramConnected: ig.status === 'connected' && Boolean(ig.accountId),
+        instagramUsername: ig.username || '',
+      });
+    }
+    if (req.method === 'POST' && !parts[2]) {
+      const { schedule, error } = sanitizeSchedule(await readBody(req), workspace.id);
+      if (error) return sendJson(res, 400, { ok: false, error });
+      db.schedules.unshift(schedule);
+      audit(user, 'schedule.created',
+        `Agendamento (${schedule.type}) criado em "${workspace.name}" para ${schedule.scheduledAt}.`, workspace.id);
+      saveDb();
+      return sendJson(res, 201, { schedule: publicSchedule(schedule) });
+    }
+    const schedule = db.schedules.find((sch) => sch.id === parts[2]);
+    if (!inScope(schedule, workspace)) return sendJson(res, 404, { ok: false, error: 'Agendamento não encontrado.' });
+    if (req.method === 'GET' && !parts[3]) return sendJson(res, 200, { schedule: publicSchedule(schedule) });
+    if (req.method === 'PUT' && !parts[3]) {
+      if (schedule.status === 'publicando' || schedule.status === 'publicado') {
+        return sendJson(res, 409, { ok: false, error: 'Este agendamento já foi publicado ou está publicando e não pode ser editado.' });
+      }
+      const { schedule: updated, error } = sanitizeSchedule(await readBody(req), workspace.id, schedule);
+      if (error) return sendJson(res, 400, { ok: false, error });
+      db.schedules[db.schedules.indexOf(schedule)] = updated;
+      audit(user, 'schedule.updated', `Agendamento (${updated.type}) editado em "${workspace.name}".`, workspace.id);
+      saveDb();
+      return sendJson(res, 200, { schedule: publicSchedule(updated) });
+    }
+    if (req.method === 'DELETE' && !parts[3]) {
+      if (schedule.status === 'publicando') {
+        return sendJson(res, 409, { ok: false, error: 'Publicação em andamento; aguarde concluir para excluir.' });
+      }
+      db.schedules = db.schedules.filter((sch) => sch.id !== schedule.id);
+      audit(user, 'schedule.deleted', `Agendamento (${schedule.type}) excluído em "${workspace.name}".`, workspace.id);
+      saveDb();
+      return sendJson(res, 200, { ok: true });
+    }
+    if (req.method === 'POST' && parts[3] === 'cancel') {
+      if (schedule.status !== 'agendado' && schedule.status !== 'erro') {
+        return sendJson(res, 409, { ok: false, error: 'Só dá para cancelar agendamento pendente ou com erro.' });
+      }
+      schedule.status = 'cancelado';
+      schedule.updatedAt = now();
+      audit(user, 'schedule.cancelled', `Agendamento (${schedule.type}) cancelado em "${workspace.name}".`, workspace.id);
+      saveDb();
+      return sendJson(res, 200, { schedule: publicSchedule(schedule) });
+    }
+    if (req.method === 'POST' && parts[3] === 'publish-now') {
+      if (schedule.status === 'publicando' || schedule.status === 'publicado') {
+        return sendJson(res, 409, { ok: false, error: 'Este agendamento já foi publicado ou está publicando.' });
+      }
+      const result = await publishSchedule(schedule, user);
+      return sendJson(res, result.status === 'publicado' ? 200 : 502,
+        { ok: result.status === 'publicado', schedule: publicSchedule(result),
+          error: result.status === 'publicado' ? undefined : result.error });
+    }
+    return sendJson(res, 404, { ok: false, error: 'Rota não encontrada.' });
+  }
+
   /* ---------- integrações do workspace ---------- */
   if (resource === 'integrations') {
     if (req.method === 'GET' && !parts[2]) {
@@ -1706,6 +1919,62 @@ const PAGE = `<!doctype html>
   .login-card .btn{width:100%;padding:13px}
   .signature{letter-spacing:.26em;font-size:9.5px;color:var(--muted);font-weight:700;margin-top:24px;text-align:center}
 
+
+  /* ---------- home / login: demonstração animada ---------- */
+  .login-hero{justify-content:flex-start;gap:6px}
+  .demo{display:grid;grid-template-columns:300px 1fr;gap:26px;align-items:center;margin:26px 0 8px;max-width:760px}
+  .demo-phone{background:#fff;color:var(--text);border-radius:26px;padding:16px 14px 18px;
+    box-shadow:0 18px 44px rgba(0,0,0,.35);border:1px solid rgba(255,255,255,.2)}
+  .demo-head{display:flex;align-items:center;gap:9px;padding-bottom:11px;border-bottom:1px solid var(--line);margin-bottom:12px}
+  .demo-head .avatar{width:30px;height:30px;font-size:12px}
+  .demo-head b{font-size:13.5px;color:var(--ink);display:block;line-height:1.2}
+  .demo-head span{font-size:11.5px;color:var(--muted)}
+  .demo-msgs{display:flex;flex-direction:column;gap:8px;min-height:252px}
+  .demo-step{opacity:0;transform:translateY(8px);animation:demoCycle 16s ease infinite}
+  .demo-step:nth-child(1){animation-delay:.4s}
+  .demo-step:nth-child(2){animation-delay:2.6s}
+  .demo-step:nth-child(3){animation-delay:4.6s}
+  .demo-step:nth-child(4){animation-delay:6.8s}
+  .demo-step:nth-child(5){animation-delay:9s}
+  .demo-step:nth-child(6){animation-delay:11.2s}
+  @keyframes demoCycle{
+    0%{opacity:0;transform:translateY(8px)}
+    4%{opacity:1;transform:none}
+    88%{opacity:1;transform:none}
+    96%,100%{opacity:0;transform:translateY(-4px)}
+  }
+  .demo-comment{align-self:flex-start;background:#fff7ed;border:1px solid #fed7aa;color:#7c2d12;
+    border-radius:13px;padding:8px 12px;font-size:13px;line-height:1.45}
+  .demo-comment small{display:block;color:#9a3412;font-weight:700;font-size:11px;margin-bottom:2px}
+  .demo-bot{align-self:flex-start;background:#eef2f6;border-radius:15px;border-bottom-left-radius:5px;
+    padding:9px 13px;font-size:13.5px;line-height:1.5;max-width:92%}
+  .demo-user{align-self:flex-end;background:var(--accent);color:#fff;border-radius:15px;
+    border-bottom-right-radius:5px;padding:9px 13px;font-size:13.5px;line-height:1.5;max-width:88%}
+  .demo-quick{display:flex;gap:7px;flex-wrap:wrap}
+  .demo-quick span{border:1px solid var(--accent);color:var(--accent-dark);border-radius:999px;
+    padding:5px 11px;font-size:12.5px;font-weight:700;background:#fff}
+  .demo-note{align-self:stretch;background:#f0fdf4;border:1px solid #bbf7d0;color:#166534;
+    border-radius:12px;padding:9px 12px;font-size:12.5px;font-weight:700;line-height:1.45}
+  .demo-legend{display:grid;gap:13px}
+  .demo-legend div{display:flex;gap:11px;align-items:flex-start}
+  .demo-legend .n{flex:none;width:24px;height:24px;border-radius:50%;background:rgba(255,255,255,.12);
+    color:#fff;font-size:12px;font-weight:800;display:grid;place-items:center;margin-top:1px}
+  .demo-legend b{display:block;color:#fff;font-size:14.5px}
+  .demo-legend span{color:#aebdd2;font-size:13.5px;line-height:1.5}
+  .examples{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:22px 0 6px;max-width:900px}
+  .example{background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.13);
+    border-radius:13px;padding:15px 16px}
+  .example b{display:block;color:#fff;margin-bottom:5px;font-size:14.5px}
+  .example p{color:#aebdd2;font-size:13.5px;line-height:1.55;margin:0}
+  .features{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0 4px;max-width:900px}
+  .features span{border:1px solid rgba(255,255,255,.2);color:#dbe4f0;border-radius:999px;
+    padding:6px 13px;font-size:13px;font-weight:600}
+  .login-links{margin-top:18px;text-align:center;font-size:13px;color:var(--muted)}
+  .login-links a{color:var(--accent-dark);font-weight:600;text-decoration:none}
+  .login-links a:hover{text-decoration:underline}
+  @media (prefers-reduced-motion:reduce){
+    .demo-step{animation:none;opacity:1;transform:none}
+  }
   @media (max-width:900px){
     .shell{grid-template-columns:1fr}
     .sidebar{position:sticky;top:0;height:auto;flex-direction:row;align-items:center;
@@ -1737,9 +2006,12 @@ const PAGE = `<!doctype html>
     .chat{min-height:70vh;border-radius:14px;padding:14px}
     #toast{left:16px;right:16px;bottom:84px;max-width:none;text-align:center}
     #login{grid-template-columns:1fr}
-    .login-hero{padding:34px 24px 26px}
-    .login-hero h1{font-size:32px}
+    .login-hero{padding:30px 20px 26px}
+    .login-hero h1{font-size:30px}
     .login-points{display:none}
+    .demo{grid-template-columns:1fr;gap:18px;margin-top:20px}
+    .demo-phone{max-width:330px;width:100%;margin:0 auto}
+    .examples{grid-template-columns:1fr}
     .login-side{padding:22px 16px 40px;place-items:start center}
     .login-card{padding:26px 22px}
   }
@@ -1754,12 +2026,40 @@ const PAGE = `<!doctype html>
 <div id="login" class="hidden">
   <section class="login-hero">
     <div class="brand"><div class="logo">TECHNE <span>AUTOMAÇÕES</span></div><small>TECHNE DIGITAL</small></div>
-    <h1>Seu Instagram vendendo <span class="grad">enquanto você dorme.</span></h1>
-    <p>Campanhas por palavra-chave, respostas automáticas no direct e nos comentários, captura de leads e caixa de entrada — tudo em um painel só, para a sua empresa e para os seus clientes.</p>
-    <div class="login-points">
-      <div class="login-point"><div>⚡</div><div><b>Resposta em segundos</b><span>Comentário ou direct com a palavra-chave vira conversa automática na hora.</span></div></div>
-      <div class="login-point"><div>🎯</div><div><b>Leads organizados</b><span>Nome, WhatsApp e e-mail coletados no fluxo, com tags e origem da campanha.</span></div></div>
-      <div class="login-point"><div>🔒</div><div><b>Cada cliente no seu espaço</b><span>Contas separadas, login próprio e Instagram conectado por cliente.</span></div></div>
+    <h1>Seu Instagram atendendo, vendendo e postando <span class="grad">sozinho.</span></h1>
+    <p>Comentário vira conversa, conversa vira lead e o post sai no horário — tudo em um painel só, para a sua empresa e para os seus clientes.</p>
+
+    <div class="demo" aria-label="Demonstração animada de uma conversa automática">
+      <div class="demo-phone">
+        <div class="demo-head"><div class="avatar">TD</div>
+          <div><b>suaempresa</b><span>Direct do Instagram</span></div></div>
+        <div class="demo-msgs">
+          <div class="demo-step demo-comment"><small>Comentário no post</small>EU QUERO 🙋</div>
+          <div class="demo-step demo-bot">Oi! Vi seu comentário 😊 Quer receber os detalhes por aqui mesmo?</div>
+          <div class="demo-step demo-quick"><span>Quero saber mais</span><span>Falar com atendente</span></div>
+          <div class="demo-step demo-user">Quero saber mais</div>
+          <div class="demo-step demo-bot">Perfeito! Me passa seu WhatsApp com DDD que já te chamo por lá.</div>
+          <div class="demo-step demo-note">Lead capturado e salvo no painel · próximo post agendado para as 12h ✓</div>
+        </div>
+      </div>
+      <div class="demo-legend">
+        <div><span class="n">1</span><div><b>Comentário com palavra-chave</b><span>“EU QUERO”, “AGENTE” ou a palavra que você definir.</span></div></div>
+        <div><span class="n">2</span><div><b>Direct automático com botões</b><span>Resposta em segundos, mesmo fora do horário comercial.</span></div></div>
+        <div><span class="n">3</span><div><b>Lead organizado</b><span>Nome, WhatsApp e e-mail coletados, com tags e origem.</span></div></div>
+        <div><span class="n">4</span><div><b>Conteúdo agendado</b><span>Reels e posts publicados sozinhos no horário programado.</span></div></div>
+      </div>
+    </div>
+
+    <div class="examples">
+      <div class="example"><b>Loja</b><p>Posta o produto, quem comenta “EU QUERO” recebe preço e link no direct e vira lead com WhatsApp para fechar a venda.</p></div>
+      <div class="example"><b>Clínica e serviços</b><p>Palavra-chave no direct responde dúvidas, coleta nome e telefone e manda o link de agendamento da consulta.</p></div>
+      <div class="example"><b>Infoproduto</b><p>Live ou post de lançamento: comentário vira direct, captura o e-mail e entrega o material sem ninguém online.</p></div>
+    </div>
+
+    <div class="features">
+      <span>Automações no direct e comentários</span><span>Agendamento de posts e Reels</span>
+      <span>WhatsApp</span><span>Agente de IA</span><span>Leads e caixa de entrada</span>
+      <span>Integrações e webhook</span><span>Um espaço por cliente</span>
     </div>
   </section>
   <section class="login-side">
@@ -1773,6 +2073,7 @@ const PAGE = `<!doctype html>
         onkeydown="if(event.key==='Enter')doLogin()">
       <p id="loginError" class="warn" style="min-height:20px;margin:0 0 10px"></p>
       <button class="btn" onclick="doLogin()">Entrar na plataforma →</button>
+      <div class="login-links"><a href="/privacidade">Privacidade</a> · <a href="/termos">Termos de Uso</a> · <a href="/exclusao-de-dados">Exclusão de dados</a></div>
       <div class="signature">TECHNE DIGITAL · SEJA NOTADO. SEJA LEMBRADO.</div>
     </div>
   </section>
@@ -1802,12 +2103,13 @@ const PAGE = `<!doctype html>
 <div id="toast"></div>
 
 <script>
-var state={section:'dashboard',me:null,workspaceId:null,campaigns:[],editing:null,
+var state={section:'dashboard',me:null,workspaceId:null,campaigns:[],editing:null,editingSchedule:null,schedules:[],
   simSession:null,simChannel:'direct',simMessages:[],clients:[]};
 var SECTIONS=[
   ['dashboard','Dashboard','▦'],['campaigns','Campanhas e fluxos','⚡'],
   ['inbox','Caixa de entrada','✉'],['leads','Leads','◎'],
   ['simulator','Simulador','◐'],['instagram','Instagram','⬢'],
+  ['schedules','Agendamentos','▤'],
   ['integrations','Integrações','⇄'],
   ['clients','Clientes','♟',true],['audit','Auditoria','☰',true],
   ['settings','Minha conta','⚙']
@@ -1886,8 +2188,8 @@ function renderChrome(){
     +'<div class="avatar">'+esc(initials(state.me.user.name))+'</div>'
     +'<button class="btn ghost small" onclick="logout()">Sair</button>';
 }
-function switchWorkspace(id){state.workspaceId=id;state.editing=null;state.simSession=null;state.simMessages=[];render()}
-function go(section){state.section=section;state.editing=null;render()}
+function switchWorkspace(id){state.workspaceId=id;state.editing=null;state.editingSchedule=null;state.simSession=null;state.simMessages=[];render()}
+function go(section){state.section=section;state.editing=null;state.editingSchedule=null;render()}
 async function render(){
   renderChrome();
   var el=document.getElementById('app');
@@ -1898,6 +2200,7 @@ async function render(){
     else if(state.section==='leads')await viewLeads(el);
     else if(state.section==='simulator')viewSimulator(el);
     else if(state.section==='instagram')await viewInstagram(el);
+    else if(state.section==='schedules')await viewSchedules(el);
     else if(state.section==='integrations')await viewIntegrations(el);
     else if(state.section==='clients')await viewClients(el);
     else if(state.section==='audit')await viewAudit(el);
@@ -2218,6 +2521,105 @@ async function disconnectInstagram(){
 function intStatus(ok,label){
   return '<span class="badge '+(ok?'on':'neutral')+'">● '+(ok?(label||'Configurado'):'Não configurado')+'</span>';
 }
+
+var SCHEDULE_LABELS={reel:'Reel',post:'Post (imagem)',carrossel:'Carrossel (1 mídia)'};
+var SCHEDULE_STATUS={agendado:['Agendado','neutral'],publicando:['Publicando…','neutral'],
+  publicado:['Publicado','on'],erro:['Erro','off'],cancelado:['Cancelado','off']};
+function toLocalInput(iso){
+  var d=new Date(iso);if(isNaN(d))return'';
+  var pad=function(n){return String(n).padStart(2,'0')};
+  return d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate())+'T'+pad(d.getHours())+':'+pad(d.getMinutes());
+}
+async function viewSchedules(el){
+  var d=await api(scoped('/api/schedules'));state.schedules=d.schedules;
+  if(state.editingSchedule!==null)return viewScheduleEditor(el);
+  var rows=d.schedules.map(function(sch){
+    var st=SCHEDULE_STATUS[sch.status]||[sch.status,'neutral'];
+    var actions='';
+    if(sch.status==='agendado'||sch.status==='erro'||sch.status==='cancelado'){
+      actions+='<button class="btn ghost small" onclick="editSchedule(\''+sch.id+'\')">Editar</button> '
+        +'<button class="btn small" onclick="publishScheduleNow(\''+sch.id+'\')">Publicar agora</button> ';
+    }
+    if(sch.status==='agendado'||sch.status==='erro')
+      actions+='<button class="btn ghost small" onclick="cancelSchedule(\''+sch.id+'\')">Cancelar</button> ';
+    if(sch.status!=='publicando')
+      actions+='<button class="btn danger small" onclick="deleteSchedule(\''+sch.id+'\')">Excluir</button>';
+    return '<tr><td><strong>'+esc(SCHEDULE_LABELS[sch.type]||sch.type)+'</strong>'
+      +'<div class="muted" style="font-size:13px;max-width:340px">'+esc((sch.caption||'').slice(0,110))+'</div>'
+      +'<div style="font-size:12px"><a href="'+esc(sch.mediaUrl)+'" target="_blank" rel="noopener">ver mídia</a></div></td>'
+      +'<td>'+esc(fmtDate(sch.scheduledAt))
+      +(sch.publishedAt?'<div class="muted" style="font-size:12.5px">publicado em '+esc(fmtDate(sch.publishedAt))+'</div>':'')+'</td>'
+      +'<td><span class="badge '+st[1]+'">'+st[0]+'</span>'
+      +(sch.error?'<div class="warn" style="font-size:12.5px;margin-top:6px;max-width:300px">'+esc(sch.error)+'</div>':'')+'</td>'
+      +'<td style="white-space:nowrap">'+actions+'</td></tr>';
+  }).join('');
+  el.innerHTML='<h1>Agendamentos</h1>'
+    +'<p class="subtitle">Programe Reels e posts do Instagram conectado e a plataforma publica sozinha no horário.</p>'
+    +'<div class="banner">Para publicar, a conta precisa estar conectada em <strong>Instagram</strong> e o app precisa da '
+    +'permissão de publicação da Meta (<strong>instagram_content_publish</strong>, liberada após o App Review). '
+    +'A mídia precisa estar em <strong>URL pública https</strong> — a Meta baixa o arquivo desse endereço.</div>'
+    +(d.instagramConnected
+      ? '<p class="muted">Conta conectada: <strong>@'+esc(d.instagramUsername||'')+'</strong></p>'
+      : '<div class="banner err">Nenhum Instagram conectado neste espaço ainda. Conecte em Instagram para publicar.</div>')
+    +'<p><button class="btn" onclick="newSchedule()">+ Novo agendamento</button></p>'
+    +(d.schedules.length
+      ? '<div class="card" style="padding:6px 14px"><table><thead><tr><th>Conteúdo</th><th>Quando</th><th>Status</th><th></th></tr></thead><tbody>'+rows+'</tbody></table></div>'
+      : '<div class="card empty"><div class="big">▤</div><h2>Nenhum agendamento ainda</h2><p>Crie o primeiro e deixe a publicação por nossa conta.</p></div>');
+}
+function newSchedule(){state.editingSchedule={type:'reel',mediaUrl:'',caption:'',scheduledAt:new Date(Date.now()+3600e3).toISOString()};render()}
+function editSchedule(id){
+  var sch=state.schedules.filter(function(x){return x.id===id})[0];
+  if(sch){state.editingSchedule=Object.assign({},sch);render()}
+}
+function viewScheduleEditor(el){
+  var sch=state.editingSchedule;
+  el.innerHTML='<h1>'+(sch.id?'Editar agendamento':'Novo agendamento')+'</h1>'
+    +'<p class="subtitle">A mídia precisa estar em URL pública https (vídeo para Reel, imagem para post/carrossel).</p>'
+    +'<div class="card" style="max-width:680px">'
+    +'<label>Tipo</label><select id="schType">'
+    +Object.keys(SCHEDULE_LABELS).map(function(t){
+      return '<option value="'+t+'"'+(sch.type===t?' selected':'')+'>'+SCHEDULE_LABELS[t]+'</option>'}).join('')
+    +'</select>'
+    +'<label>URL pública da mídia (https)</label>'
+    +'<input id="schMedia" placeholder="https://seudominio.com.br/video.mp4" value="'+esc(sch.mediaUrl||'')+'">'
+    +'<label>Legenda</label><textarea id="schCaption" rows="5" maxlength="2200" placeholder="Escreva a legenda com hashtags…">'+esc(sch.caption||'')+'</textarea>'
+    +'<label>Data e hora da publicação</label>'
+    +'<input type="datetime-local" id="schWhen" value="'+toLocalInput(sch.scheduledAt)+'">'
+    +'<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:6px">'
+    +'<button class="btn" onclick="saveSchedule()">Salvar agendamento</button>'
+    +'<button class="btn ghost" onclick="state.editingSchedule=null;render()">Voltar</button></div></div>';
+}
+async function saveSchedule(){
+  var sch=state.editingSchedule;
+  var when=document.getElementById('schWhen').value;
+  var body={type:document.getElementById('schType').value,
+    mediaUrl:document.getElementById('schMedia').value.trim(),
+    caption:document.getElementById('schCaption').value,
+    scheduledAt:when?new Date(when).toISOString():''};
+  try{
+    if(sch.id)await api(scoped('/api/schedules/'+sch.id),{method:'PUT',body:JSON.stringify(body)});
+    else await api(scoped('/api/schedules'),{method:'POST',body:JSON.stringify(body)});
+    state.editingSchedule=null;toast('Agendamento salvo.');render();
+  }catch(e){toast(e.message)}
+}
+async function publishScheduleNow(id){
+  if(!confirm('Publicar este conteúdo agora no Instagram conectado?'))return;
+  try{await api(scoped('/api/schedules/'+id+'/publish-now'),{method:'POST',body:'{}'});
+    toast('Publicado no Instagram.');}
+  catch(e){toast(e.message)}
+  render();
+}
+async function cancelSchedule(id){
+  try{await api(scoped('/api/schedules/'+id+'/cancel'),{method:'POST',body:'{}'});toast('Agendamento cancelado.');}
+  catch(e){toast(e.message)}
+  render();
+}
+async function deleteSchedule(id){
+  if(!confirm('Excluir este agendamento?'))return;
+  try{await api(scoped('/api/schedules/'+id),{method:'DELETE'});toast('Agendamento excluído.');}
+  catch(e){toast(e.message)}
+  render();
+}
 async function viewIntegrations(el){
   var d=await api(scoped('/api/integrations'));var it=d.integrations;
   var ev=function(name,label){
@@ -2420,7 +2822,7 @@ h2{color:#14213d;margin:32px 0 8px;font-size:20px}p,li{color:#334155}a{color:#0e
 .meta{color:#66788c;font-size:14px}footer{max-width:820px;margin:0 auto;padding:0 24px 40px;color:#66788c;font-size:13px;letter-spacing:.14em}
 </style>`;
 function legalPage(title, bodyHtml) {
-  return `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title} — Techne Automações</title>${LEGAL_STYLE}</head><body><header><div class="brand">TECHNE DIGITAL</div><h1>${title}</h1></header><main>${bodyHtml}</main><footer>TECHNE AUTOMAÇÕES · TECHNE DIGITAL</footer></body></html>`;
+  return `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title} — Techne Automações</title>${LEGAL_STYLE}</head><body><header><div class="brand">TECHNE DIGITAL</div><h1>${title}</h1></header><main>${bodyHtml}</main><footer><p style="letter-spacing:0;font-size:13.5px"><a href="/privacidade">Privacidade</a> · <a href="/termos">Termos de Uso</a> · <a href="/exclusao-de-dados">Exclusão de dados</a></p>TECHNE AUTOMAÇÕES · TECHNE DIGITAL</footer></body></html>`;
 }
 const PRIVACY_PAGE = legalPage('Política de Privacidade', `
 <p class="meta"><strong>Última atualização: 15 de dezembro de 2026</strong></p>
@@ -2456,6 +2858,41 @@ const DELETION_PAGE = legalPage('Exclusão de Dados', `
 <p>Você também pode revogar o acesso do aplicativo diretamente no Instagram, em <strong>Configurações → Apps e sites</strong>, o que interrompe imediatamente as automações daquela conta.</p>
 <p>Veja também a nossa <a href="/privacidade">Política de Privacidade</a>.</p>`);
 
+const TERMS_PAGE = legalPage('Termos de Uso', `
+<p class="meta"><strong>Última atualização: 16 de dezembro de 2026</strong></p>
+<p>Estes Termos regulam o uso da <strong>Techne Automações</strong>, plataforma da Techne Digital que permite a empresas automatizar o atendimento no Instagram e no WhatsApp, agendar publicações, capturar e organizar leads e conectar integrações. Ao acessar a plataforma, você concorda com estes Termos.</p>
+<h2>O serviço</h2>
+<ul>
+<li>Automações de respostas a palavras-chave no direct e em comentários do Instagram, com fluxos de conversa e coleta de dados de contato com consentimento;</li>
+<li>Agendamento e publicação de posts e Reels na conta do Instagram conectada pela empresa;</li>
+<li>Envio de mensagens pelo WhatsApp oficial (Meta Cloud API) e respostas com agente de inteligência artificial, quando configurados;</li>
+<li>Caixa de entrada, gestão de leads, integrações e webhook para outros sistemas da empresa.</li>
+</ul>
+<p>O funcionamento depende das APIs oficiais da Meta e da disponibilidade das plataformas dela. Recursos podem exigir permissões aprovadas pela Meta (App Review) e a conta conectada precisa ser profissional e estar em conformidade com as políticas da Meta.</p>
+<h2>Conta e responsabilidades</h2>
+<ul>
+<li>Cada empresa cliente tem um espaço isolado, com usuários e senhas próprios. Você é responsável por manter suas credenciais em sigilo e por tudo o que for feito com o seu acesso.</li>
+<li>Você é responsável pelo conteúdo das mensagens, campanhas e publicações configuradas no seu espaço, bem como por ter base legal para tratar os dados dos seus leads.</li>
+<li>A Techne Digital pode suspender acessos em caso de uso indevido, risco à segurança ou descumprimento destes Termos ou das políticas da Meta.</li>
+</ul>
+<h2>Uso aceitável</h2>
+<p>É proibido usar a plataforma para:</p>
+<ul>
+<li>Enviar spam, mensagens em massa não solicitadas ou abordar pessoas que não interagiram com a sua conta;</li>
+<li>Conteúdo ilegal, enganoso, discriminatório ou que viole direitos de terceiros;</li>
+<li>Tentar acessar dados de outras empresas, burlar limites de segurança ou prejudicar a operação da plataforma;</li>
+<li>Descumprir as políticas da Meta para Instagram e WhatsApp, incluindo as regras de janela de atendimento e de templates.</li>
+</ul>
+<h2>Dados e privacidade</h2>
+<p>O tratamento de dados pessoais segue a nossa <a href="/privacidade">Política de Privacidade</a> e as instruções de <a href="/exclusao-de-dados">Exclusão de Dados</a>. Os dados coletados pelas automações de cada empresa pertencem àquela empresa, que é a controladora deles; a Techne Digital atua como operadora para viabilizar o serviço.</p>
+<h2>Disponibilidade e limites</h2>
+<p>Trabalhamos para manter a plataforma disponível e as automações funcionando, mas não garantimos operação ininterrupta: manutenções, falhas de provedores e mudanças ou indisponibilidades das APIs da Meta podem afetar respostas e publicações agendadas. Publicações agendadas que falharem serão registradas com o motivo no painel para nova tentativa. Na máxima extensão permitida em lei, a Techne Digital não responde por lucros cessantes ou danos indiretos decorrentes do uso ou da indisponibilidade do serviço.</p>
+<h2>Cancelamento e encerramento</h2>
+<p>Você pode encerrar o uso a qualquer momento solicitando pelo e-mail de contato. Com o encerramento, as automações param, a conta conectada é desconectada e os dados do seu espaço são excluídos conforme a Política de Privacidade, ressalvadas obrigações legais de retenção. Podemos encerrar ou alterar o serviço com aviso prévio razoável aos clientes ativos.</p>
+<h2>Alterações destes Termos</h2>
+<p>Podemos atualizar estes Termos; a data no topo indica a versão vigente. Mudanças relevantes serão comunicadas aos clientes da plataforma, e o uso continuado após a comunicação significa concordância com a nova versão.</p>
+<p><strong>Contato:</strong> <a href="mailto:marcelo@technedigital.com.br">marcelo@technedigital.com.br</a></p>`);
+
 loadDb();
 
 const server = http.createServer(async (req, res) => {
@@ -2472,6 +2909,10 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/privacidade' || url.pathname === '/privacidade/') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(PRIVACY_PAGE);
+    }
+    if (url.pathname === '/termos' || url.pathname === '/termos/') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(TERMS_PAGE);
     }
     if (url.pathname === '/exclusao-de-dados' || url.pathname === '/exclusao-de-dados/') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -2491,6 +2932,8 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, () => {
+  runScheduler(); // retoma agendamentos vencidos ao subir
+  setInterval(runScheduler, 60 * 1000).unref();
   console.log(`Techne Automações ouvindo na porta ${PORT} (dados em ${DATA_DIR})`);
   if (!ADMIN_EMAIL || !ADMIN_PASSWORD) {
     console.log('Aviso: ADMIN_EMAIL/ADMIN_PASSWORD não definidos; nenhum administrador será criado e o login ficará indisponível.');
