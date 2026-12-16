@@ -631,6 +631,25 @@ async function subscribeInstagramWebhooks(workspace) {
     };
   }
   console.log(`[instagram] assinatura de webhook workspace=${workspace.slug}: ${ig.webhookSubscription.status}`);
+  // No login via Facebook, a Meta também pode exigir a assinatura da Página
+  // vinculada ao Instagram. Tentamos assinar a Página (campos de Página,
+  // incluindo standby/handover) e registramos o resultado no log.
+  try {
+    const pages = await graphFetch('/me/accounts?fields=id,name,access_token,instagram_business_account{id,username}', { token: ig.accessToken });
+    const list = (pages.data && pages.data.data) || [];
+    console.log(`[instagram] paginas vinculadas encontradas: ${list.length} (HTTP ${pages.status})`);
+    for (const page of list) {
+      const linkedId = page.instagram_business_account && String(page.instagram_business_account.id);
+      if (linkedId && linkedId !== String(ig.accountId)) continue;
+      const sub = await graphFetch(`/${encodeURIComponent(page.id)}/subscribed_apps`, {
+        method: 'POST', token: page.access_token || ig.accessToken,
+        form: { subscribed_fields: 'messages,messaging_postbacks,standby,messaging_handover' },
+      });
+      console.log(`[instagram] assinatura da pagina ${page.id}: HTTP ${sub.status} ${sub.ok ? 'ok' : graphErrorDetail(sub.data, sub.status)}`);
+    }
+  } catch (err) {
+    console.log(`[instagram] assinatura da pagina: falha (${err.message})`);
+  }
   return ig.webhookSubscription;
 }
 
