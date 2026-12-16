@@ -1111,6 +1111,19 @@ async function handleApi(req, res, url) {
       const conflict = db.workspaces.find(
         (w) => w.id !== workspace.id && w.instagram && String(w.instagram.accountId) === accountId);
       if (conflict) return sendJson(res, 409, { ok: false, error: 'Essa conta do Instagram já está conectada a outro cliente.' });
+      // Valida o token na Meta antes de guardar: token malformado ou de outro
+      // tipo (ex.: token de verificação do webhook) é recusado aqui, com
+      // mensagem clara, em vez de quebrar depois na assinatura do webhook.
+      try {
+        const check = await graphFetch('/me?fields=id', { token: accessToken });
+        if (!check.ok) {
+          return sendJson(res, 400, { ok: false,
+            error: 'A Meta recusou esse token (' + graphErrorDetail(check.data, check.status) + '). ' +
+              'Confira se é um token de acesso válido da conta, ou use o botão Conectar Instagram (login oficial).' });
+        }
+      } catch (err) {
+        return sendJson(res, 502, { ok: false, error: 'Não consegui validar o token na Meta agora. Tente de novo em instantes.' });
+      }
       workspace.instagram = {
         ...emptyInstagram(), status: 'connected', accountId, username, accessToken,
         method: 'manual', connectedAt: now(),
