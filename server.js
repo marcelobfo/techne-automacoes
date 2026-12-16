@@ -1376,7 +1376,7 @@ async function handleApi(req, res, url) {
       const wa = getIntegrations(workspace).whatsapp;
       if (!wa.phoneNumberId || !wa.token) {
         return sendJson(res, 400, { ok: false,
-          error: 'WhatsApp não configurado neste espaço. Configure em Integrações (phone_number_id e token da Meta Cloud API).' });
+          error: 'WhatsApp ainda não conectado. Configure em Integrações ou fale com a Techne.' });
       }
       const to = digits.length <= 11 ? '55' + digits : digits;
       try {
@@ -1445,7 +1445,7 @@ async function handleApi(req, res, url) {
       return sendJson(res, 200, {
         workspace: publicWorkspace(workspace),
         oauthConfigured: oauthConfigured(),
-        metaMissingVars: metaMissingVars(),
+        metaMissingVars: user.role === 'admin' ? metaMissingVars() : undefined,
         meta: user.role === 'admin'
           ? { appId: META_APP_ID || null, configId: META_CONFIG_ID || null, redirectUri: META_REDIRECT_URI || null }
           : undefined,
@@ -1713,7 +1713,7 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, {
       workspace: publicWorkspace(workspace),
       oauthConfigured: oauthConfigured(),
-      metaMissingVars: metaMissingVars(),
+      metaMissingVars: user.role === 'admin' ? metaMissingVars() : undefined,
       meta: user.role === 'admin'
         ? { appId: META_APP_ID || null, configId: META_CONFIG_ID || null, redirectUri: META_REDIRECT_URI || null }
         : undefined,
@@ -1972,6 +1972,35 @@ const PAGE = `<!doctype html>
   .login-links{margin-top:18px;text-align:center;font-size:13px;color:var(--muted)}
   .login-links a{color:var(--accent-dark);font-weight:600;text-decoration:none}
   .login-links a:hover{text-decoration:underline}
+  .sch-layout{display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:20px;align-items:start}
+  .ig-preview{background:#fff;border:1px solid var(--line);border-radius:18px;overflow:hidden;
+    box-shadow:var(--shadow);max-width:400px;margin:0 auto;width:100%}
+  .ig-head{display:flex;align-items:center;gap:10px;padding:12px 14px}
+  .ig-avatar{width:36px;height:36px;border-radius:50%;background:var(--ink);color:#fff;flex:none;
+    display:grid;place-items:center;font-weight:800;font-size:13px;border:2px solid #f0abfc}
+  .ig-user{font-weight:800;font-size:14px;color:#111;line-height:1.2;word-break:break-all}
+  .ig-sub{font-size:12px;color:var(--muted)}
+  .ig-type{margin-left:auto;flex:none}
+  .ig-media{background:#0f172a;aspect-ratio:4/5;display:grid;place-items:center;overflow:hidden}
+  .ig-media.reel{aspect-ratio:9/16;max-height:560px;width:100%}
+  .ig-media img,.ig-media video{width:100%;height:100%;object-fit:cover;display:block}
+  .ig-media video{object-fit:contain;background:#000}
+  .ig-placeholder{display:none;place-items:center;text-align:center;color:#cbd5e1;padding:28px;
+    font-size:13.5px;line-height:1.6}
+  .ig-actions{display:flex;align-items:center;gap:16px;padding:11px 14px 4px;color:#111}
+  .ig-actions svg{width:25px;height:25px;display:block}
+  .ig-actions .spacer{flex:1}
+  .ig-caption{padding:6px 14px 4px;font-size:14px;line-height:1.5;color:#111;white-space:pre-wrap;word-break:break-word}
+  .ig-caption b{font-weight:800}
+  .ig-when{padding:2px 14px 14px;font-size:12px;color:var(--muted)}
+  .preview-wrap{position:sticky;top:18px}
+  .preview-title{font-weight:800;color:var(--ink);margin:0 0 10px;text-align:center;font-size:13px;
+    letter-spacing:.08em;text-transform:uppercase}
+  @media (max-width:900px){
+    .sch-layout{grid-template-columns:1fr}
+    .preview-wrap{position:static;order:-1}
+    .ig-preview{max-width:min(400px,100%)}
+  }
   @media (prefers-reduced-motion:reduce){
     .demo-step{animation:none;opacity:1;transform:none}
   }
@@ -2104,7 +2133,7 @@ const PAGE = `<!doctype html>
 
 <script>
 var state={section:'dashboard',me:null,workspaceId:null,campaigns:[],editing:null,editingSchedule:null,schedules:[],
-  simSession:null,simChannel:'direct',simMessages:[],clients:[]};
+  simSession:null,simChannel:'direct',simMessages:[],clients:[],previewId:null,igUsername:''};
 var SECTIONS=[
   ['dashboard','Dashboard','▦'],['campaigns','Campanhas e fluxos','⚡'],
   ['inbox','Caixa de entrada','✉'],['leads','Leads','◎'],
@@ -2119,7 +2148,15 @@ function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){
 function fmtDate(s){if(!s)return'';return new Date(s).toLocaleString('pt-BR')}
 function initials(name){return String(name||'?').trim().split(/\\s+/).slice(0,2)
   .map(function(p){return p[0]}).join('').toUpperCase()}
-function toast(msg){var t=document.getElementById('toast');t.textContent=msg;
+function isAdmin(){return !!(state.me&&state.me.user.role==='admin')}
+function friendly(msg){
+  msg=String(msg==null?'':msg);
+  if(isAdmin())return msg;
+  if(/META_|config_id|App Review|instagram_content_publish|servidor|webhook|verify token|phone_number_id|Cloud API|token de acesso/i.test(msg))
+    return 'Algo não saiu como esperado por aqui. Tente de novo em instantes ou fale com a Techne que a gente resolve.';
+  return msg;
+}
+function toast(msg){var t=document.getElementById('toast');t.textContent=friendly(msg);
   t.classList.add('show');setTimeout(function(){t.classList.remove('show')},3400)}
 function scoped(path){
   if(state.me&&state.me.user.role==='admin'&&state.workspaceId){
@@ -2158,9 +2195,11 @@ async function boot(){
   var params=new URLSearchParams(location.search);
   var ig=params.get('instagram');
   var banner=document.getElementById('banner');
-  if(ig==='conectado')banner.innerHTML='<div class="banner ok">Instagram conectado com sucesso. Suas campanhas já podem responder por essa conta.</div>';
-  else if(ig==='erro')banner.innerHTML='<div class="banner err">Não foi possível conectar o Instagram ('+esc(params.get('motivo')||'erro')+'). Tente de novo ou use a conexão manual.</div>';
-  else if(ig==='nao-configurado')banner.innerHTML='<div class="banner">A conexão automática ainda não foi configurada no servidor (META_APP_ID/META_CONFIG_ID/META_REDIRECT_URI). Use a conexão manual por enquanto.</div>';
+  if(ig==='conectado')banner.innerHTML='<div class="banner ok">Pronto! Seu Instagram foi conectado. Suas automações e agendamentos já podem funcionar por essa conta.</div>';
+  else if(ig==='erro')banner.innerHTML='<div class="banner err">Não foi possível conectar o Instagram'+(isAdmin()?' ('+esc(params.get('motivo')||'erro')+'). Tente de novo ou use a conexão manual.':'. Tente de novo ou fale com a Techne que a gente ajuda.')+'</div>';
+  else if(ig==='nao-configurado')banner.innerHTML=isAdmin()
+    ? '<div class="banner">A conexão automática ainda não foi configurada no servidor (META_APP_ID/META_CONFIG_ID/META_REDIRECT_URI). Use a conexão manual por enquanto.</div>'
+    : '<div class="banner">A conexão automática do Instagram está sendo preparada pela Techne. Fale com a gente para conectar a sua conta.</div>';
   else if(state.me.user.mustChangePassword)banner.innerHTML='<div class="banner">Você entrou com uma senha temporária. Troque sua senha em <strong>Minha conta</strong> para manter o acesso seguro.</div>';
   if(ig)history.replaceState(null,'','/');
   renderChrome();
@@ -2175,7 +2214,7 @@ function renderChrome(){
         +'<span class="ico">'+s[2]+'</span>'+s[1]+'</button>';
     }).join('');
   var ws=state.me.workspace;
-  document.getElementById('crumb').textContent=isAdmin?'Painel do administrador':'Painel do cliente';
+  document.getElementById('crumb').textContent=isAdmin?'Painel do administrador':'Sua conta';
   document.getElementById('workspacePicker').innerHTML=isAdmin
     ? '<select style="width:auto;margin:8px 0 0;padding:9px 12px" onchange="switchWorkspace(this.value)">'
       +state.me.workspaces.map(function(w){
@@ -2188,8 +2227,8 @@ function renderChrome(){
     +'<div class="avatar">'+esc(initials(state.me.user.name))+'</div>'
     +'<button class="btn ghost small" onclick="logout()">Sair</button>';
 }
-function switchWorkspace(id){state.workspaceId=id;state.editing=null;state.editingSchedule=null;state.simSession=null;state.simMessages=[];render()}
-function go(section){state.section=section;state.editing=null;state.editingSchedule=null;render()}
+function switchWorkspace(id){state.workspaceId=id;state.editing=null;state.editingSchedule=null;state.previewId=null;state.simSession=null;state.simMessages=[];render()}
+function go(section){state.section=section;state.editing=null;state.editingSchedule=null;state.previewId=null;render()}
 async function render(){
   renderChrome();
   var el=document.getElementById('app');
@@ -2207,7 +2246,7 @@ async function render(){
     else if(state.section==='settings')viewSettings(el);
   }catch(e){
     if(e.message!=='nao autenticado')
-      el.innerHTML='<div class="card empty"><div class="big">⚠</div><h2>Algo não carregou</h2><p>'+esc(e.message)+'</p></div>';
+      el.innerHTML='<div class="card empty"><div class="big">⚠</div><h2>Algo não carregou</h2><p>'+esc(friendly(e.message))+'</p></div>';
   }
 }
 function metric(v,label,delta){
@@ -2226,10 +2265,10 @@ async function viewDashboard(el){
   }).join('');
   var ig=d.workspace.instagram;
   el.innerHTML='<div class="hero"><h1>Olá, '+esc(state.me.user.name.split(' ')[0])+' 👋</h1>'
-    +'<p>Você está no espaço <strong>'+esc(d.workspace.name)+'</strong>. '
+    +'<p>'+(isAdmin()?'Você está vendo a conta de <strong>'+esc(d.workspace.name)+'</strong>. ':'')
     +(ig.status==='connected'
-      ? 'O Instagram <strong>@'+esc(ig.username||ig.accountId)+'</strong> está conectado e as campanhas ativas já respondem automaticamente.'
-      : 'Conecte o Instagram deste cliente para as campanhas começarem a responder de verdade. Enquanto isso, teste tudo no Simulador.')
+      ? 'Seu Instagram <strong>@'+esc(ig.username||ig.accountId)+'</strong> está conectado: as automações respondem sozinhas e os posts agendados saem no horário.'
+      : 'Conecte seu Instagram para as automações responderem e os posts saírem sozinhos. Enquanto isso, você pode testar tudo no Simulador.')
     +'</p><button class="btn" onclick="go(\\'campaigns\\')">Ver campanhas</button> '
     +'<button class="btn ghost" onclick="go(\\'instagram\\')">'+(ig.status==='connected'?'Gerenciar Instagram':'Conectar Instagram')+'</button></div>'
     +'<div class="grid">'
@@ -2377,7 +2416,7 @@ async function viewLeads(el){
 async function deleteLead(id){if(confirm('Excluir este lead?')){await api(scoped('/api/leads/'+id),{method:'DELETE'});render()}}
 async function sendLeadWhatsapp(btn,configured){
   if(!configured){
-    toast('Configure o WhatsApp em Integrações para enviar mensagens.');
+    toast('Conecte o WhatsApp em Integrações para enviar mensagens aos leads.');
     go('integrations');return;
   }
   var first=(btn.dataset.leadName||'').split(' ')[0];
@@ -2386,7 +2425,7 @@ async function sendLeadWhatsapp(btn,configured){
   if(!message)return;
   try{
     await api(scoped('/api/leads/'+btn.dataset.leadId+'/whatsapp'),{method:'POST',body:JSON.stringify({message:message})});
-    toast('WhatsApp enviado.');
+    toast('Mensagem enviada no WhatsApp do lead.');
   }catch(e){toast(e.message)}
 }
 function viewSimulator(el){
@@ -2442,24 +2481,31 @@ async function viewInstagram(el){
   var connectHref='/auth/instagram/connect'+(state.me.user.role==='admin'&&state.workspaceId
     ? '?workspaceId='+encodeURIComponent(state.workspaceId):'');
   el.innerHTML='<h1>Instagram <span class="grad">conectado</span></h1>'
-    +'<p class="subtitle">Conecte a conta profissional de <strong>'+esc(s.workspace.name)+'</strong> para as campanhas responderem no direct e nos comentários de verdade, pela API oficial da Meta.</p>'
+    +'<p class="subtitle">Conecte o Instagram '+(isAdmin()?'de <strong>'+esc(s.workspace.name)+'</strong>':'da sua empresa')+' para as respostas automáticas e os posts agendados funcionarem.</p>'
     +'<div class="card" style="margin-bottom:16px"><div class="row"><div>'
     +'<h2>'+(ig.status==='connected'?'@'+esc(ig.username||ig.accountId):'Nenhuma conta conectada')+'</h2>'
     +'<p class="muted" style="margin:0;line-height:1.6">'
     +(ig.status==='connected'
-      ? 'Conectado '+(ig.method==='oauth'?'via login oficial da Meta':'manualmente')+' em '+fmtDate(ig.connectedAt)+'. O token fica guardado só neste espaço e nunca é exibido.'
-      : 'Sem conexão, as campanhas funcionam no simulador e as respostas reais ficam em modo de registro.')
+      ? 'Conta conectada em '+fmtDate(ig.connectedAt)+'. Tudo pronto para responder e publicar por ela.'
+      : 'Ainda sem conexão. Conecte para as automações responderem e os agendamentos publicarem de verdade.')
     +'</p></div><div style="flex:0 0 auto">'
     +(ig.status==='connected'?'<span class="badge on">● Conectado</span>':'<span class="badge off">● Desconectado</span>')
     +'</div></div>'
     +'<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:18px">'
     +(s.oauthConfigured
       ? '<a class="btn" href="'+connectHref+'">⬢ '+(ig.status==='connected'?'Reconectar Instagram':'Conectar Instagram')+'</a>'
-      : '<span class="badge neutral">Conexão automática aguardando configuração do app Meta no servidor</span>')
-    +(ig.status==='connected'?'<button class="btn ghost" onclick="resubscribeInstagram()">Reassinar webhook</button>':'')
+      : '<span class="badge neutral">'+(isAdmin()?'Conexão automática aguardando configuração do app Meta no servidor':'Conexão sendo preparada pela Techne — fale com a gente')+'</span>')
+    +(ig.status==='connected'&&isAdmin()?'<button class="btn ghost" onclick="resubscribeInstagram()">Reassinar webhook</button>':'')
     +(ig.status==='connected'?'<button class="btn danger" onclick="disconnectInstagram()">Desconectar</button>':'')
     +'</div>'
-    +(ig.status==='connected'
+    +(ig.status==='connected'&&!isAdmin()
+      ? '<p class="muted" style="line-height:1.6;margin:14px 0 0">Recebendo mensagens e comentários: '
+        +((ig.webhookSubscription&&ig.webhookSubscription.status)==='ok'
+          ? '<span class="badge on">● Ativo</span>'
+          : '<span class="badge neutral">● Em preparação</span> Se algo não responder, fale com a Techne.')
+        +'</p>'
+      : '')
+    +(ig.status==='connected'&&isAdmin()
       ? '<p class="muted" style="line-height:1.6;margin:14px 0 0">Assinatura de webhook da conta: '
         +((ig.webhookSubscription&&ig.webhookSubscription.status)==='ok'
           ? '<span class="badge on">● Ativa</span> campos '+esc(ig.webhookSubscription.fields||'')
@@ -2468,13 +2514,14 @@ async function viewInstagram(el){
         +'</p>'
       : '')
     +((ig.availableAccounts&&ig.availableAccounts.length)
-      ? '<p class="muted" style="line-height:1.6;margin:14px 0 0">Outras contas autorizadas neste espaço:</p>'
+      ? '<p class="muted" style="line-height:1.6;margin:14px 0 0">Outras contas autorizadas:</p>'
         +ig.availableAccounts.map(function(a){
           return '<div style="display:flex;gap:10px;align-items:center;margin-top:8px"><span>@'+esc(a.username||a.id)+'</span>'
             +'<button class="btn ghost small" data-account-id="'+esc(a.id)+'" onclick="selectInstagramAccount(this.dataset.accountId)">Usar esta conta</button></div>'}).join('')
       : '')
     +'</div>'
-    +'<div class="row"><div class="card"><h2>Conexão manual (contingência)</h2>'
+    +(isAdmin()?'':'<div class="card"><h2>Precisa de ajuda?</h2><p class="muted" style="line-height:1.6;margin:0">Se a conexão não concluir ou algo não responder, fale com a Techne que a gente resolve com você. Você não precisa configurar nada técnico por aqui.</p></div>')
+    +(isAdmin()?'<div class="row"><div class="card"><h2>Conexão manual (contingência)</h2>'
     +'<p class="muted" style="line-height:1.6">Se o login oficial ainda não estiver liberado, cole o ID da conta profissional e um token de acesso gerado no painel da Meta. Ele é guardado sem exibição e usado só neste espaço.</p>'
     +'<label>ID da conta do Instagram</label><input id="igAccountId" placeholder="ex.: 17841400008460056">'
     +'<label>Usuário (@)</label><input id="igUsername" placeholder="ex.: techne.digital">'
@@ -2489,7 +2536,7 @@ async function viewInstagram(el){
       ? '<label>Verify token</label><p><code>'+esc(s.verifyToken)+'</code></p>'
       : '<p class="muted">Verify token: '+(s.verifyTokenConfigured?'configurado no servidor.':'<span class="warn">META_VERIFY_TOKEN não definido no servidor.</span>')+'</p>')
     +'<p class="muted" style="line-height:1.6">Login unificado da Meta com a configuração personalizada do app. Permissões: <code>instagram_basic</code>, <code>instagram_manage_messages</code> e <code>instagram_manage_comments</code>.</p>'
-    +'</div></div>';
+    +'</div></div>':'');
 }
 async function connectManual(){
   try{
@@ -2497,7 +2544,7 @@ async function connectManual(){
       accountId:document.getElementById('igAccountId').value,
       username:document.getElementById('igUsername').value,
       accessToken:document.getElementById('igToken').value})});
-    toast('Instagram conectado neste espaço.');render();
+    toast('Pronto! Instagram conectado.');render();
   }catch(e){toast(e.message)}
 }
 async function resubscribeInstagram(){
@@ -2510,11 +2557,11 @@ async function resubscribeInstagram(){
 async function selectInstagramAccount(accountId){
   try{
     await api(scoped('/api/instagram/select'),{method:'POST',body:JSON.stringify({accountId:accountId})});
-    toast('Conta do Instagram selecionada neste espaço.');render();
+    toast('Conta selecionada. Agora é ela que responde e publica.');render();
   }catch(e){toast(e.message)}
 }
 async function disconnectInstagram(){
-  if(confirm('Desconectar o Instagram deste espaço? As campanhas param de responder de verdade.')){
+  if(confirm('Desconectar o Instagram? As respostas automáticas e os posts agendados param de sair.')){
     await api(scoped('/api/instagram'),{method:'DELETE'});toast('Instagram desconectado.');render();
   }
 }
@@ -2530,12 +2577,63 @@ function toLocalInput(iso){
   var pad=function(n){return String(n).padStart(2,'0')};
   return d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate())+'T'+pad(d.getHours())+':'+pad(d.getMinutes());
 }
+function igIcon(path){
+  return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" '
+    +'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+path+'</svg>';
+}
+function igPreview(sch){
+  var user=(state.igUsername||'').replace(/^@/,'')
+    || String(state.me.workspace.name||'suaempresa').toLowerCase().replace(/[^a-z0-9._]/g,'');
+  var typeLabel=sch.type==='reel'?'Reel':(sch.type==='carrossel'?'Carrossel':'Post');
+  var url=String(sch.mediaUrl||'').trim();
+  var media;
+  if(!url){
+    media='<div class="ig-placeholder" style="display:grid">Cole o link da mídia ao lado<br>para ver a prévia aqui.</div>';
+  }else if(sch.type==='reel'){
+    media='<video src="'+esc(url)+'" controls playsinline preload="metadata" '
+      +'onerror="this.style.display=\\'none\\';this.nextElementSibling.style.display=\\'grid\\'"></video>'
+      +'<div class="ig-placeholder">Não conseguimos carregar esse vídeo.<br>Confira se o link está público e termina em .mp4.</div>';
+  }else{
+    media='<img src="'+esc(url)+'" alt="Prévia da mídia do post" '
+      +'onerror="this.style.display=\\'none\\';this.nextElementSibling.style.display=\\'grid\\'">'
+      +'<div class="ig-placeholder">Não conseguimos carregar essa imagem.<br>Confira se o link está público.</div>';
+  }
+  var when=sch.scheduledAt?fmtDate(sch.scheduledAt):'';
+  return '<div class="ig-preview">'
+    +'<div class="ig-head"><div class="ig-avatar">'+esc(initials(user.replace(/[._]/g,' ')))+'</div>'
+    +'<div><div class="ig-user">'+esc(user)+'</div>'
+    +'<div class="ig-sub">'+(sch.type==='reel'?'Vídeo · Reel':'Publicação do feed')+'</div></div>'
+    +'<span class="badge neutral ig-type">'+typeLabel+'</span></div>'
+    +'<div class="ig-media'+(sch.type==='reel'?' reel':'')+'">'+media+'</div>'
+    +'<div class="ig-actions">'
+    +igIcon('<path d="M12 20.7C6.4 17 3 13.6 3 9.9 3 7.2 5 5 7.6 5c1.7 0 3.4.9 4.4 2.4C13 5.9 14.7 5 16.4 5 19 5 21 7.2 21 9.9c0 3.7-3.4 7.1-9 10.8z"/>')
+    +igIcon('<path d="M21 11.5a8.5 8.5 0 0 1-8.5 8.5c-1.5 0-3-.4-4.2-1.1L3 20l1.1-5.3A8.5 8.5 0 1 1 21 11.5z"/>')
+    +igIcon('<path d="M22 2 11 13"/><path d="M22 2 15 22l-4-9-9-4z"/>')
+    +'<span class="spacer"></span>'
+    +igIcon('<path d="M6 3h12v18l-6-4.5L6 21z"/>')
+    +'</div>'
+    +'<div class="ig-caption"><b>'+esc(user)+'</b> '+esc(sch.caption||'Sua legenda aparece aqui…')+'</div>'
+    +(when?'<div class="ig-when">Programado para '+esc(when)+'</div>':'')
+    +'</div>';
+}
+function updateSchedulePreview(){
+  var box=document.getElementById('schPreview');if(!box)return;
+  var when=document.getElementById('schWhen').value;
+  box.innerHTML=igPreview({
+    type:document.getElementById('schType').value,
+    mediaUrl:document.getElementById('schMedia').value,
+    caption:document.getElementById('schCaption').value,
+    scheduledAt:when?new Date(when).toISOString():''
+  });
+}
+function togglePreview(id){state.previewId=state.previewId===id?null:id;render()}
 async function viewSchedules(el){
-  var d=await api(scoped('/api/schedules'));state.schedules=d.schedules;
+  var d=await api(scoped('/api/schedules'));state.schedules=d.schedules;state.igUsername=d.instagramUsername||'';
   if(state.editingSchedule!==null)return viewScheduleEditor(el);
   var rows=d.schedules.map(function(sch){
     var st=SCHEDULE_STATUS[sch.status]||[sch.status,'neutral'];
-    var actions='';
+    var actions='<button class="btn ghost small" onclick="togglePreview(\\''+sch.id+'\\')">'
+      +(state.previewId===sch.id?'Fechar prévia':'Prévia')+'</button> ';
     if(sch.status==='agendado'||sch.status==='erro'||sch.status==='cancelado'){
       actions+='<button class="btn ghost small" onclick="editSchedule(\\''+sch.id+'\\')">Editar</button> '
         +'<button class="btn small" onclick="publishScheduleNow(\\''+sch.id+'\\')">Publicar agora</button> ';
@@ -2550,18 +2648,24 @@ async function viewSchedules(el){
       +'<td>'+esc(fmtDate(sch.scheduledAt))
       +(sch.publishedAt?'<div class="muted" style="font-size:12.5px">publicado em '+esc(fmtDate(sch.publishedAt))+'</div>':'')+'</td>'
       +'<td><span class="badge '+st[1]+'">'+st[0]+'</span>'
-      +(sch.error?'<div class="warn" style="font-size:12.5px;margin-top:6px;max-width:300px">'+esc(sch.error)+'</div>':'')+'</td>'
+      +(sch.error?'<div class="warn" style="font-size:12.5px;margin-top:6px;max-width:300px">'+esc(friendly(sch.error))+'</div>':'')+'</td>'
       +'<td style="white-space:nowrap">'+actions+'</td></tr>';
   }).join('');
   el.innerHTML='<h1>Agendamentos</h1>'
     +'<p class="subtitle">Programe Reels e posts do Instagram conectado e a plataforma publica sozinha no horário.</p>'
-    +'<div class="banner">Para publicar, a conta precisa estar conectada em <strong>Instagram</strong> e o app precisa da '
-    +'permissão de publicação da Meta (<strong>instagram_content_publish</strong>, liberada após o App Review). '
-    +'A mídia precisa estar em <strong>URL pública https</strong> — a Meta baixa o arquivo desse endereço.</div>'
+    +(isAdmin()
+      ? '<div class="banner">Para publicar, a conta precisa estar conectada em <strong>Instagram</strong> e o app precisa da '
+        +'permissão de publicação da Meta (<strong>instagram_content_publish</strong>, liberada após o App Review). '
+        +'A mídia precisa estar em <strong>URL pública https</strong> — a Meta baixa o arquivo desse endereço.</div>'
+      : '<div class="banner">Programe o post, confira na <strong>prévia</strong> como ele vai ficar e a gente publica no seu Instagram no horário escolhido. A mídia precisa estar num link público (https).</div>')
     +(d.instagramConnected
       ? '<p class="muted">Conta conectada: <strong>@'+esc(d.instagramUsername||'')+'</strong></p>'
-      : '<div class="banner err">Nenhum Instagram conectado neste espaço ainda. Conecte em Instagram para publicar.</div>')
+      : '<div class="banner err">Seu Instagram ainda não está conectado. Conecte na tela Instagram para os posts saírem.</div>')
     +'<p><button class="btn" onclick="newSchedule()">+ Novo agendamento</button></p>'
+    +(function(){
+      var pv=d.schedules.filter(function(x){return x.id===state.previewId})[0];
+      return pv?'<div style="margin:0 0 18px"><p class="preview-title">Prévia no Instagram</p>'+igPreview(pv)+'</div>':'';
+    })()
     +(d.schedules.length
       ? '<div class="card" style="padding:6px 14px"><table><thead><tr><th>Conteúdo</th><th>Quando</th><th>Status</th><th></th></tr></thead><tbody>'+rows+'</tbody></table></div>'
       : '<div class="card empty"><div class="big">▤</div><h2>Nenhum agendamento ainda</h2><p>Crie o primeiro e deixe a publicação por nossa conta.</p></div>');
@@ -2574,20 +2678,22 @@ function editSchedule(id){
 function viewScheduleEditor(el){
   var sch=state.editingSchedule;
   el.innerHTML='<h1>'+(sch.id?'Editar agendamento':'Novo agendamento')+'</h1>'
-    +'<p class="subtitle">A mídia precisa estar em URL pública https (vídeo para Reel, imagem para post/carrossel).</p>'
-    +'<div class="card" style="max-width:680px">'
-    +'<label>Tipo</label><select id="schType">'
+    +'<p class="subtitle">Preencha e veja ao lado como o post vai ficar no Instagram. A mídia precisa estar num link público https (vídeo para Reel, imagem para post).</p>'
+    +'<div class="sch-layout"><div class="card">'
+    +'<label>Tipo</label><select id="schType" onchange="updateSchedulePreview()">'
     +Object.keys(SCHEDULE_LABELS).map(function(t){
       return '<option value="'+t+'"'+(sch.type===t?' selected':'')+'>'+SCHEDULE_LABELS[t]+'</option>'}).join('')
     +'</select>'
-    +'<label>URL pública da mídia (https)</label>'
-    +'<input id="schMedia" placeholder="https://seudominio.com.br/video.mp4" value="'+esc(sch.mediaUrl||'')+'">'
-    +'<label>Legenda</label><textarea id="schCaption" rows="5" maxlength="2200" placeholder="Escreva a legenda com hashtags…">'+esc(sch.caption||'')+'</textarea>'
+    +'<label>Link público da mídia (https)</label>'
+    +'<input id="schMedia" placeholder="https://seudominio.com.br/video.mp4" value="'+esc(sch.mediaUrl||'')+'" oninput="updateSchedulePreview()">'
+    +'<label>Legenda</label><textarea id="schCaption" rows="5" maxlength="2200" placeholder="Escreva a legenda com hashtags…" oninput="updateSchedulePreview()">'+esc(sch.caption||'')+'</textarea>'
     +'<label>Data e hora da publicação</label>'
-    +'<input type="datetime-local" id="schWhen" value="'+toLocalInput(sch.scheduledAt)+'">'
+    +'<input type="datetime-local" id="schWhen" value="'+toLocalInput(sch.scheduledAt)+'" onchange="updateSchedulePreview()">'
     +'<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:6px">'
     +'<button class="btn" onclick="saveSchedule()">Salvar agendamento</button>'
-    +'<button class="btn ghost" onclick="state.editingSchedule=null;render()">Voltar</button></div></div>';
+    +'<button class="btn ghost" onclick="state.editingSchedule=null;render()">Voltar</button></div></div>'
+    +'<div class="preview-wrap"><p class="preview-title">Prévia no Instagram</p>'
+    +'<div id="schPreview">'+igPreview(sch)+'</div></div></div>';
 }
 async function saveSchedule(){
   var sch=state.editingSchedule;
@@ -2599,18 +2705,18 @@ async function saveSchedule(){
   try{
     if(sch.id)await api(scoped('/api/schedules/'+sch.id),{method:'PUT',body:JSON.stringify(body)});
     else await api(scoped('/api/schedules'),{method:'POST',body:JSON.stringify(body)});
-    state.editingSchedule=null;toast('Agendamento salvo.');render();
+    state.editingSchedule=null;toast('Pronto! Post programado para '+fmtDate(body.scheduledAt)+'.');render();
   }catch(e){toast(e.message)}
 }
 async function publishScheduleNow(id){
-  if(!confirm('Publicar este conteúdo agora no Instagram conectado?'))return;
+  if(!confirm('Publicar este post agora no seu Instagram?'))return;
   try{await api(scoped('/api/schedules/'+id+'/publish-now'),{method:'POST',body:'{}'});
-    toast('Publicado no Instagram.');}
+    toast('Post publicado no seu Instagram.');}
   catch(e){toast(e.message)}
   render();
 }
 async function cancelSchedule(id){
-  try{await api(scoped('/api/schedules/'+id+'/cancel'),{method:'POST',body:'{}'});toast('Agendamento cancelado.');}
+  try{await api(scoped('/api/schedules/'+id+'/cancel'),{method:'POST',body:'{}'});toast('Agendamento cancelado. O post não vai sair.');}
   catch(e){toast(e.message)}
   render();
 }
@@ -2628,7 +2734,7 @@ async function viewIntegrations(el){
       +(it.webhook.events.indexOf(name)>=0?' checked':'')+'> '+label+' <code>'+name+'</code></label>';
   };
   el.innerHTML='<h1>Integrações</h1>'
-    +'<p class="subtitle">Conecte este espaço às ferramentas que a empresa já usa. Tudo aqui vale só para <strong>'+esc(state.me.workspace.name)+'</strong>; tokens e chaves ficam guardados sem exibição.</p>'
+    +'<p class="subtitle">Conecte sua conta às ferramentas que você já usa. As chaves de acesso ficam guardadas com segurança e nunca aparecem na tela.</p>'
     +'<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr))">'
 
     +'<div class="card"><div class="row"><div><h2>Webhook de saída</h2>'
@@ -2679,7 +2785,7 @@ async function viewIntegrations(el){
     +'<div class="card"><div class="row"><div><h2>CRM e e-mail marketing</h2>'
     +'<p class="muted" style="line-height:1.6;margin:0">RD Station, HubSpot, Pipedrive, Mailchimp e afins entram pelo mesmo <strong>webhook de saída</strong> (direto ou via Zapier/Make), sem digitar lead na mão.</p></div>'
     +'<div style="flex:0 0 auto">'+intStatus(it.webhook.configured)+'</div></div>'
-    +'<p class="muted" style="line-height:1.6">O JSON leva workspace, campanha, contato completo e timestamp — pronto para mapear nos campos do CRM.</p>'
+    +'<p class="muted" style="line-height:1.6">Cada lead novo chega com nome, WhatsApp, e-mail, campanha e origem — pronto para entrar no seu CRM.</p>'
     +'<button class="btn ghost" onclick="testIntegration(\\'webhook\\')">Enviar teste</button></div>'
 
     +'</div>';
@@ -2692,27 +2798,27 @@ async function saveIntegration(body,msg){
 }
 function saveWebhook(){
   var events=Array.prototype.map.call(document.querySelectorAll('.whEvent:checked'),function(c){return c.value});
-  saveIntegration({webhook:{url:document.getElementById('whUrl').value,events:events}},'Webhook salvo.');
+  saveIntegration({webhook:{url:document.getElementById('whUrl').value,events:events}},'Pronto! Conexão salva.');
 }
 function saveWhatsapp(){
   saveIntegration({whatsapp:{phoneNumberId:document.getElementById('waPhoneId').value,
-    token:document.getElementById('waToken').value}},'WhatsApp salvo.');
+    token:document.getElementById('waToken').value}},'Pronto! WhatsApp salvo.');
 }
 function saveAi(){
   saveIntegration({ai:{enabled:document.getElementById('aiEnabled').checked,
     apiKey:document.getElementById('aiKey').value,
     model:document.getElementById('aiModel').value,
-    instructions:document.getElementById('aiInstructions').value}},'Agente de IA salvo.');
+    instructions:document.getElementById('aiInstructions').value}},'Pronto! Agente de IA salvo.');
 }
 function saveCalendar(){
-  saveIntegration({calendar:{link:document.getElementById('calLink').value}},'Link de agendamento salvo.');
+  saveIntegration({calendar:{link:document.getElementById('calLink').value}},'Pronto! Link de agendamento salvo.');
 }
 async function testIntegration(kind){
   try{
     var d=await api(scoped('/api/integrations/'+kind+'/test'),{method:'POST',body:'{}'});
-    toast(kind==='webhook'?'Teste enviado: o destino recebeu o JSON.'
+    toast(kind==='webhook'?'Teste enviado! A outra ferramenta recebeu os dados.'
       :kind==='whatsapp'?('WhatsApp conectado'+(d.displayPhoneNumber?': '+d.displayPhoneNumber:'')+'.')
-      :'Chave da OpenAI válida.');
+      :'Agente de IA conectado e funcionando.');
   }catch(e){toast(e.message)}
 }
 
