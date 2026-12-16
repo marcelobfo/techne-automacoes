@@ -39,7 +39,7 @@ const META_CONFIG_ID = process.env.META_CONFIG_ID || '';
 const GRAPH_API_VERSION = process.env.GRAPH_API_VERSION || 'v27.0';
 // Base da Graph API; o override existe só para testes locais com mock.
 const META_GRAPH_BASE = (process.env.META_GRAPH_BASE || 'https://graph.facebook.com').replace(/\/$/, '');
-const WEBHOOK_FIELDS = 'messages,messaging_postbacks,comments';
+const WEBHOOK_FIELDS = 'messages,messaging_postbacks,comments,messaging_handover,standby';
 const SESSION_TTL_MS = 7 * 24 * 3600 * 1000;
 const LOGIN_MAX_ATTEMPTS = Number(process.env.LOGIN_MAX_ATTEMPTS || 5);
 const LOGIN_LOCK_MS = Number(process.env.LOGIN_LOCK_MS || 15 * 60 * 1000);
@@ -714,7 +714,7 @@ async function handleWebhook(req, res, url) {
   console.log(`[webhook] evento recebido: object=${body.object || '?'} entries=${(body.entry || []).length}`);
   try {
     for (const entry of body.entry || []) {
-      for (const event of entry.messaging || []) {
+      for (const event of [...(entry.messaging || []), ...(entry.standby || [])]) {
         const accountId = entry.id || (event.recipient && event.recipient.id);
         const workspace = workspaceByInstagramAccount(accountId);
         console.log(`[webhook] direct entry=${entry.id || '?'} workspace=${workspace ? workspace.slug : 'NAO-ENCONTRADO'}`);
