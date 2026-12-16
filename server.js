@@ -643,7 +643,7 @@ async function subscribeInstagramWebhooks(workspace) {
       if (linkedId && linkedId !== String(ig.accountId)) continue;
       const sub = await graphFetch(`/${encodeURIComponent(page.id)}/subscribed_apps`, {
         method: 'POST', token: page.access_token || ig.accessToken,
-        form: { subscribed_fields: 'messages,messaging_postbacks,standby,messaging_handover' },
+        form: { subscribed_fields: 'messages,messaging_postbacks,standby' },
       });
       console.log(`[instagram] assinatura da pagina ${page.id}: HTTP ${sub.status} ${sub.ok ? 'ok' : graphErrorDetail(sub.data, sub.status)}`);
     }
