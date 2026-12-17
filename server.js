@@ -2259,6 +2259,8 @@ const PAGE = `<!doctype html>
   @media (prefers-reduced-motion:reduce){
     .demo-step{animation:none;opacity:1;transform:none}
   }
+  #menuBtn{display:none;background:transparent;border:0;color:#fff;font-size:22px;line-height:1;padding:6px 8px;cursor:pointer}
+  #menuOverlay{display:none}
   @media (max-width:900px){
     .shell{grid-template-columns:1fr}
     .sidebar{position:sticky;top:0;height:auto;flex-direction:row;align-items:center;
@@ -2267,16 +2269,22 @@ const PAGE = `<!doctype html>
     .brand .logo{font-size:14px}
     .brand small{display:none}
     .side-foot{display:none}
-    #nav{position:fixed;left:0;right:0;bottom:0;z-index:45;display:flex!important;
-      background:#fff;border-top:1px solid var(--line);padding:6px 6px calc(6px + env(safe-area-inset-bottom));
-      overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none}
-    #nav::-webkit-scrollbar{display:none}
-    .nav-item{flex:1 0 auto;width:auto;flex-direction:column;gap:3px;padding:7px 10px;
-      color:var(--muted);font-size:10.5px;border-radius:10px;text-align:center}
-    .nav-item:hover{background:transparent;color:var(--muted)}
-    .nav-item.active{background:#ecfeff;color:var(--accent-dark)}
-    .nav-item .ico{font-size:17px}
-    .main{padding:18px 16px 96px}
+    #menuBtn{display:block}
+    .sidebar{gap:10px}
+    #nav{position:fixed;top:0;left:0;bottom:0;width:min(280px,82vw);z-index:60;
+      display:flex!important;flex-direction:column;gap:2px;background:#14213d;
+      padding:74px 14px calc(18px + env(safe-area-inset-bottom));overflow-y:auto;
+      transform:translateX(-105%);transition:transform .25s ease;box-shadow:0 0 40px rgba(0,0,0,.35)}
+    body.menu-open #nav{transform:none}
+    #menuOverlay{position:fixed;inset:0;background:rgba(10,18,32,.45);z-index:55}
+    body.menu-open #menuOverlay{display:block}
+    body.menu-open{overflow:hidden}
+    .nav-item{width:100%;flex-direction:row;gap:11px;padding:12px 12px;
+      color:#c7d2e0;font-size:15px;border-radius:10px;text-align:left}
+    .nav-item:hover{background:rgba(255,255,255,.07);color:#fff}
+    .nav-item.active{background:rgba(255,255,255,.13);color:#fff}
+    .nav-item .ico{font-size:16px}
+    .main{padding:18px 16px 40px}
     .topbar{gap:10px}
     .user-chip{padding:5px 7px 5px 12px;font-size:13.5px}
     .grid{grid-template-columns:1fr 1fr;gap:11px}
@@ -2288,7 +2296,7 @@ const PAGE = `<!doctype html>
     th,td{padding:10px 8px;white-space:nowrap}
     td{white-space:normal;min-width:110px}
     .chat{min-height:70vh;border-radius:14px;padding:14px}
-    #toast{left:16px;right:16px;bottom:84px;max-width:none;text-align:center}
+    #toast{left:16px;right:16px;bottom:20px;max-width:none;text-align:center}
     #login{grid-template-columns:1fr}
     .login-hero{padding:30px 20px 26px}
     .login-hero h1{font-size:30px}
@@ -2301,7 +2309,6 @@ const PAGE = `<!doctype html>
   }
   @media (max-width:420px){
     .grid{grid-template-columns:1fr}
-    .nav-item{font-size:10px;padding:7px 7px}
   }
 </style>
 </head>
@@ -2363,8 +2370,10 @@ const PAGE = `<!doctype html>
   </section>
 </div>
 
+<div id="menuOverlay" onclick="toggleMenu(false)"></div>
 <div class="shell hidden" id="shell">
-  <aside class="sidebar">
+  <aside class="sidebar" id="sidebar">
+    <button id="menuBtn" aria-label="Abrir menu" onclick="toggleMenu()">☰</button>
     <div class="brand"><div class="logo">TECHNE <span>AUTOMAÇÕES</span></div><small>TECHNE DIGITAL</small></div>
     <nav id="nav" style="display:flex;flex-direction:column;gap:2px"></nav>
     <div class="side-foot">
@@ -2484,7 +2493,8 @@ function renderChrome(){
     +'<button class="btn ghost small" onclick="logout()">Sair</button>';
 }
 function switchWorkspace(id){state.workspaceId=id;state.editing=null;state.editingSchedule=null;state.previewId=null;state.simSession=null;state.simMessages=[];render()}
-function go(section){state.section=section;state.editing=null;state.editingSchedule=null;state.previewId=null;render()}
+function toggleMenu(open){document.body.classList.toggle('menu-open',open===undefined?!document.body.classList.contains('menu-open'):open)}
+function go(section){toggleMenu(false);state.section=section;state.editing=null;state.editingSchedule=null;state.previewId=null;render()}
 async function render(){
   renderChrome();
   var el=document.getElementById('app');
