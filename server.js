@@ -3470,11 +3470,16 @@ const PAGE = `<!doctype html>
   .shell.collapsed .side-foot,.shell.collapsed #workspacePicker{display:none}
   .shell.collapsed .nav-item{justify-content:center;font-size:0;padding:11px 0}
   .shell.collapsed .nav-item .ico{font-size:19px;margin:0}
-  .collapse-btn{margin-top:auto;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.18);
+  .collapse-btn{position:sticky;bottom:0;margin-top:auto;flex:0 0 auto;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.18);
     color:#dbe4f0;border-radius:10px;padding:9px;cursor:pointer;font-weight:800;font-size:13px}
   .collapse-btn:hover{background:rgba(255,255,255,.16)}
   .flow-canvas.expanded{position:fixed;inset:14px;z-index:90;height:auto;box-shadow:0 24px 60px rgba(0,0,0,.45)}
+  .flow-close{display:none}
+  .flow-canvas.expanded .flow-close{display:block;position:sticky;top:12px;left:calc(100% - 150px);z-index:95;
+    background:var(--ink);color:#fff;border:0;border-radius:999px;padding:10px 18px;font-weight:850;cursor:pointer;
+    box-shadow:0 8px 24px rgba(0,0,0,.35)}
   .sidebar{position:sticky;top:0;height:100vh;padding:22px 14px;display:flex;flex-direction:column;gap:2px;
+    overflow-y:auto;overflow-x:hidden;scrollbar-width:thin}
     background:var(--ink);color:#dbe4f0}
   .brand{padding:2px 10px 22px}
   .brand .logo{font-weight:800;letter-spacing:.08em;font-size:16px;line-height:1.25;color:#fff}
@@ -4099,10 +4104,17 @@ function applySidebar(){
 }
 function toggleFlowExpand(){
   var canvas=document.getElementById('flowCanvas');
+  if(!canvas)return;
   var expanded=canvas.classList.toggle('expanded');
   var btn=document.getElementById('flowExpandBtn');
   if(btn)btn.textContent=expanded?'⤡ Recolher editor':'⤢ Expandir editor';
 }
+document.addEventListener('keydown',function(e){
+  if(e.key==='Escape'){
+    var canvas=document.getElementById('flowCanvas');
+    if(canvas&&canvas.classList.contains('expanded'))toggleFlowExpand();
+  }
+});
 function toggleTheme(){
   var dark=!document.body.classList.contains('dark');
   document.body.classList.toggle('dark',dark);
@@ -4333,7 +4345,8 @@ function viewFlowEditor(el){
       }).join('')+'</div></div>'
     +'<div style="display:flex;justify-content:flex-end;margin-bottom:10px">'
     +'<button class="btn ghost small" id="flowExpandBtn" onclick="toggleFlowExpand()">⤢ Expandir editor</button></div>'
-    +'<div class="flow-wrap"><div class="flow-canvas" id="flowCanvas">'+flowArrows(c)
+    +'<div class="flow-wrap"><div class="flow-canvas" id="flowCanvas">'
+    +'<button class="flow-close" onclick="toggleFlowExpand()">✕ Fechar (Esc)</button>'+flowArrows(c)
     +c.steps.map(function(st,i){
         return '<div class="flow-node'+(i===state.selectedStep?' selected':'')+'" data-node="'+i+'" '
           +'style="left:'+st.x+'px;top:'+st.y+'px" onpointerdown="dragNode(event,'+i+')">'
