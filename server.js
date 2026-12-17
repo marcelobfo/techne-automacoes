@@ -120,7 +120,7 @@ function emptyIntegrations() {
   return {
     webhook: { url: '', events: ['lead.criado', 'conversa.iniciada'] },
     whatsapp: { phoneNumberId: '', token: '' },
-    ai: { enabled: false, provider: 'openai', apiKey: '', model: 'gpt-4o-mini', instructions: '', knowledge: '' },
+    ai: { enabled: false, provider: 'openai', apiKey: '', model: 'gpt-4o-mini', instructions: '', knowledge: '', knowledgeFiles: [] },
     calendar: { link: '' },
     sheets: { url: '' },
     zapier: { url: '' },
@@ -155,6 +155,8 @@ function publicIntegrations(workspace) {
     ai: { enabled: Boolean(it.ai.enabled), provider: it.ai.provider || 'openai',
       model: it.ai.model || 'gpt-4o-mini',
       instructions: it.ai.instructions || '', knowledge: it.ai.knowledge || '',
+      knowledgeFiles: (Array.isArray(it.ai.knowledgeFiles) ? it.ai.knowledgeFiles : [])
+        .map((f) => ({ name: f.name, size: f.size, text: f.text })),
       hasApiKey: Boolean(it.ai.apiKey),
       configured: Boolean(it.ai.enabled && it.ai.apiKey) },
     calendar: { link: it.calendar.link, configured: Boolean(it.calendar.link) },
@@ -443,7 +445,10 @@ async function aiReply(workspace, userText, extraInstructions = '') {
     `Você é o atendimento automático da empresa ${workspace.name} no Instagram. ` +
     'Responda de forma curta, simpática e em português, ajudando a pessoa e ' +
     'convidando para continuar a conversa. Não invente preços nem prazos.';
-  const kb = knowledgeChunks(ai.knowledge, userText);
+  const kbText = [ai.knowledge || '']
+    .concat((Array.isArray(ai.knowledgeFiles) ? ai.knowledgeFiles : []).map((f) => f.text || ''))
+    .join('\n\n');
+  const kb = knowledgeChunks(kbText, userText);
   if (kb) instructions += '\n\nBase de conhecimento da empresa (use só estas informações; se não estiver aqui, diga que vai confirmar):\n' + kb;
   if (extraInstructions) instructions += '\n\n' + extraInstructions;
   instructions = instructions.slice(0, 12000);
@@ -2009,6 +2014,15 @@ async function handleApi(req, res, url) {
           ({ openai: 'gpt-4o-mini', gemini: 'gemini-2.0-flash', claude: 'claude-haiku-4-5-20251001' })[it.ai.provider];
         it.ai.instructions = String(body.ai.instructions || '').slice(0, 4000);
         it.ai.knowledge = String(body.ai.knowledge || '').slice(0, 60000);
+        if (Array.isArray(body.ai.knowledgeFiles)) {
+          it.ai.knowledgeFiles = body.ai.knowledgeFiles.slice(0, 10)
+            .filter((f) => f && typeof f === 'object')
+            .map((f) => ({
+              name: String(f.name || 'arquivo.txt').slice(0, 120),
+              size: Math.min(Number(f.size) || 0, 500000),
+              text: String(f.text || '').slice(0, 120000),
+            }));
+        }
         const apiKey = String(body.ai.apiKey || '').trim();
         if (apiKey) it.ai.apiKey = apiKey; // vazio mantém a atual
         if (body.ai.clearApiKey) it.ai.apiKey = '';
@@ -3289,8 +3303,13 @@ async function viewIntegrations(el){
       +(it.webhook.events.indexOf(name)>=0?' checked':'')+'> '+label+' <code>'+name+'</code></label>';
   };
   el.innerHTML='<h1>Integrações</h1>'
-    +'<p class="subtitle">Conecte sua conta às ferramentas que você já usa. As chaves de acesso ficam guardadas com segurança e nunca aparecem na tela.</p>'
-    +'<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr))">'
+    +'<p class="subtitle">Conecte sua conta às ferramentas que você já usa. Toque em um card para abrir e editar aquela integração. As chaves ficam guardadas com segurança e nunca aparecem na tela.</p>'
+    +'<div class="card" style="margin-bottom:16px"><div class="row">'
+    +'<div><label>Buscar integração</label><input id="intSearch" placeholder="ex.: WhatsApp, Sheets, IA..." oninput="filterIntegrations()"></div>'
+    +'<div style="flex:0 0 auto"><label>Status</label><select id="intFilter" onchange="filterIntegrations()">'
+    +'<option value="todas">Todas</option><option value="ativas">Ativas</option><option value="inativas">Inativas</option></select></div>'
+    +'</div><p class="muted" id="intCount" style="margin:8px 0 0"></p></div>'
+    +'<div class="grid" id="intGrid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr))">'
 
     +'<div class="card"><div class="row"><div><h2>Webhook de saída</h2>'
     +'<p class="muted" style="line-height:1.6;margin:0">Avisamos outra ferramenta (POST JSON) quando um lead é criado/atualizado ou uma conversa começa.</p></div>'
@@ -3328,6 +3347,10 @@ async function viewIntegrations(el){
     +'<label>Base de conhecimento (RAG)</label><textarea id="aiKnowledge" rows="7" placeholder="Cole aqui preços, horários, serviços, regras, perguntas frequentes... Separe os assuntos por linha em branco: o agente busca os trechos certos para cada pergunta e responde só com base neles.">'
     +esc(it.ai.knowledge||'')+'</textarea>'
     +'<p class="muted" style="line-height:1.6">Quanto mais completa a base, menos a IA inventa. Atualize quando preços ou regras mudarem.</p>'
+    +'<label>Arquivos da base de conhecimento (até 10)</label>'
+    +'<input type="file" id="kbFiles" multiple accept=".txt,.md,.csv,.json,.log,text/plain,text/markdown,text/csv,application/json" onchange="addKnowledgeFiles(this)">'
+    +'<div id="kbList"></div>'
+    +'<p class="muted" style="line-height:1.6">Envie textos, tabelas de preço, cardápio, FAQ (arquivos .txt, .md, .csv ou .json, até 10). O agente busca nos arquivos o trecho certo para cada pergunta.</p>'
     +'<div style="display:flex;gap:9px;flex-wrap:wrap">'
     +'<button class="btn" onclick="saveAi()">Salvar</button>'
     +'<button class="btn ghost" onclick="testIntegration(\\'ai\\')">Testar chave</button></div></div>'
@@ -3368,6 +3391,46 @@ async function viewIntegrations(el){
 
     +'</div>';
   aiProviderHint();
+  kbState=(it.ai.knowledgeFiles||[]).slice(0,10);
+  renderKbList();
+  enhanceIntegrationCards();
+}
+function enhanceIntegrationCards(){
+  var cards=document.querySelectorAll('#intGrid > .card');
+  cards.forEach(function(card){
+    var head=card.querySelector('.row');
+    var title=head?head.querySelector('h2'):null;
+    var badge=card.querySelector('.badge');
+    card.dataset.name=title?title.textContent.toLowerCase():'';
+    card.dataset.active=(badge&&/Conectado|Ligado|Configurado/.test(badge.textContent))?'1':'0';
+    var body=document.createElement('div');
+    body.className='int-body';body.style.display='none';
+    while(card.children.length>1)body.appendChild(card.children[1]);
+    card.appendChild(body);
+    if(head){head.style.cursor='pointer';head.title='Toque para abrir e editar';
+      head.addEventListener('click',function(){
+        var open=body.style.display!=='none';
+        document.querySelectorAll('#intGrid .int-body').forEach(function(b){b.style.display='none'});
+        body.style.display=open?'none':'block';
+      });}
+    var hint=document.createElement('p');
+    hint.className='muted';hint.style.margin='10px 0 0';hint.textContent='Toque no card para editar ▾';
+    card.insertBefore(hint,body);
+  });
+  filterIntegrations();
+}
+function filterIntegrations(){
+  var q=(document.getElementById('intSearch').value||'').toLowerCase();
+  var f=document.getElementById('intFilter').value;
+  var shown=0,active=0,total=0;
+  document.querySelectorAll('#intGrid > .card').forEach(function(card){
+    total++;if(card.dataset.active==='1')active++;
+    var ok=(!q||card.dataset.name.indexOf(q)>=0)
+      &&(f==='todas'||(f==='ativas'&&card.dataset.active==='1')||(f==='inativas'&&card.dataset.active!=='1'));
+    card.style.display=ok?'':'none';if(ok)shown++;
+  });
+  var c=document.getElementById('intCount');
+  if(c)c.textContent=shown+' de '+total+' integrações · '+active+' ativa(s) · '+(total-active)+' inativa(s)';
 }
 async function saveIntegration(body,msg){
   try{
@@ -3390,13 +3453,42 @@ function aiProviderHint(){
     claude:'Claude: chave em console.anthropic.com. Modelos: claude-haiku-4-5-20251001 (econômico), claude-sonnet-4-5.'};
   var el=document.getElementById('aiHint');if(el)el.textContent=hints[p]||'';
 }
+var kbState=[];
+function renderKbList(){
+  var el=document.getElementById('kbList');if(!el)return;
+  el.innerHTML=kbState.length?kbState.map(function(f,i){
+    return '<div class="row" style="align-items:center;margin:6px 0"><div>▤ '+esc(f.name)
+      +' <span class="muted">('+Math.max(1,Math.round((f.text||'').length/1024))+' KB de texto)</span></div>'
+      +'<div style="flex:0 0 auto"><button class="btn danger small" onclick="removeKnowledgeFile('+i+')">Remover</button></div></div>';
+  }).join('')+'<p class="muted">'+kbState.length+' de 10 arquivos. Clique em Salvar para gravar.</p>'
+    :'<p class="muted">Nenhum arquivo ainda.</p>';
+}
+function removeKnowledgeFile(i){kbState.splice(i,1);renderKbList()}
+function addKnowledgeFiles(input){
+  var files=Array.prototype.slice.call(input.files||[]);
+  var room=10-kbState.length;
+  if(files.length>room){toast('Limite de 10 arquivos na base. Remova algum antes.');files=files.slice(0,room)}
+  var pending=files.length;
+  if(!pending)return;
+  files.forEach(function(file){
+    var reader=new FileReader();
+    reader.onload=function(){
+      kbState.push({name:file.name,size:file.size,text:String(reader.result||'').slice(0,120000)});
+      if(--pending===0){renderKbList();toast('Arquivo(s) adicionado(s). Clique em Salvar.')}
+    };
+    reader.onerror=function(){if(--pending===0)renderKbList();toast('Não consegui ler '+file.name)};
+    reader.readAsText(file);
+  });
+  input.value='';
+}
 function saveAi(){
   saveIntegration({ai:{enabled:document.getElementById('aiEnabled').checked,
     provider:document.getElementById('aiProvider').value,
     apiKey:document.getElementById('aiKey').value,
     model:document.getElementById('aiModel').value,
     instructions:document.getElementById('aiInstructions').value,
-    knowledge:document.getElementById('aiKnowledge').value}},'Pronto! Agente de IA salvo.');
+    knowledge:document.getElementById('aiKnowledge').value,
+    knowledgeFiles:kbState}},'Pronto! Agente de IA salvo.');
 }
 function saveDest(dest){
   var body={};body[dest]={url:document.getElementById(dest+'Url').value};
