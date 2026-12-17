@@ -227,9 +227,10 @@ async function initPostgres() {
       if (!db.settings.smtp) db.settings.smtp = { host: '', port: 587, secure: false, user: '', pass: '', from: '' };
       if (!Array.isArray(db.passwordResets)) db.passwordResets = [];
   if (!db.settings.billing) db.settings.billing = { enabled: false, environment: 'sandbox',
-    apiKey: '', webhookToken: '', planName: 'Plano Techne Automações', planValue: 147 };
+    apiKey: '', webhookToken: '', planName: 'Plano Techne Automações', planValue: 147, plans: [] };
   if (!Array.isArray(db.subscriptions)) db.subscriptions = [];
   if (!Array.isArray(db.payments)) db.payments = [];
+  if (!db.settings.social) db.settings.social = { googleClientId: '', googleClientSecret: '' };
       ensureAdminUser();
       console.log('[postgres] dados carregados do Postgres.');
     } else {
@@ -267,9 +268,10 @@ function loadDb() {
   if (!db.settings.smtp) db.settings.smtp = { host: '', port: 587, secure: false, user: '', pass: '', from: '' };
   if (!Array.isArray(db.passwordResets)) db.passwordResets = [];
   if (!db.settings.billing) db.settings.billing = { enabled: false, environment: 'sandbox',
-    apiKey: '', webhookToken: '', planName: 'Plano Techne Automações', planValue: 147 };
+    apiKey: '', webhookToken: '', planName: 'Plano Techne Automações', planValue: 147, plans: [] };
   if (!Array.isArray(db.subscriptions)) db.subscriptions = [];
   if (!Array.isArray(db.payments)) db.payments = [];
+  if (!db.settings.social) db.settings.social = { googleClientId: '', googleClientSecret: '' };
   ensureAdminUser();
 }
 function saveDb() {
@@ -1613,7 +1615,7 @@ async function sendMail(to, subject, text) {
 function billingSettings() {
   if (!db.settings) db.settings = {};
   if (!db.settings.billing) db.settings.billing = { enabled: false, environment: 'sandbox',
-    apiKey: '', webhookToken: '', planName: 'Plano Techne Automações', planValue: 147 };
+    apiKey: '', webhookToken: '', planName: 'Plano Techne Automações', planValue: 147, plans: [] };
   return db.settings.billing;
 }
 function asaasBase() {
@@ -1638,6 +1640,7 @@ function asaasError(data, status) {
 }
 function upsertPaymentRecord(workspaceId, payment, event) {
   if (!Array.isArray(db.payments)) db.payments = [];
+  if (!db.settings.social) db.settings.social = { googleClientId: '', googleClientSecret: '' };
   let rec = db.payments.find((p) => p.id === payment.id);
   if (!rec) { rec = { id: payment.id, workspaceId }; db.payments.unshift(rec); }
   rec.workspaceId = workspaceId || rec.workspaceId;
@@ -1710,6 +1713,12 @@ async function handleApi(req, res, url) {
     });
   }
 
+  if (resource === 'plans' && req.method === 'GET') {
+    const b = billingSettings();
+    return sendJson(res, 200, { plans: [{ id: 'base', name: b.planName, value: Number(b.planValue) || 147 }]
+      .concat(Array.isArray(b.plans) ? b.plans : []) });
+  }
+
   /* ---------- cadastro público com checkout (Asaas) ---------- */
   if (resource === 'signup' && req.method === 'POST') {
     const b = billingSettings();
@@ -1738,9 +1747,13 @@ async function handleApi(req, res, url) {
         name: company, email: valid.email, cpfCnpj, externalReference: ws.id, notificationDisabled: false } });
       if (!cust.ok) return sendJson(res, 502, { ok: false, error: asaasError(cust.data, cust.status) });
       const due = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+      const chosenPlan = (Array.isArray(b.plans) ? b.plans : [])
+        .find((p) => p.id === String(body.planId || ''));
+      const planValue = chosenPlan ? Number(chosenPlan.value) : (Number(b.planValue) || 147);
+      const planName = chosenPlan ? chosenPlan.name : (b.planName || 'Techne Automações');
       const subRes = await asaasFetch('/subscriptions', { method: 'POST', body: {
-        customer: cust.data.id, billingType: 'UNDEFINED', value: Number(b.planValue) || 147,
-        nextDueDate: due, cycle: 'MONTHLY', description: b.planName || 'Techne Automações',
+        customer: cust.data.id, billingType: 'UNDEFINED', value: planValue,
+        nextDueDate: due, cycle: 'MONTHLY', description: planName,
         externalReference: ws.id } });
       if (!subRes.ok) return sendJson(res, 502, { ok: false, error: asaasError(subRes.data, subRes.status) });
       const pays = await asaasFetch(`/subscriptions/${encodeURIComponent(subRes.data.id)}/payments`);
@@ -1750,7 +1763,7 @@ async function handleApi(req, res, url) {
       db.campaigns.push(...starterCampaigns(ws.id, company));
       if (!Array.isArray(db.subscriptions)) db.subscriptions = [];
       db.subscriptions.unshift({ workspaceId: ws.id, customerId: cust.data.id,
-        subscriptionId: subRes.data.id, status: 'pending', value: Number(b.planValue) || 147,
+        subscriptionId: subRes.data.id, status: 'pending', value: planValue, planName,
         cycle: 'MONTHLY', nextDueDate: subRes.data.nextDueDate || due,
         lastPaymentStatus: first ? first.status : '', createdAt: now(), updatedAt: now() });
       if (first) upsertPaymentRecord(ws.id, first, 'PAYMENT_CREATED');
@@ -1773,9 +1786,10 @@ async function handleApi(req, res, url) {
       const token = crypto.randomBytes(32).toString('hex');
       if (!Array.isArray(db.passwordResets)) db.passwordResets = [];
   if (!db.settings.billing) db.settings.billing = { enabled: false, environment: 'sandbox',
-    apiKey: '', webhookToken: '', planName: 'Plano Techne Automações', planValue: 147 };
+    apiKey: '', webhookToken: '', planName: 'Plano Techne Automações', planValue: 147, plans: [] };
   if (!Array.isArray(db.subscriptions)) db.subscriptions = [];
   if (!Array.isArray(db.payments)) db.payments = [];
+  if (!db.settings.social) db.settings.social = { googleClientId: '', googleClientSecret: '' };
       db.passwordResets = db.passwordResets.filter((r) => r.userId !== target.id);
       db.passwordResets.push({
         userId: target.id,
@@ -1872,6 +1886,55 @@ async function handleApi(req, res, url) {
     } });
   }
 
+  if (resource === 'subscription') {
+    const b = billingSettings();
+    const plans = [{ id: 'base', name: b.planName, value: Number(b.planValue) || 147, description: 'Plano principal' }]
+      .concat(Array.isArray(b.plans) ? b.plans : []);
+    const sub = (db.subscriptions || []).find((x) => x.workspaceId === workspace.id) || null;
+    if (req.method === 'GET' && !parts[2]) {
+      return sendJson(res, 200, {
+        subscription: sub ? { status: sub.status, value: sub.value, planName: sub.planName || b.planName,
+          nextDueDate: sub.nextDueDate || '', lastPaymentStatus: sub.lastPaymentStatus || '' } : null,
+        plans,
+        payments: (db.payments || []).filter((p) => p.workspaceId === workspace.id).slice(0, 24)
+          .map((p) => ({ status: p.status, value: p.value, dueDate: p.dueDate,
+            invoiceUrl: p.invoiceUrl, billingType: p.billingType })),
+      });
+    }
+    if (req.method === 'POST' && parts[2] === 'cancel') {
+      if (!sub || !sub.subscriptionId) return sendJson(res, 404, { ok: false, error: 'Nenhuma assinatura ativa encontrada.' });
+      if (b.apiKey) {
+        const r = await asaasFetch(`/subscriptions/${encodeURIComponent(sub.subscriptionId)}`, { method: 'DELETE' });
+        if (!r.ok && r.status !== 404) return sendJson(res, 502, { ok: false, error: asaasError(r.data, r.status) });
+      }
+      sub.status = 'cancelled';
+      sub.cancelledAt = now();
+      sub.updatedAt = now();
+      audit(user, 'billing.cancelled_by_client', `"${workspace.name}" cancelou a assinatura.`, workspace.id);
+      saveDb();
+      return sendJson(res, 200, { ok: true, message: 'Assinatura cancelada. Você mantém o acesso até o fim do período já pago.' });
+    }
+    if (req.method === 'POST' && parts[2] === 'change-plan') {
+      const body = await readBody(req);
+      const plan = plans.find((p) => p.id === String(body.planId || ''));
+      if (!plan) return sendJson(res, 400, { ok: false, error: 'Plano não encontrado.' });
+      if (!sub || !sub.subscriptionId) return sendJson(res, 404, { ok: false, error: 'Nenhuma assinatura ativa encontrada.' });
+      if (b.apiKey) {
+        const r = await asaasFetch(`/subscriptions/${encodeURIComponent(sub.subscriptionId)}`, {
+          method: 'PUT', body: { value: Number(plan.value), description: plan.name, updatePendingPayments: true } });
+        if (!r.ok) return sendJson(res, 502, { ok: false, error: asaasError(r.data, r.status) });
+      }
+      sub.value = Number(plan.value);
+      sub.planName = plan.name;
+      if (sub.status === 'cancelled') sub.status = 'active';
+      sub.updatedAt = now();
+      audit(user, 'billing.plan_changed', `"${workspace.name}" mudou para o plano ${plan.name}.`, workspace.id);
+      saveDb();
+      return sendJson(res, 200, { ok: true, message: `Plano alterado para ${plan.name}. O novo valor vale já na próxima fatura.` });
+    }
+    return sendJson(res, 404, { ok: false, error: 'Rota não encontrada.' });
+  }
+
   if (resource === 'admin' && parts[2] === 'billing') {
     if (user.role !== 'admin') return sendJson(res, 403, { ok: false, error: 'Apenas o super admin.' });
     const b = billingSettings();
@@ -1880,7 +1943,11 @@ async function handleApi(req, res, url) {
         billing: { enabled: Boolean(b.enabled), environment: b.environment,
           planName: b.planName, planValue: b.planValue, hasApiKey: Boolean(b.apiKey),
           hasWebhookToken: Boolean(b.webhookToken),
-          webhookUrl: (process.env.APP_URL || 'https://automacoes.technedigital.com.br') + '/webhook/asaas' },
+          webhookUrl: (process.env.APP_URL || 'https://automacoes.technedigital.com.br') + '/webhook/asaas',
+          plans: Array.isArray(b.plans) ? b.plans : [],
+          social: { googleClientId: (db.settings.social || {}).googleClientId || '',
+            hasGoogleSecret: Boolean((db.settings.social || {}).googleClientSecret),
+            googleRedirectUri: (process.env.APP_URL || 'https://automacoes.technedigital.com.br') + '/auth/google/callback' } },
         subscriptions: (db.subscriptions || []).map((sub) => ({
           ...sub,
           workspaceName: (db.workspaces.find((w) => w.id === sub.workspaceId) || {}).name || '',
@@ -1902,6 +1969,19 @@ async function handleApi(req, res, url) {
       if (body.clearApiKey) b.apiKey = '';
       if (String(body.webhookToken || '').trim()) b.webhookToken = String(body.webhookToken).trim();
       if (body.clearWebhookToken) b.webhookToken = '';
+      if (Array.isArray(body.plans)) {
+        b.plans = body.plans.slice(0, 10).map((p, i) => ({
+          id: String(p.id || ('plano-' + (i + 1))).slice(0, 40),
+          name: String(p.name || '').trim().slice(0, 80),
+          value: Math.max(1, Number(p.value) || 0),
+          description: String(p.description || '').trim().slice(0, 200),
+        })).filter((p) => p.name && p.value > 0);
+      }
+      if (!db.settings.social) db.settings.social = { googleClientId: '', googleClientSecret: '' };
+      if (body.googleClientId != null) db.settings.social.googleClientId = String(body.googleClientId).trim();
+      if (String(body.googleClientSecret || '').trim()) {
+        db.settings.social.googleClientSecret = String(body.googleClientSecret).trim();
+      }
       audit(user, 'billing.settings_updated', 'Configuração do Asaas atualizada.');
       saveDb();
       return sendJson(res, 200, { ok: true });
@@ -2600,6 +2680,17 @@ const PAGE = `<!doctype html>
     --warn:#b45309;--danger:#b91c1c;--radius:14px;
     --shadow:0 1px 2px rgba(16,24,40,.06),0 1px 3px rgba(16,24,40,.08);
   }
+  body.dark{
+    --bg:#0f141c;--panel:#171f2b;--ink:#e8eef6;--text:#dbe4ef;--muted:#93a5ba;
+    --line:#273344;--accent:#22a7c9;--accent-dark:#1b8aa6;--ok:#4ade80;
+    --warn:#fbbf24;--danger:#f87171;
+    --shadow:0 1px 2px rgba(0,0,0,.35),0 1px 3px rgba(0,0,0,.4);
+  }
+  body.dark input,body.dark select,body.dark textarea{background:#101825;color:var(--text);border-color:var(--line)}
+  body.dark .sidebar{background:#0b1018}
+  body.dark .card{background:var(--panel)}
+  body.dark th{color:var(--muted)}
+  body.dark code{background:#101825;color:var(--text)}
   *{box-sizing:border-box}
   html,body{margin:0;padding:0}
   body{font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:var(--text);
@@ -2918,6 +3009,7 @@ const PAGE = `<!doctype html>
         onkeydown="if(event.key==='Enter')doLogin()">
       <p id="loginError" class="warn" style="min-height:20px;margin:0 0 10px"></p>
       <button class="btn" onclick="doLogin()">Entrar na plataforma →</button>
+      <a href="/auth/google" class="btn ghost" style="width:100%;display:block;text-align:center;margin-top:10px;text-decoration:none">Entrar com Google</a>
       <p style="text-align:center;margin:14px 0 0"><a href="#" onclick="forgotPassword(event)" style="color:#0e7490;font-weight:700;text-decoration:none">Esqueci minha senha</a>
       · <a href="/cadastro" style="color:#0e7490;font-weight:700;text-decoration:none">Criar conta</a></p>
       <p id="forgotMsg" class="muted" style="text-align:center;line-height:1.6"></p>
@@ -2963,7 +3055,7 @@ var SECTIONS=[
   ['schedules','Agendamentos','▤'],
   ['integrations','Integrações','⇄',true],
   ['clients','Clientes','♟',true],['billing','Financeiro','$',true],['audit','Auditoria','☰',true],
-  ['settings','Minha conta','⚙']
+  ['subscription','Minha assinatura','$'],['settings','Minha conta','⚙']
 ];
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){
   return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
@@ -3037,6 +3129,16 @@ async function boot(){
   renderChrome();
   render();
 }
+function applyTheme(){
+  var t='light';try{t=localStorage.getItem('techne-theme')||'light'}catch(e){}
+  document.body.classList.toggle('dark',t==='dark');
+}
+function toggleTheme(){
+  var dark=!document.body.classList.contains('dark');
+  document.body.classList.toggle('dark',dark);
+  try{localStorage.setItem('techne-theme',dark?'dark':'light')}catch(e){}
+}
+applyTheme();
 function renderChrome(){
   var isAdmin=state.me.user.role==='admin';
   document.getElementById('nav').innerHTML=SECTIONS
@@ -3057,6 +3159,7 @@ function renderChrome(){
     '<div><div style="font-weight:850;font-size:14px">'+esc(state.me.user.name)+'</div>'
     +'<div class="muted" style="font-size:12px">'+esc(state.me.user.email)+'</div></div>'
     +'<div class="avatar">'+esc(initials(state.me.user.name))+'</div>'
+    +'<button class="btn ghost small" onclick="toggleTheme()" title="Modo escuro/claro">◐</button>'
     +'<button class="btn ghost small" onclick="logout()">Sair</button>';
 }
 function switchWorkspace(id){state.workspaceId=id;state.editing=null;state.editingSchedule=null;state.previewId=null;state.simSession=null;state.simMessages=[];render()}
@@ -3077,6 +3180,7 @@ async function render(){
     else if(state.section==='clients')await viewClients(el);
     else if(state.section==='billing')await viewBilling(el);
     else if(state.section==='audit')await viewAudit(el);
+    else if(state.section==='subscription')await viewSubscription(el);
     else if(state.section==='settings')viewSettings(el);
   }catch(e){
     if(e.message!=='nao autenticado')
@@ -3964,7 +4068,21 @@ async function viewBilling(el){
     +(b.hasWebhookToken?'Token configurado — deixe vazio para manter':'Crie um token e use o mesmo no webhook do Asaas')+'">'
     +'<p class="muted" style="line-height:1.6">No painel do Asaas, em <strong>Integrações → Webhooks</strong>, cadastre esta URL com o mesmo token:<br><code>'+esc(b.webhookUrl)+'</code><br>'
     +'Eventos: cobranças e assinaturas (pagamento criado, confirmado, recebido, vencido). Página de cadastro: <code>/cadastro</code></p>'
-    +'<div style="display:flex;gap:9px;flex-wrap:wrap">'
+    +'<h3 style="margin:20px 0 6px">Planos extras (upgrade)</h3>'
+    +'<p class="muted">Além do plano principal, cadastre planos maiores para o cliente fazer upgrade em Minha assinatura.</p>'
+    +'<div id="extraPlans">'+(b.plans||[]).map(function(p,i){
+        return '<div class="row" style="margin-bottom:8px"><div><input data-plan-name="'+i+'" value="'+esc(p.name)+'" placeholder="Nome do plano"></div>'
+          +'<div><input data-plan-value="'+i+'" type="number" step="0.01" min="1" value="'+esc(p.value)+'" placeholder="Valor/mês"></div>'
+          +'<div><input data-plan-desc="'+i+'" value="'+esc(p.description||'')+'" placeholder="Descrição curta"></div></div>';
+      }).join('')+'</div>'
+    +'<button class="btn ghost small" onclick="addExtraPlan()">+ Adicionar plano</button>'
+    +'<h3 style="margin:20px 0 6px">Login social (Google)</h3>'
+    +'<p class="muted" style="line-height:1.6">Crie um cliente OAuth no Google Cloud Console e cadastre este redirecionamento:<br><code>'+esc(b.social.googleRedirectUri)+'</code><br>'
+    +'Quem entra com Google e ainda não é cliente cai direto no cadastro/checkout.</p>'
+    +'<label>Google Client ID</label><input id="googleClientId" value="'+esc(b.social.googleClientId)+'" placeholder="...apps.googleusercontent.com">'
+    +'<label>Google Client Secret</label><input id="googleClientSecret" type="password" autocomplete="off" placeholder="'
+    +(b.social.hasGoogleSecret?'Segredo configurado — deixe vazio para manter':'GOCSPX-...')+'">'
+    +'<div style="display:flex;gap:9px;flex-wrap:wrap;margin-top:16px">'
     +'<button class="btn" onclick="saveBilling()">Salvar configuração</button>'
     +'<button class="btn ghost" onclick="testBilling()">Testar conexão</button>'
     +'<button class="btn ghost" onclick="syncBilling()">Sincronizar faturas</button></div></div>'
@@ -3990,6 +4108,24 @@ async function viewBilling(el){
       :'<p class="muted">Nenhuma fatura ainda.</p>')
     +'</div>';
 }
+function addExtraPlan(){
+  var wrap=document.getElementById('extraPlans');var i=wrap.children.length;
+  var div=document.createElement('div');div.className='row';div.style.marginBottom='8px';
+  div.innerHTML='<div><input data-plan-name="'+i+'" placeholder="Nome do plano"></div>'
+    +'<div><input data-plan-value="'+i+'" type="number" step="0.01" min="1" placeholder="Valor/mês"></div>'
+    +'<div><input data-plan-desc="'+i+'" placeholder="Descrição curta"></div>';
+  wrap.appendChild(div);
+}
+function collectExtraPlans(){
+  var plans=[];var names=document.querySelectorAll('[data-plan-name]');
+  names.forEach(function(input){
+    var i=input.getAttribute('data-plan-name');
+    var value=document.querySelector('[data-plan-value="'+i+'"]').value;
+    var desc=document.querySelector('[data-plan-desc="'+i+'"]').value;
+    if(input.value.trim()&&Number(value)>0)plans.push({id:'plano-'+i,name:input.value.trim(),value:Number(value),description:desc.trim()});
+  });
+  return plans;
+}
 async function saveBilling(){
   try{
     await api('/api/admin/billing',{method:'PUT',body:JSON.stringify({
@@ -3998,7 +4134,10 @@ async function saveBilling(){
       planName:document.getElementById('billPlanName').value,
       planValue:Number(document.getElementById('billPlanValue').value),
       apiKey:document.getElementById('billApiKey').value,
-      webhookToken:document.getElementById('billWebhookToken').value})});
+      webhookToken:document.getElementById('billWebhookToken').value,
+      plans:collectExtraPlans(),
+      googleClientId:document.getElementById('googleClientId').value,
+      googleClientSecret:document.getElementById('googleClientSecret').value})});
     toast('Configuração do Asaas salva.');render();
   }catch(e){toast(e.message)}
 }
@@ -4010,6 +4149,53 @@ async function testBilling(){
 async function syncBilling(){
   try{var d=await api('/api/admin/billing/sync',{method:'POST',body:'{}'});
     toast('Sincronizado: '+d.updated+' fatura(s) conferida(s).');render()}
+  catch(e){toast(e.message)}
+}
+
+async function viewSubscription(el){
+  var d=await api(scoped('/api/subscription'));var sub=d.subscription;
+  el.innerHTML='<h1>Minha assinatura</h1>'
+    +'<p class="subtitle">Seu plano mensal da Techne Automações, faturas e opções de troca ou cancelamento.</p>'
+    +(sub?'<div class="card" style="margin-bottom:16px"><h2>'+esc(sub.planName||'Plano mensal')+'</h2>'
+      +'<p>'+payStatusBadge(sub.status)+' <strong>'+money(sub.value)+'/mês</strong>'
+      +(sub.nextDueDate?' · próximo vencimento: <strong>'+esc(sub.nextDueDate)+'</strong>':'')+'</p>'
+      +(sub.status!=='cancelled'
+        ?'<button class="btn ghost" onclick="cancelSubscription()">Cancelar assinatura</button>'
+        :'<p class="muted">Assinatura cancelada. Para voltar, escolha um plano abaixo.</p>')
+      +'</div>'
+      :'<div class="card" style="margin-bottom:16px"><p class="muted">Nenhuma assinatura ativa nesta conta. '
+        +'Se você é cliente da Techne, fale com a gente para ativar.</p></div>')
+    +'<div class="card" style="margin-bottom:16px"><h2>Planos disponíveis</h2>'
+    +'<div class="grid">'+d.plans.map(function(p){
+        var current=sub&&Number(sub.value)===Number(p.value)&&sub.status!=='cancelled';
+        return '<div class="card" style="box-shadow:none"><div style="font-weight:850">'+esc(p.name)+'</div>'
+          +'<div class="metric" style="font-size:26px">'+money(p.value)+'<span style="font-size:14px;color:var(--muted)">/mês</span></div>'
+          +(p.description?'<p class="muted">'+esc(p.description)+'</p>':'')
+          +(current?'<span class="badge on">● Plano atual</span>'
+            :'<button class="btn small" onclick="changePlan(\\''+p.id+'\\')">'
+              +((sub&&Number(p.value)>Number(sub.value))?'Fazer upgrade':'Mudar para este plano')+'</button>')
+          +'</div>';
+      }).join('')+'</div></div>'
+    +'<div class="card"><h2>Suas faturas</h2>'
+    +(d.payments.length?'<table><tr><th>Status</th><th>Valor</th><th>Vencimento</th><th>Forma</th><th></th></tr>'
+      +d.payments.map(function(p){
+        return '<tr><td>'+payStatusBadge(p.status)+'</td><td>'+money(p.value)+'</td><td>'+esc(p.dueDate||'—')+'</td>'
+          +'<td>'+esc(p.billingType||'—')+'</td>'
+          +'<td>'+(p.invoiceUrl?'<a href="'+esc(p.invoiceUrl)+'" target="_blank" rel="noopener">Abrir fatura</a>':'')+'</td></tr>';
+      }).join('')+'</table>'
+      :'<p class="muted">Nenhuma fatura ainda.</p>')
+    +'</div>';
+}
+async function cancelSubscription(){
+  if(!confirm('Cancelar sua assinatura? Você mantém o acesso até o fim do período já pago.'))return;
+  try{var d=await api(scoped('/api/subscription/cancel'),{method:'POST',body:'{}'});
+    toast(d.message);render()}
+  catch(e){toast(e.message)}
+}
+async function changePlan(planId){
+  if(!confirm('Mudar de plano? O novo valor vale já na próxima fatura.'))return;
+  try{var d=await api(scoped('/api/subscription/change-plan'),{method:'POST',body:JSON.stringify({planId:planId})});
+    toast(d.message);render()}
   catch(e){toast(e.message)}
 }
 
@@ -4273,14 +4459,27 @@ button{width:100%;margin-top:20px;padding:13px;border:0;border-radius:10px;backg
 <label>E-mail</label><input id="email" type="email" placeholder="voce@empresa.com.br">
 <label>CPF ou CNPJ (para a cobrança)</label><input id="cpfCnpj" placeholder="Somente números">
 <label>Senha</label><input id="password" type="password" placeholder="Mínimo 8 caracteres">
+<label>Plano</label><select id="planId" style="width:100%;padding:12px;border:1px solid #cfd9e4;border-radius:10px;font-size:15px;background:#fff"></select>
 <button onclick="signup()">Criar conta e ir para o pagamento</button><div id="msg"></div>
 <p style="text-align:center"><a href="/" style="color:#0e7490;font-weight:700;text-decoration:none">Já tenho conta</a></p></div>
 <script>
+(function(){
+  var q=new URLSearchParams(location.search);
+  if(q.get('nome'))document.getElementById('name').value=q.get('nome');
+  if(q.get('email'))document.getElementById('email').value=q.get('email');
+  fetch('/api/plans').then(function(r){return r.json()}).then(function(d){
+    var sel=document.getElementById('planId');
+    sel.innerHTML=(d.plans||[]).map(function(p){
+      return '<option value="'+p.id+'">'+p.name+' — R$ '+Number(p.value).toLocaleString('pt-BR',{minimumFractionDigits:2})+'/mês</option>';
+    }).join('')||'<option value="">Plano mensal</option>';
+  }).catch(function(){});
+})();
 async function signup(){
   var msg=document.getElementById('msg');msg.textContent='Criando sua conta...';
   var body={company:document.getElementById('company').value,name:document.getElementById('name').value,
     email:document.getElementById('email').value,cpfCnpj:document.getElementById('cpfCnpj').value,
-    password:document.getElementById('password').value};
+    password:document.getElementById('password').value,
+    planId:document.getElementById('planId').value};
   var r=await fetch('/api/signup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   var d=await r.json().catch(function(){return{}});
   if(r.ok&&d.checkoutUrl){msg.textContent='Conta criada! Redirecionando para o pagamento seguro do Asaas...';location.href=d.checkoutUrl;}
@@ -4356,6 +4555,60 @@ const server = http.createServer(async (req, res) => {
       saveDb();
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ ok: true }));
+    }
+    if (url.pathname === '/auth/google') {
+      const social = db.settings.social || {};
+      if (!social.googleClientId) {
+        res.writeHead(302, { Location: '/?social=nao-configurado' });
+        return res.end();
+      }
+      const redirectUri = (process.env.APP_URL || 'https://automacoes.technedigital.com.br') + '/auth/google/callback';
+      const params = new URLSearchParams({ client_id: social.googleClientId, redirect_uri: redirectUri,
+        response_type: 'code', scope: 'openid email profile', prompt: 'select_account' });
+      res.writeHead(302, { Location: 'https://accounts.google.com/o/oauth2/v2/auth?' + params.toString() });
+      return res.end();
+    }
+    if (url.pathname === '/auth/google/callback') {
+      const social = db.settings.social || {};
+      const code = url.searchParams.get('code') || '';
+      try {
+        const redirectUri = (process.env.APP_URL || 'https://automacoes.technedigital.com.br') + '/auth/google/callback';
+        const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+          method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({ code, client_id: social.googleClientId,
+            client_secret: social.googleClientSecret, redirect_uri: redirectUri,
+            grant_type: 'authorization_code' }),
+          signal: AbortSignal.timeout(15000),
+        });
+        const tokenData = await tokenRes.json().catch(() => ({}));
+        if (!tokenRes.ok || !tokenData.access_token) throw new Error('token');
+        const infoRes = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
+          headers: { Authorization: 'Bearer ' + tokenData.access_token },
+          signal: AbortSignal.timeout(15000),
+        });
+        const info = await infoRes.json().catch(() => ({}));
+        const email = cleanEmail(info.email || '');
+        if (!email) throw new Error('email');
+        const existing = db.users.find((u) => u.email === email && u.active !== false);
+        if (existing) {
+          const ws = db.workspaces.find((w) => w.id === existing.workspaceId);
+          if (existing.role !== 'admin' && (!ws || !ws.active)) {
+            res.writeHead(302, { Location: '/?social=aguardando-pagamento' });
+            return res.end();
+          }
+          existing.lastLoginAt = now();
+          audit(existing, 'auth.login_google', `${email} entrou com Google.`);
+          saveDb();
+          res.writeHead(302, { Location: '/', 'Set-Cookie': sessionCookie(existing) });
+          return res.end();
+        }
+        const params = new URLSearchParams({ nome: info.name || '', email });
+        res.writeHead(302, { Location: '/cadastro?' + params.toString() });
+        return res.end();
+      } catch {
+        res.writeHead(302, { Location: '/?social=erro' });
+        return res.end();
+      }
     }
     if (url.pathname === '/cadastro') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
