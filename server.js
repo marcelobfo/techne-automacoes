@@ -120,7 +120,9 @@ function emptyIntegrations() {
   return {
     webhook: { url: '', events: ['lead.criado', 'conversa.iniciada'] },
     whatsapp: { phoneNumberId: '', token: '' },
-    ai: { enabled: false, provider: 'openai', apiKey: '', model: 'gpt-4o-mini', instructions: '', knowledge: '', knowledgeFiles: [] },
+    whatsappNumbers: [],
+    ai: { enabled: false, provider: 'openai', apiKey: '', model: 'gpt-4o-mini', instructions: '', knowledge: '', knowledgeFiles: [],
+      channels: { instagram: true, comments: false, whatsapp: false, messenger: false } },
     calendar: { link: '' },
     sheets: { url: '' },
     zapier: { url: '' },
@@ -134,7 +136,9 @@ function normalizeIntegrations(raw) {
     webhook: { ...base.webhook, ...(raw.webhook || {}),
       events: Array.isArray(raw.webhook && raw.webhook.events) ? raw.webhook.events : base.webhook.events },
     whatsapp: { ...base.whatsapp, ...(raw.whatsapp || {}) },
-    ai: { ...base.ai, ...(raw.ai || {}) },
+    whatsappNumbers: Array.isArray(raw.whatsappNumbers) ? raw.whatsappNumbers : [],
+    ai: { ...base.ai, ...(raw.ai || {}),
+      channels: { ...base.ai.channels, ...((raw.ai && raw.ai.channels) || {}) } },
     calendar: { ...base.calendar, ...(raw.calendar || {}) },
     sheets: { ...base.sheets, ...(raw.sheets || {}) },
     zapier: { ...base.zapier, ...(raw.zapier || {}) },
@@ -152,12 +156,16 @@ function publicIntegrations(workspace) {
     webhook: { url: it.webhook.url, events: it.webhook.events, configured: Boolean(it.webhook.url) },
     whatsapp: { phoneNumberId: it.whatsapp.phoneNumberId, hasToken: Boolean(it.whatsapp.token),
       configured: Boolean(it.whatsapp.phoneNumberId && it.whatsapp.token) },
+    whatsappNumbers: (it.whatsappNumbers || []).map((n) => ({ id: n.id, label: n.label || '',
+      phoneNumberId: n.phoneNumberId || '', hasToken: Boolean(n.token),
+      configured: Boolean(n.phoneNumberId && n.token) })),
     ai: { enabled: Boolean(it.ai.enabled), provider: it.ai.provider || 'openai',
       model: it.ai.model || 'gpt-4o-mini',
       instructions: it.ai.instructions || '', knowledge: it.ai.knowledge || '',
       knowledgeFiles: (Array.isArray(it.ai.knowledgeFiles) ? it.ai.knowledgeFiles : [])
         .map((f) => ({ name: f.name, size: f.size, text: f.text })),
       hasApiKey: Boolean(it.ai.apiKey),
+      channels: { instagram: true, comments: false, whatsapp: false, messenger: false, ...(it.ai.channels || {}) },
       configured: Boolean(it.ai.enabled && it.ai.apiKey) },
     calendar: { link: it.calendar.link, configured: Boolean(it.calendar.link) },
     sheets: { url: it.sheets.url, configured: Boolean(it.sheets.url) },
@@ -583,6 +591,27 @@ async function aiReply(workspace, userText, extraInstructions = '') {
 }
 
 /* Envia texto pelo WhatsApp Cloud API do workspace. Retorna {ok} sem lançar. */
+async function sendWhatsAppFromNumber(number, to, message) {
+  const res = await fetch(`https://graph.facebook.com/${GRAPH_API_VERSION}/${encodeURIComponent(number.phoneNumberId)}/messages`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + number.token },
+    body: JSON.stringify({ messaging_product: 'whatsapp', to, type: 'text',
+      text: { body: String(message).slice(0, 1000) } }),
+    signal: AbortSignal.timeout(15000),
+  });
+  return res.ok;
+}
+function allWhatsAppNumbers(workspace) {
+  const it = getIntegrations(workspace);
+  const list = [];
+  if (it.whatsapp.phoneNumberId && it.whatsapp.token) {
+    list.push({ id: 'principal', label: 'Principal', phoneNumberId: it.whatsapp.phoneNumberId, token: it.whatsapp.token });
+  }
+  for (const n of it.whatsappNumbers || []) {
+    if (n.phoneNumberId && n.token) list.push(n);
+  }
+  return list;
+}
 async function sendWhatsAppText(workspace, toDigits, message) {
   const wa = getIntegrations(workspace).whatsapp;
   const digits = String(toDigits || '').replace(/\D/g, '');
@@ -780,7 +809,14 @@ function pushMessage(conv, from, text, buttons) {
 async function startCampaignIfMatches(workspace, conv, triggerType, text) {
   const campaign = findCampaign(workspace.id, triggerType, text);
   if (!campaign) {
-    if (triggerType === 'comment') return [];
+    const channels = getIntegrations(workspace).ai.channels || {};
+    if (triggerType === 'comment') {
+      if (!channels.comments) return [];
+      const aiComment = await aiReply(workspace, text,
+        'A pessoa comentou num post. Responda convidando para continuar no direct.');
+      return aiComment ? [{ text: aiComment, buttons: [] }] : [];
+    }
+    if (channels.instagram === false) return [];
     const aiText = await aiReply(workspace, text);
     if (aiText) return [{ text: aiText, buttons: [] }];
     const fallback = db.campaigns.find((c) => c.workspaceId === workspace.id && c.active && c.trigger.type === 'direct');
@@ -1808,6 +1844,62 @@ async function saveCreativeMedia(req, user, workspace, buffer) {
   return publicBaseUrl(req) + '/media/' + fileName;
 }
 
+async function handleWhatsAppWebhook(payload) {
+  try {
+    for (const entry of payload.entry || []) {
+      for (const change of entry.changes || []) {
+        const value = change.value || {};
+        const phoneNumberId = value.metadata && value.metadata.phone_number_id;
+        for (const msg of value.messages || []) {
+          if (msg.type !== 'text' || !msg.text || !msg.text.body) continue;
+          let found = null;
+          for (const ws of db.workspaces) {
+            const number = allWhatsAppNumbers(ws).find((n) => n.phoneNumberId === phoneNumberId);
+            if (number) { found = { ws, number }; break; }
+          }
+          if (!found) { console.log('[whatsapp] numero nao cadastrado: ' + phoneNumberId); continue; }
+          const ai = getIntegrations(found.ws).ai;
+          if (!ai.enabled || !(ai.channels && ai.channels.whatsapp)) continue;
+          const reply = await aiReply(found.ws, msg.text.body,
+            'Você está respondendo no WhatsApp da empresa. Seja breve e acolhedor.');
+          if (reply) {
+            const ok = await sendWhatsAppFromNumber(found.number, msg.from, reply);
+            console.log('[whatsapp] agente respondeu workspace=' + found.ws.slug + ': ' + (ok ? 'ok' : 'erro'));
+          }
+        }
+      }
+    }
+  } catch (err) { console.error('[whatsapp] webhook:', err.message); }
+}
+async function handleMessengerWebhook(payload) {
+  try {
+    for (const entry of payload.entry || []) {
+      for (const event of entry.messaging || []) {
+        const text = event.message && event.message.text;
+        const senderId = event.sender && event.sender.id;
+        if (!text || !senderId || (event.message && event.message.is_echo)) continue;
+        const ws = db.workspaces.find((w) => {
+          const ai = getIntegrations(w).ai;
+          return ai.enabled && ai.channels && ai.channels.messenger &&
+            w.instagram && w.instagram.accessToken;
+        });
+        if (!ws) continue;
+        const reply = await aiReply(ws, text,
+          'Você está respondendo no Messenger da empresa. Seja breve e acolhedor.');
+        if (!reply) continue;
+        const res = await fetch(`https://graph.facebook.com/${GRAPH_API_VERSION}/me/messages`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json',
+            Authorization: 'Bearer ' + ws.instagram.accessToken },
+          body: JSON.stringify({ recipient: { id: senderId }, message: { text: reply.slice(0, 1000) } }),
+          signal: AbortSignal.timeout(15000),
+        });
+        console.log('[messenger] agente respondeu workspace=' + ws.slug + ': HTTP ' + res.status);
+      }
+    }
+  } catch (err) { console.error('[messenger] webhook:', err.message); }
+}
+
 async function handleApi(req, res, url) {
   const parts = url.pathname.split('/').filter(Boolean); // ['api', ...]
   const resource = parts[1];
@@ -2662,6 +2754,16 @@ async function handleApi(req, res, url) {
         }
         changed.push('webhook');
       }
+      if (Array.isArray(body.whatsappNumbers)) {
+        const previous = it.whatsappNumbers || [];
+        it.whatsappNumbers = body.whatsappNumbers.slice(0, 10).map((n, i) => {
+          const old = previous.find((p) => p.id === n.id) || {};
+          return { id: String(n.id || ('wa-' + (i + 1))).slice(0, 40),
+            label: String(n.label || '').trim().slice(0, 60),
+            phoneNumberId: String(n.phoneNumberId || '').trim().slice(0, 64),
+            token: String(n.token || '').trim() || old.token || '' };
+        }).filter((n) => n.phoneNumberId);
+      }
       if (body.whatsapp && typeof body.whatsapp === 'object') {
         it.whatsapp.phoneNumberId = String(body.whatsapp.phoneNumberId || '').trim().slice(0, 64);
         const token = String(body.whatsapp.token || '').trim();
@@ -2674,6 +2776,12 @@ async function handleApi(req, res, url) {
         it.ai.provider = ['openai', 'gemini', 'claude'].includes(body.ai.provider) ? body.ai.provider : 'openai';
         it.ai.model = String(body.ai.model || '').trim().slice(0, 80) ||
           ({ openai: 'gpt-4o-mini', gemini: 'gemini-2.0-flash', claude: 'claude-haiku-4-5-20251001' })[it.ai.provider];
+        if (body.ai.channels && typeof body.ai.channels === 'object') {
+          it.ai.channels = { instagram: Boolean(body.ai.channels.instagram),
+            comments: Boolean(body.ai.channels.comments),
+            whatsapp: Boolean(body.ai.channels.whatsapp),
+            messenger: Boolean(body.ai.channels.messenger) };
+        }
         it.ai.instructions = String(body.ai.instructions || '').slice(0, 4000);
         it.ai.knowledge = String(body.ai.knowledge || '').slice(0, 60000);
         if (Array.isArray(body.ai.knowledgeFiles)) {
@@ -4237,7 +4345,17 @@ async function viewIntegrations(el){
     +'<label>Phone number ID</label><input id="waPhoneId" value="'+esc(it.whatsapp.phoneNumberId)+'" placeholder="ex.: 123456789012345">'
     +'<label>Token de acesso</label><input id="waToken" type="password" autocomplete="off" placeholder="'
     +(it.whatsapp.hasToken?'Token configurado — deixe vazio para manter':'Cole o token da Cloud API')+'">'
-    +'<div style="display:flex;gap:9px;flex-wrap:wrap;margin-top:4px">'
+    +'<h3 style="margin:18px 0 6px">Outros números de WhatsApp</h3>'
+    +'<p class="muted" style="line-height:1.6">Cadastre quantos números da API da Meta quiser. Com o canal WhatsApp ligado no agente de IA, ele responde em todos eles.</p>'
+    +'<div id="waNumbers">'+(it.whatsappNumbers||[]).map(function(n,i){
+        return '<div class="row" style="margin-bottom:8px" data-wa-row="'+i+'">'
+          +'<div><input data-wa-label="'+i+'" value="'+esc(n.label)+'" placeholder="Nome (ex.: Vendas)"></div>'
+          +'<div><input data-wa-id="'+i+'" value="'+esc(n.phoneNumberId)+'" placeholder="Phone number ID"></div>'
+          +'<div><input data-wa-token="'+i+'" type="password" autocomplete="off" placeholder="'
+          +(n.hasToken?'Token configurado — vazio mantém':'Token da Meta')+'"></div></div>';
+      }).join('')+'</div>'
+    +'<button class="btn ghost small" onclick="addWaNumber()">+ Adicionar número</button>'
+    +'<div style="display:flex;gap:9px;flex-wrap:wrap;margin-top:14px">'
     +'<button class="btn" onclick="saveWhatsapp()">Salvar</button>'
     +'<button class="btn ghost" onclick="testIntegration(\\'whatsapp\\')">Testar conexão</button></div></div>'
 
@@ -4246,6 +4364,17 @@ async function viewIntegrations(el){
     +'<div style="flex:0 0 auto">'+intStatus(it.ai.configured,it.ai.enabled?'Ligado':'Configurado')+'</div></div>'
     +'<label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin:10px 0">'
     +'<input type="checkbox" id="aiEnabled" style="width:auto;margin:0"'+(it.ai.enabled?' checked':'')+'> Agente de IA ligado</label>'
+    +'<label>Responder nestes canais</label>'
+    +'<div style="display:grid;gap:8px;margin:4px 0 8px">'
+    +[['instagram','⬢ Instagram (direct)'],['comments','💬 Comentários nos posts (responde no direct)'],
+      ['whatsapp','🟢 WhatsApp (números cadastrados abaixo)'],['messenger','✉ Messenger (Facebook)']]
+      .map(function(c){
+        var on=it.ai.channels&&it.ai.channels[c[0]];
+        return '<label style="display:flex;gap:8px;align-items:center;cursor:pointer">'
+          +'<input type="checkbox" id="aiCh_'+c[0]+'" style="width:auto;margin:0"'+(on?' checked':'')+'> '+c[1]+'</label>';
+      }).join('')
+    +'</div>'
+    +'<p class="muted" style="line-height:1.6">Webhooks: WhatsApp <code>/webhook/whatsapp</code> · Messenger <code>/webhook/messenger</code> (mesmo token de verificação do Instagram, cadastrados no app da Meta).</p>'
     +'<label>Provedor preferencial</label><select id="aiProvider" onchange="aiProviderHint()">'
     +[['openai','OpenAI (ChatGPT)'],['gemini','Google Gemini'],['claude','Anthropic Claude']]
       .map(function(o){return '<option value="'+o[0]+'"'+(it.ai.provider===o[0]?' selected':'')+'>'+o[1]+'</option>'}).join('')+'</select>'
@@ -4386,8 +4515,28 @@ function saveWebhook(){
   var events=Array.prototype.map.call(document.querySelectorAll('.whEvent:checked'),function(c){return c.value});
   saveIntegration({webhook:{url:document.getElementById('whUrl').value,events:events}},'Pronto! Conexão salva.');
 }
+function addWaNumber(){
+  var wrap=document.getElementById('waNumbers');var i=wrap.children.length;
+  var div=document.createElement('div');div.className='row';div.style.marginBottom='8px';
+  div.setAttribute('data-wa-row',i);
+  div.innerHTML='<div><input data-wa-label="'+i+'" placeholder="Nome (ex.: Suporte)"></div>'
+    +'<div><input data-wa-id="'+i+'" placeholder="Phone number ID"></div>'
+    +'<div><input data-wa-token="'+i+'" type="password" autocomplete="off" placeholder="Token da Meta"></div>';
+  wrap.appendChild(div);
+}
+function collectWaNumbers(){
+  var list=[];
+  document.querySelectorAll('[data-wa-row]').forEach(function(row){
+    var i=row.getAttribute('data-wa-row');
+    var id=document.querySelector('[data-wa-id="'+i+'"]').value.trim();
+    if(!id)return;
+    list.push({id:'wa-'+i,label:document.querySelector('[data-wa-label="'+i+'"]').value.trim(),
+      phoneNumberId:id,token:document.querySelector('[data-wa-token="'+i+'"]').value.trim()});
+  });
+  return list;
+}
 function saveWhatsapp(){
-  saveIntegration({whatsapp:{phoneNumberId:document.getElementById('waPhoneId').value,
+  saveIntegration({whatsappNumbers:collectWaNumbers(),whatsapp:{phoneNumberId:document.getElementById('waPhoneId').value,
     token:document.getElementById('waToken').value}},'Pronto! WhatsApp salvo.');
 }
 function aiProviderHint(){
@@ -4432,7 +4581,12 @@ function saveAi(){
     model:document.getElementById('aiModel').value,
     instructions:document.getElementById('aiInstructions').value,
     knowledge:document.getElementById('aiKnowledge').value,
-    knowledgeFiles:kbState}},'Pronto! Agente de IA salvo.');
+    knowledgeFiles:kbState,
+    channels:{instagram:document.getElementById('aiCh_instagram').checked,
+      comments:document.getElementById('aiCh_comments').checked,
+      whatsapp:document.getElementById('aiCh_whatsapp').checked,
+      messenger:document.getElementById('aiCh_messenger').checked}}},
+    'Pronto! Agente de IA salvo.');
 }
 function saveDest(dest){
   var body={};body[dest]={url:document.getElementById(dest+'Url').value};
@@ -4956,6 +5110,29 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/exclusao-de-dados' || url.pathname === '/exclusao-de-dados/') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(DELETION_PAGE);
+    }
+    if ((url.pathname === '/webhook/whatsapp' || url.pathname === '/webhook/messenger')) {
+      if (req.method === 'GET') {
+        const mode = url.searchParams.get('hub.mode');
+        const token = url.searchParams.get('hub.verify_token');
+        const challenge = url.searchParams.get('hub.challenge') || '';
+        if (mode === 'subscribe' && META_VERIFY_TOKEN && token === META_VERIFY_TOKEN) {
+          res.writeHead(200, { 'Content-Type': 'text/plain' });
+          return res.end(challenge);
+        }
+        res.writeHead(403); return res.end('Verificação recusada.');
+      }
+      if (req.method === 'POST') {
+        let raw = '';
+        for await (const chunk of req) raw += chunk;
+        let payload = {};
+        try { payload = JSON.parse(raw || '{}'); } catch { /* inválido */ }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        if (url.pathname === '/webhook/whatsapp') void handleWhatsAppWebhook(payload);
+        else void handleMessengerWebhook(payload);
+        return;
+      }
     }
     if (url.pathname === '/webhook/asaas' && req.method === 'POST') {
       const b = billingSettings();
