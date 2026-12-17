@@ -185,6 +185,61 @@ function seedDb() {
 }
 
 let db;
+let pgPool = null;
+let pgSaveTimer = null;
+let pgSaving = false;
+let pgDirty = false;
+async function pgPersist() {
+  if (!pgPool) return;
+  if (pgSaving) { pgDirty = true; return; }
+  pgSaving = true;
+  try {
+    await pgPool.query(
+      'INSERT INTO techne_state (id, data, updated_at) VALUES (1, $1::jsonb, now()) ' +
+      'ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()',
+      [JSON.stringify(db)]);
+  } catch (err) {
+    console.error('[postgres] falha ao salvar:', err.message);
+  } finally {
+    pgSaving = false;
+    if (pgDirty) { pgDirty = false; void pgPersist(); }
+  }
+}
+function schedulePgSave() {
+  if (!pgPool) return;
+  clearTimeout(pgSaveTimer);
+  pgSaveTimer = setTimeout(() => void pgPersist(), 300);
+}
+async function initPostgres() {
+  const url = (process.env.DATABASE_URL || '').trim();
+  if (!url) { console.log('[postgres] DATABASE_URL não definido; usando arquivo JSON.'); return false; }
+  try {
+    const { Pool } = require('pg');
+    pgPool = new Pool({ connectionString: url, max: 5 });
+    await pgPool.query('CREATE TABLE IF NOT EXISTS techne_state (' +
+      'id int PRIMARY KEY, data jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT now())');
+    const { rows } = await pgPool.query('SELECT data FROM techne_state WHERE id = 1');
+    if (rows.length && rows[0].data && rows[0].data.version === 2) {
+      db = rows[0].data;
+      if (!Array.isArray(db.schedules)) db.schedules = [];
+      if (!Array.isArray(db.media)) db.media = [];
+      if (!db.settings || typeof db.settings !== 'object') db.settings = {};
+      if (!db.settings.smtp) db.settings.smtp = { host: '', port: 587, secure: false, user: '', pass: '', from: '' };
+      if (!Array.isArray(db.passwordResets)) db.passwordResets = [];
+      ensureAdminUser();
+      console.log('[postgres] dados carregados do Postgres.');
+    } else {
+      loadDb(); // migra o JSON atual (volume) para o Postgres
+      await pgPersist();
+      console.log('[postgres] dados migrados do arquivo JSON para o Postgres.');
+    }
+    return true;
+  } catch (err) {
+    console.error('[postgres] falha ao conectar, seguindo com arquivo JSON:', err.message);
+    pgPool = null;
+    return false;
+  }
+}
 function loadDb() {
   let parsed = null;
   try { parsed = JSON.parse(fs.readFileSync(DB_FILE, 'utf8')); } catch { /* primeira execução */ }
@@ -204,9 +259,13 @@ function loadDb() {
   }
   if (!Array.isArray(db.schedules)) db.schedules = [];
   if (!Array.isArray(db.media)) db.media = [];
+  if (!db.settings || typeof db.settings !== 'object') db.settings = {};
+  if (!db.settings.smtp) db.settings.smtp = { host: '', port: 587, secure: false, user: '', pass: '', from: '' };
+  if (!Array.isArray(db.passwordResets)) db.passwordResets = [];
   ensureAdminUser();
 }
 function saveDb() {
+  schedulePgSave();
   fs.mkdirSync(DATA_DIR, { recursive: true });
   const tmp = DB_FILE + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(db, null, 2), { mode: 0o600 });
@@ -1526,6 +1585,23 @@ function validateNewUser(body) {
   return { name, email, password };
 }
 
+function smtpSettings() {
+  if (!db.settings) db.settings = {};
+  if (!db.settings.smtp) db.settings.smtp = { host: '', port: 587, secure: false, user: '', pass: '', from: '' };
+  return db.settings.smtp;
+}
+async function sendMail(to, subject, text) {
+  const smtp = smtpSettings();
+  if (!smtp.host || !smtp.from) return { ok: false, skipped: true };
+  const nodemailer = require('nodemailer');
+  const transport = nodemailer.createTransport({
+    host: smtp.host, port: Number(smtp.port) || 587, secure: Boolean(smtp.secure),
+    auth: smtp.user ? { user: smtp.user, pass: smtp.pass } : undefined,
+  });
+  await transport.sendMail({ from: smtp.from, to, subject, text });
+  return { ok: true };
+}
+
 async function handleApi(req, res, url) {
   const parts = url.pathname.split('/').filter(Boolean); // ['api', ...]
   const resource = parts[1];
@@ -1560,10 +1636,100 @@ async function handleApi(req, res, url) {
     });
   }
 
+  /* ---------- recuperação de senha ---------- */
+  if (resource === 'forgot-password' && req.method === 'POST') {
+    const body = await readBody(req);
+    const email = cleanEmail(body.email);
+    const target = db.users.find((u) => u.email === email && u.active !== false);
+    if (target) {
+      const token = crypto.randomBytes(32).toString('hex');
+      if (!Array.isArray(db.passwordResets)) db.passwordResets = [];
+      db.passwordResets = db.passwordResets.filter((r) => r.userId !== target.id);
+      db.passwordResets.push({
+        userId: target.id,
+        tokenHash: crypto.createHash('sha256').update(token).digest('hex'),
+        expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+      });
+      audit(target, 'auth.password_reset_requested', `Recuperação de senha solicitada para ${email}.`);
+      saveDb();
+      const base = (process.env.APP_URL || 'https://automacoes.technedigital.com.br').replace(/\/$/, '');
+      try {
+        const sent = await sendMail(email, 'Recuperação de senha — Techne Automações',
+          `Olá, ${target.name || ''}!\n\n` +
+          'Recebemos um pedido para redefinir a sua senha na Techne Automações.\n' +
+          `Crie uma nova senha neste link (vale por 1 hora):\n${base}/redefinir-senha?token=${token}\n\n` +
+          'Se não foi você, ignore este e-mail — sua senha continua a mesma.\n\nTechne Digital');
+        if (sent.skipped) console.log('[smtp] recuperação pedida, mas SMTP ainda não configurado.');
+      } catch (err) {
+        console.error('[smtp] falha ao enviar recuperação:', err.message);
+      }
+    }
+    // Resposta sempre igual, exista o e-mail ou não.
+    return sendJson(res, 200, { ok: true,
+      message: 'Se este e-mail estiver cadastrado, você receberá um link para criar uma nova senha.' });
+  }
+  if (resource === 'reset-password' && req.method === 'POST') {
+    const body = await readBody(req);
+    const token = String(body.token || '');
+    const password = String(body.password || '');
+    if (password.length < 8) {
+      return sendJson(res, 400, { ok: false, error: 'A nova senha precisa de pelo menos 8 caracteres.' });
+    }
+    const hash = crypto.createHash('sha256').update(token).digest('hex');
+    const rec = (db.passwordResets || []).find((r) => r.tokenHash === hash);
+    if (!rec || new Date(rec.expiresAt).getTime() < Date.now()) {
+      return sendJson(res, 400, { ok: false, error: 'Link inválido ou expirado. Peça uma nova recuperação.' });
+    }
+    const target = db.users.find((u) => u.id === rec.userId);
+    if (!target) return sendJson(res, 400, { ok: false, error: 'Link inválido ou expirado.' });
+    const { salt, passwordHash } = hashPassword(password);
+    target.salt = salt; target.passwordHash = passwordHash; target.mustChangePassword = false;
+    db.passwordResets = db.passwordResets.filter((r) => r.userId !== target.id);
+    audit(target, 'auth.password_reset', `${target.email} redefiniu a senha pelo link de recuperação.`);
+    saveDb();
+    return sendJson(res, 200, { ok: true });
+  }
+
   const user = currentUser(req);
   if (!user) return sendJson(res, 401, { ok: false, error: 'Não autenticado.' });
   const workspace = resolveWorkspace(req, url, user);
   if (!workspace) return sendJson(res, 404, { ok: false, error: 'Workspace não encontrado.' });
+
+  if (resource === 'admin' && parts[2] === 'smtp') {
+    if (user.role !== 'admin') return sendJson(res, 403, { ok: false, error: 'Apenas o administrador.' });
+    const smtp = smtpSettings();
+    if (req.method === 'GET') {
+      return sendJson(res, 200, { smtp: { host: smtp.host, port: smtp.port, secure: Boolean(smtp.secure),
+        user: smtp.user, from: smtp.from, hasPass: Boolean(smtp.pass),
+        configured: Boolean(smtp.host && smtp.from) },
+        database: pgPool ? 'postgres' : 'arquivo' });
+    }
+    if (req.method === 'PUT') {
+      const body = await readBody(req);
+      smtp.host = String(body.host || '').trim().slice(0, 200);
+      smtp.port = Math.min(65535, Math.max(1, Number(body.port) || 587));
+      smtp.secure = Boolean(body.secure);
+      smtp.user = String(body.user || '').trim().slice(0, 200);
+      smtp.from = String(body.from || '').trim().slice(0, 200);
+      const pass = String(body.pass || '');
+      if (pass) smtp.pass = pass; // vazio mantém a atual
+      if (body.clearPass) smtp.pass = '';
+      audit(user, 'settings.smtp_updated', 'Configuração de e-mail (SMTP) atualizada.');
+      saveDb();
+      return sendJson(res, 200, { ok: true });
+    }
+    if (req.method === 'POST' && parts[3] === 'test') {
+      try {
+        const sent = await sendMail(user.email, 'Teste de e-mail — Techne Automações',
+          'Funcionou! O envio de e-mails da Techne Automações está configurado.\n\nTechne Digital');
+        if (sent.skipped) return sendJson(res, 400, { ok: false, error: 'Configure servidor SMTP e remetente antes de testar.' });
+        return sendJson(res, 200, { ok: true });
+      } catch (err) {
+        return sendJson(res, 502, { ok: false, error: 'Falha no envio: ' + err.message });
+      }
+    }
+    return sendJson(res, 404, { ok: false, error: 'Rota não encontrada.' });
+  }
 
   if (resource === 'me' && req.method === 'GET') {
     return sendJson(res, 200, {
@@ -2542,6 +2708,8 @@ const PAGE = `<!doctype html>
         onkeydown="if(event.key==='Enter')doLogin()">
       <p id="loginError" class="warn" style="min-height:20px;margin:0 0 10px"></p>
       <button class="btn" onclick="doLogin()">Entrar na plataforma →</button>
+      <p style="text-align:center;margin:14px 0 0"><a href="#" onclick="forgotPassword(event)" style="color:#0e7490;font-weight:700;text-decoration:none">Esqueci minha senha</a></p>
+      <p id="forgotMsg" class="muted" style="text-align:center;line-height:1.6"></p>
       <div class="login-links"><a href="/privacidade">Privacidade</a> · <a href="/termos">Termos de Uso</a> · <a href="/exclusao-de-dados">Exclusão de dados</a></div>
       <div class="signature">TECHNE DIGITAL · SEJA NOTADO. SEJA LEMBRADO.</div>
     </div>
@@ -2617,6 +2785,16 @@ async function api(path,opts){
 function showLogin(){
   document.getElementById('login').classList.remove('hidden');
   document.getElementById('shell').classList.add('hidden');
+}
+async function forgotPassword(ev){
+  ev.preventDefault();
+  var email=document.getElementById('loginEmail').value.trim();
+  var msg=document.getElementById('forgotMsg');
+  if(!email){msg.textContent='Digite seu e-mail acima e toque em Esqueci minha senha.';return}
+  try{
+    var d=await api('/api/forgot-password',{method:'POST',body:JSON.stringify({email:email})});
+    msg.textContent=d.message;
+  }catch(e){msg.textContent=e.message}
 }
 async function doLogin(){
   var email=document.getElementById('loginEmail').value;
@@ -3614,7 +3792,45 @@ function viewSettings(el){
     +(u.mustChangePassword?'<p class="warn">Você está com senha temporária. Troque agora.</p>':'')
     +'<label>Senha atual</label><input type="password" id="curPassword" autocomplete="current-password">'
     +'<label>Nova senha</label><input type="password" id="newPassword" autocomplete="new-password" placeholder="Mínimo 8 caracteres">'
-    +'<button class="btn" onclick="changePassword()">Salvar nova senha</button></div></div>';
+    +'<button class="btn" onclick="changePassword()">Salvar nova senha</button></div></div>'
+    +(u.role==='admin'?'<div id="smtpCard" style="margin-top:16px"></div>':'');
+  if(u.role==='admin')loadSmtpCard();
+}
+async function loadSmtpCard(){
+  var el=document.getElementById('smtpCard');if(!el)return;
+  try{
+    var d=await api('/api/admin/smtp');var sm=d.smtp;
+    el.innerHTML='<div class="card"><h2>E-mail da plataforma (SMTP)</h2>'
+      +'<p class="muted" style="line-height:1.6">Usado para recuperação de senha e avisos. Banco de dados atual: <strong>'
+      +(d.database==='postgres'?'Postgres':'arquivo (configure DATABASE_URL)')+'</strong>.</p>'
+      +'<div class="row"><div><label>Servidor SMTP</label><input id="smtpHost" value="'+esc(sm.host)+'" placeholder="ex.: smtp.hostinger.com"></div>'
+      +'<div><label>Porta</label><input id="smtpPort" type="number" value="'+esc(sm.port)+'"></div></div>'
+      +'<label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin:10px 0">'
+      +'<input type="checkbox" id="smtpSecure" style="width:auto;margin:0"'+(sm.secure?' checked':'')+'> Conexão segura (SSL, porta 465)</label>'
+      +'<div class="row"><div><label>Usuário</label><input id="smtpUser" value="'+esc(sm.user)+'" placeholder="automacoes@technedigital.com.br"></div>'
+      +'<div><label>Senha do e-mail</label><input id="smtpPass" type="password" autocomplete="off" placeholder="'
+      +(sm.hasPass?'Senha configurada — deixe vazio para manter':'Senha da caixa de e-mail')+'"></div></div>'
+      +'<label>Remetente (de)</label><input id="smtpFrom" value="'+esc(sm.from)+'" placeholder="Techne Automações <automacoes@technedigital.com.br>">'
+      +'<div style="display:flex;gap:9px;flex-wrap:wrap;margin-top:10px">'
+      +'<button class="btn" onclick="saveSmtp()">Salvar SMTP</button>'
+      +'<button class="btn ghost" onclick="testSmtp()">Enviar e-mail de teste</button></div></div>';
+  }catch(e){el.innerHTML=''}
+}
+async function saveSmtp(){
+  try{
+    await api('/api/admin/smtp',{method:'PUT',body:JSON.stringify({
+      host:document.getElementById('smtpHost').value,
+      port:Number(document.getElementById('smtpPort').value),
+      secure:document.getElementById('smtpSecure').checked,
+      user:document.getElementById('smtpUser').value,
+      pass:document.getElementById('smtpPass').value,
+      from:document.getElementById('smtpFrom').value})});
+    toast('SMTP salvo.');loadSmtpCard();
+  }catch(e){toast(e.message)}
+}
+async function testSmtp(){
+  try{await api('/api/admin/smtp/test',{method:'POST',body:'{}'});toast('E-mail de teste enviado para você.')}
+  catch(e){toast(e.message)}
 }
 async function changePassword(){
   try{
@@ -3717,7 +3933,38 @@ const TERMS_PAGE = legalPage('Termos de Uso', `
 <p>Podemos atualizar estes Termos; a data no topo indica a versão vigente. Mudanças relevantes serão comunicadas aos clientes da plataforma, e o uso continuado após a comunicação significa concordância com a nova versão.</p>
 <p><strong>Contato:</strong> <a href="mailto:marcelo@technedigital.com.br">marcelo@technedigital.com.br</a></p>`);
 
-loadDb();
+const RESET_PAGE = `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Redefinir senha — Techne Automações</title><style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#f6f7f9;color:#1c2733;display:grid;place-items:center;min-height:100vh;padding:20px}
+.card{background:#fff;border:1px solid #e3e8ef;border-radius:16px;padding:30px;max-width:420px;width:100%}
+h1{font-size:22px;margin:0 0 8px}p{color:#5b6b7d;line-height:1.6}
+label{display:block;font-weight:700;font-size:13px;margin:14px 0 6px}
+input{width:100%;padding:12px;border:1px solid #cfd9e4;border-radius:10px;font-size:15px}
+button{width:100%;margin-top:18px;padding:13px;border:0;border-radius:10px;background:#0e7490;color:#fff;font-weight:800;font-size:15px;cursor:pointer}
+#msg{margin-top:14px;font-size:14px;line-height:1.6}</style></head><body>
+<div class="card"><h1>Criar nova senha</h1>
+<p>Digite a nova senha da sua conta Techne Automações (mínimo 8 caracteres).</p>
+<label>Nova senha</label><input type="password" id="pw" autocomplete="new-password">
+<label>Repita a nova senha</label><input type="password" id="pw2" autocomplete="new-password">
+<button onclick="reset()">Salvar nova senha</button><div id="msg"></div></div>
+<script>
+async function reset(){
+  var pw=document.getElementById('pw').value,pw2=document.getElementById('pw2').value,msg=document.getElementById('msg');
+  if(pw.length<8){msg.textContent='A senha precisa de pelo menos 8 caracteres.';return}
+  if(pw!==pw2){msg.textContent='As senhas não conferem.';return}
+  var token=new URLSearchParams(location.search).get('token')||'';
+  var r=await fetch('/api/reset-password',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:token,password:pw})});
+  var d=await r.json().catch(function(){return{}});
+  if(r.ok){msg.innerHTML='Senha redefinida! <a href="/">Entrar na plataforma</a>';}
+  else{msg.textContent=d.error||'Não foi possível redefinir. Peça um novo link.'}
+}
+</script></body></html>`;
+
+let dbReady = (async () => {
+  const fromPg = await initPostgres();
+  if (!fromPg) loadDb();
+})();
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
@@ -3742,6 +3989,10 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(DELETION_PAGE);
     }
+    if (url.pathname === '/redefinir-senha') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(RESET_PAGE);
+    }
     if (url.pathname.startsWith('/media/')) return handlePublicMedia(req, res, url);
     if (url.pathname.startsWith('/api/')) return await handleApi(req, res, url);
     if (url.pathname === '/' || url.pathname === '/index.html') {
@@ -3756,7 +4007,7 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, () => {
+dbReady.then(() => server.listen(PORT, () => {
   runScheduler(); // retoma agendamentos vencidos ao subir
   setInterval(runScheduler, 60 * 1000).unref();
   console.log(`Techne Automações ouvindo na porta ${PORT} (dados em ${DATA_DIR})`);
@@ -3765,6 +4016,6 @@ server.listen(PORT, () => {
   }
   if (!SESSION_SECRET) console.log('Aviso: SESSION_SECRET não definido; usando segredo derivado. Defina um valor longo e aleatório em produção.');
   if (!oauthConfigured()) console.log('Aviso: login unificado do Instagram não configurado (META_APP_ID/META_CONFIG_ID/META_REDIRECT_URI); conexão manual disponível.');
-});
+}));
 
 // build: upload de mídia nos agendamentos (arquivo do aparelho ou link público)
