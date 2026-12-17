@@ -1756,13 +1756,20 @@ async function generateCaption(workspace, prompt, dayIndex) {
     '. Responda só com a legenda.';
   try {
     if (cfg.provider === 'gemini') {
-      const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent', {
-        method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cfg.apiKey },
-        body: JSON.stringify({ contents: [{ parts: [{ text: ask }] }] }),
-        signal: AbortSignal.timeout(30000) });
-      const data = await res.json().catch(() => ({}));
-      const parts = data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts;
-      return Array.isArray(parts) ? parts.map((p) => p.text || '').join('').trim().slice(0, 2200) : '';
+      for (const model of ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash']) {
+        try {
+          const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent', {
+            method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cfg.apiKey },
+            body: JSON.stringify({ contents: [{ parts: [{ text: ask }] }] }),
+            signal: AbortSignal.timeout(30000) });
+          const data = await res.json().catch(() => ({}));
+          const parts = data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts;
+          const text = Array.isArray(parts) ? parts.map((p) => p.text || '').join('').trim() : '';
+          if (text) return text.slice(0, 2200);
+          console.log('[criativo] legenda gemini ' + model + ': HTTP ' + res.status);
+        } catch (err) { console.log('[criativo] legenda gemini ' + model + ': ' + err.message); }
+      }
+      return '';
     }
     if (cfg.provider === 'claude') {
       const res = await fetch('https://api.anthropic.com/v1/messages', {
@@ -1781,6 +1788,15 @@ async function generateCaption(workspace, prompt, dayIndex) {
     const data = await res.json().catch(() => ({}));
     return data.choices && data.choices[0] ? String(data.choices[0].message.content || '').trim().slice(0, 2200) : '';
   } catch { return ''; }
+}
+function fallbackCaption(workspace, prompt) {
+  const tag = workspace.name.normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-zA-Z0-9 ]/g, '').trim().split(/\s+/)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join('');
+  return '✨ ' + prompt.charAt(0).toUpperCase() + prompt.slice(1) + '\n\n' +
+    'Aqui na ' + workspace.name + ' a gente capricha para você! 😍\n' +
+    'Chama no direct e garante o seu. 👇\n\n' +
+    '#' + tag + ' #Novidade #VemPraCa';
 }
 async function saveCreativeMedia(req, user, workspace, buffer) {
   fs.mkdirSync(MEDIA_DIR, { recursive: true });
@@ -2011,7 +2027,7 @@ async function handleApi(req, res, url) {
       try {
         const buffer = await generateCreativeImage(workspace, prompt);
         const mediaUrl = await saveCreativeMedia(req, user, workspace, buffer);
-        const caption = await generateCaption(workspace, prompt, 0);
+        const caption = (await generateCaption(workspace, prompt, 0)) || fallbackCaption(workspace, prompt);
         audit(user, 'creative.generated', 'Criativo com IA gerado em "' + workspace.name + '".', workspace.id);
         saveDb();
         return sendJson(res, 201, { ok: true, mediaUrl, caption });
@@ -2032,7 +2048,7 @@ async function handleApi(req, res, url) {
           const buffer = await generateCreativeImage(workspace,
             prompt + ' (variação ' + (i + 1) + ' da sequência, mesma identidade visual, cena diferente)');
           const mediaUrl = await saveCreativeMedia(req, user, workspace, buffer);
-          const caption = await generateCaption(workspace, prompt, i);
+          const caption = (await generateCaption(workspace, prompt, i)) || fallbackCaption(workspace, prompt);
           const when = new Date();
           when.setDate(when.getDate() + i + 1);
           const [hh, mm] = time.split(':').map(Number);
