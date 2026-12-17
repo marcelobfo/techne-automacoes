@@ -4019,3 +4019,5 @@ dbReady.then(() => server.listen(PORT, () => {
 }));
 
 // build: upload de mídia nos agendamentos (arquivo do aparelho ou link público)
+
+// build: postgres + smtp
