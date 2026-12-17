@@ -1731,6 +1731,15 @@ async function handleApi(req, res, url) {
     return sendJson(res, 404, { ok: false, error: 'Rota não encontrada.' });
   }
 
+  if (resource === 'capabilities' && req.method === 'GET') {
+    const it = getIntegrations(workspace);
+    return sendJson(res, 200, { capabilities: {
+      whatsappConfigured: Boolean(it.whatsapp.phoneNumberId && it.whatsapp.token),
+      calendarConfigured: Boolean(it.calendar.link),
+      aiConfigured: Boolean(it.ai.enabled && it.ai.apiKey),
+    } });
+  }
+
   if (resource === 'me' && req.method === 'GET') {
     return sendJson(res, 200, {
       user: publicUser(user),
@@ -2145,6 +2154,9 @@ async function handleApi(req, res, url) {
 
   /* ---------- integrações do workspace ---------- */
   if (resource === 'integrations') {
+    if (user.role !== 'admin') {
+      return sendJson(res, 403, { ok: false, error: 'Integrações são configuradas pela Techne. Fale com a gente para conectar uma ferramenta.' });
+    }
     if (req.method === 'GET' && !parts[2]) {
       return sendJson(res, 200, { integrations: publicIntegrations(workspace) });
     }
@@ -2750,7 +2762,7 @@ var SECTIONS=[
   ['inbox','Caixa de entrada','✉'],['leads','Leads','◎'],
   ['simulator','Simulador','◐'],['instagram','Instagram','⬢'],
   ['schedules','Agendamentos','▤'],
-  ['integrations','Integrações','⇄'],
+  ['integrations','Integrações','⇄',true],
   ['clients','Clientes','♟',true],['audit','Auditoria','☰',true],
   ['settings','Minha conta','⚙']
 ];
@@ -2835,7 +2847,7 @@ function renderChrome(){
         +'<span class="ico">'+s[2]+'</span>'+s[1]+'</button>';
     }).join('');
   var ws=state.me.workspace;
-  document.getElementById('crumb').textContent=isAdmin?'Painel do administrador':'Sua conta';
+  document.getElementById('crumb').textContent=isAdmin?'Painel do super admin (Techne)':'Sua conta';
   document.getElementById('workspacePicker').innerHTML=isAdmin
     ? '<select style="width:auto;margin:8px 0 0;padding:9px 12px" onchange="switchWorkspace(this.value)">'
       +state.me.workspaces.map(function(w){
@@ -3043,8 +3055,8 @@ async function openConversation(id){
 }
 async function viewLeads(el){
   var d=await api(scoped('/api/leads'));
-  var it=await api(scoped('/api/integrations')).catch(function(){return{integrations:{whatsapp:{configured:false}}}});
-  var waConfigured=it.integrations.whatsapp.configured;
+  var cap=await api(scoped('/api/capabilities')).catch(function(){return{capabilities:{whatsappConfigured:false}}});
+  var waConfigured=cap.capabilities.whatsappConfigured;
   el.innerHTML='<h1>Leads <span class="grad">capturados</span></h1>'
     +'<p class="subtitle">Contatos coletados pelos fluxos deste espaço, prontos para o comercial chamar.</p>'
     +'<div class="card">'
@@ -3785,7 +3797,7 @@ function viewSettings(el){
     +'<p class="subtitle">Seus dados de acesso à plataforma.</p>'
     +'<div class="row"><div class="card"><h2>Perfil</h2>'
     +'<p><strong>'+esc(u.name)+'</strong><br><span class="muted">'+esc(u.email)+'</span></p>'
-    +'<p><span class="badge neutral">'+(u.role==='admin'?'Administrador Techne':'Cliente')+'</span> '
+    +'<p><span class="badge neutral">'+(u.role==='admin'?'Super admin Techne':'Cliente')+'</span> '
     +'<span class="badge neutral">'+esc(state.me.workspace.name)+'</span></p>'
     +'<p class="muted">Último acesso: '+fmtDate(u.lastLoginAt)+'</p></div>'
     +'<div class="card"><h2>Trocar senha</h2>'
