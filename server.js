@@ -238,6 +238,8 @@ async function initPostgres() {
     apiKey: '', webhookToken: '', planName: 'Plano Techne Automações', planValue: 147, plans: [] };
   if (!Array.isArray(db.subscriptions)) db.subscriptions = [];
   if (!Array.isArray(db.payments)) db.payments = [];
+  if (!Array.isArray(db.contacts)) db.contacts = [];
+  if (!Array.isArray(db.broadcasts)) db.broadcasts = [];
   if (!db.settings.social) db.settings.social = { googleClientId: '', googleClientSecret: '' };
   if (!db.settings.creativeAi) db.settings.creativeAi = { provider: 'gemini', apiKey: '', model: '', useAgentToken: true };
       ensureAdminUser();
@@ -280,6 +282,8 @@ function loadDb() {
     apiKey: '', webhookToken: '', planName: 'Plano Techne Automações', planValue: 147, plans: [] };
   if (!Array.isArray(db.subscriptions)) db.subscriptions = [];
   if (!Array.isArray(db.payments)) db.payments = [];
+  if (!Array.isArray(db.contacts)) db.contacts = [];
+  if (!Array.isArray(db.broadcasts)) db.broadcasts = [];
   if (!db.settings.social) db.settings.social = { googleClientId: '', googleClientSecret: '' };
   if (!db.settings.creativeAi) db.settings.creativeAi = { provider: 'gemini', apiKey: '', model: '', useAgentToken: true };
   ensureAdminUser();
@@ -1678,6 +1682,8 @@ function asaasError(data, status) {
 }
 function upsertPaymentRecord(workspaceId, payment, event) {
   if (!Array.isArray(db.payments)) db.payments = [];
+  if (!Array.isArray(db.contacts)) db.contacts = [];
+  if (!Array.isArray(db.broadcasts)) db.broadcasts = [];
   if (!db.settings.social) db.settings.social = { googleClientId: '', googleClientSecret: '' };
   if (!db.settings.creativeAi) db.settings.creativeAi = { provider: 'gemini', apiKey: '', model: '', useAgentToken: true };
   let rec = db.payments.find((p) => p.id === payment.id);
@@ -1900,6 +1906,94 @@ async function handleMessengerWebhook(payload) {
   } catch (err) { console.error('[messenger] webhook:', err.message); }
 }
 
+function parseContactsCsv(text) {
+  const lines = String(text || '').split(/\r?\n/).filter((l) => l.trim());
+  if (!lines.length) return [];
+  const sep = lines[0].includes(';') ? ';' : ',';
+  const header = lines[0].toLowerCase();
+  const hasHeader = /nome|name|telefone|whatsapp|phone|email|e-mail/.test(header);
+  const cols = hasHeader ? header.split(sep).map((c) => c.trim()) : ['nome', 'whatsapp', 'email', 'tags'];
+  const idx = (names) => cols.findIndex((c) => names.some((n) => c.includes(n)));
+  const iName = idx(['nome', 'name']);
+  const iPhone = idx(['whatsapp', 'telefone', 'phone', 'celular']);
+  const iEmail = idx(['email', 'e-mail']);
+  const iTags = idx(['tag']);
+  const out = [];
+  for (const line of lines.slice(hasHeader ? 1 : 0)) {
+    const parts = line.split(sep).map((p) => p.trim().replace(/^"|"$/g, ''));
+    const phone = String(iPhone >= 0 ? parts[iPhone] : '').replace(/\D/g, '');
+    const email = iEmail >= 0 ? String(parts[iEmail] || '').toLowerCase() : '';
+    if (!phone && !email) continue;
+    out.push({ name: iName >= 0 ? parts[iName] : '', phone, email,
+      tags: iTags >= 0 && parts[iTags] ? parts[iTags].split(/[|/]/).map((t) => t.trim()).filter(Boolean) : [] });
+  }
+  return out;
+}
+async function sendBroadcast(bc) {
+  const workspace = db.workspaces.find((w) => w.id === bc.workspaceId);
+  if (!workspace) { bc.status = 'erro'; bc.error = 'Workspace não encontrado.'; return; }
+  bc.status = 'enviando';
+  saveDb();
+  let targets = (db.contacts || []).filter((c) => c.workspaceId === workspace.id && c.optIn !== false);
+  if (bc.tag) targets = targets.filter((c) => (c.tags || []).includes(bc.tag));
+  if (bc.channel === 'whatsapp') targets = targets.filter((c) => c.phone);
+  bc.total = targets.length;
+  bc.sent = 0; bc.failed = 0;
+  const numbers = allWhatsAppNumbers(workspace);
+  for (const contact of targets) {
+    const text = String(bc.message || '')
+      .replace(/\{nome\}/g, (contact.name || '').split(' ')[0] || '')
+      .replace(/\{empresa\}/g, workspace.name);
+    try {
+      let ok = false;
+      if (bc.channel === 'whatsapp') {
+        const number = numbers.find((n) => n.id === bc.whatsappNumberId) || numbers[0];
+        if (!number) throw new Error('Nenhum número de WhatsApp cadastrado.');
+        let to = contact.phone;
+        if (to.length <= 11) to = '55' + to;
+        if (bc.templateName) {
+          const res = await fetch(`https://graph.facebook.com/${GRAPH_API_VERSION}/${encodeURIComponent(number.phoneNumberId)}/messages`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + number.token },
+            body: JSON.stringify({ messaging_product: 'whatsapp', to, type: 'template',
+              template: { name: bc.templateName, language: { code: bc.templateLanguage || 'pt_BR' },
+                components: [{ type: 'body', parameters: [{ type: 'text', text: (contact.name || '').split(' ')[0] || 'cliente' }] }] } }),
+            signal: AbortSignal.timeout(15000) });
+          ok = res.ok;
+        } else {
+          ok = await sendWhatsAppFromNumber(number, to, text);
+        }
+      } else if (bc.channel === 'instagram') {
+        if (!contact.instagramId || !workspace.instagram || !workspace.instagram.accessToken) {
+          throw new Error('Contato sem Instagram vinculado.');
+        }
+        const res = await fetch(`https://graph.facebook.com/${GRAPH_API_VERSION}/${encodeURIComponent(workspace.instagram.id)}/messages`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json',
+            Authorization: 'Bearer ' + workspace.instagram.accessToken },
+          body: JSON.stringify({ recipient: { id: contact.instagramId }, message: { text: text.slice(0, 1000) } }),
+          signal: AbortSignal.timeout(15000) });
+        ok = res.ok;
+      }
+      if (ok) bc.sent += 1; else bc.failed += 1;
+    } catch { bc.failed += 1; }
+    await new Promise((r) => setTimeout(r, 350));
+  }
+  bc.status = bc.failed && !bc.sent ? 'erro' : 'enviado';
+  bc.finishedAt = now();
+  audit(null, 'broadcast.sent', 'Disparo "' + bc.name + '": ' + bc.sent + ' enviados, ' + bc.failed + ' falhas.', workspace.id);
+  saveDb();
+}
+async function runBroadcastScheduler() {
+  const due = (db.broadcasts || []).filter((b) => b.status === 'agendado' &&
+    new Date(b.scheduledAt).getTime() <= Date.now());
+  for (const bc of due) {
+    bc.status = 'enviando';
+    saveDb();
+    await sendBroadcast(bc);
+  }
+}
+
 async function handleApi(req, res, url) {
   const parts = url.pathname.split('/').filter(Boolean); // ['api', ...]
   const resource = parts[1];
@@ -2010,6 +2104,8 @@ async function handleApi(req, res, url) {
     apiKey: '', webhookToken: '', planName: 'Plano Techne Automações', planValue: 147, plans: [] };
   if (!Array.isArray(db.subscriptions)) db.subscriptions = [];
   if (!Array.isArray(db.payments)) db.payments = [];
+  if (!Array.isArray(db.contacts)) db.contacts = [];
+  if (!Array.isArray(db.broadcasts)) db.broadcasts = [];
   if (!db.settings.social) db.settings.social = { googleClientId: '', googleClientSecret: '' };
   if (!db.settings.creativeAi) db.settings.creativeAi = { provider: 'gemini', apiKey: '', model: '', useAgentToken: true };
       db.passwordResets = db.passwordResets.filter((r) => r.userId !== target.id);
@@ -2106,6 +2202,111 @@ async function handleApi(req, res, url) {
       calendarConfigured: Boolean(it.calendar.link),
       aiConfigured: Boolean(it.ai.enabled && it.ai.apiKey),
     } });
+  }
+
+  if (resource === 'contacts') {
+    if (!Array.isArray(db.contacts)) db.contacts = [];
+    if (req.method === 'GET' && !parts[2]) {
+      const list = db.contacts.filter((c) => c.workspaceId === workspace.id);
+      const tags = [...new Set(list.flatMap((c) => c.tags || []))];
+      return sendJson(res, 200, { contacts: list.slice(0, 500), total: list.length, tags });
+    }
+    if (req.method === 'POST' && parts[2] === 'import') {
+      const body = await readBody(req);
+      const parsed = parseContactsCsv(body.csv || '');
+      const extraTag = String(body.tag || '').trim().slice(0, 40);
+      let added = 0; let updated = 0;
+      for (const item of parsed.slice(0, 5000)) {
+        const tags = [...new Set(item.tags.concat(extraTag ? [extraTag] : []))];
+        const existing = db.contacts.find((c) => c.workspaceId === workspace.id &&
+          ((item.phone && c.phone === item.phone) || (item.email && c.email === item.email)));
+        if (existing) {
+          existing.name = item.name || existing.name;
+          existing.tags = [...new Set((existing.tags || []).concat(tags))];
+          updated += 1;
+        } else {
+          db.contacts.unshift({ id: uid('contact'), workspaceId: workspace.id, name: item.name,
+            phone: item.phone, email: item.email, tags, optIn: true, source: 'importacao', createdAt: now() });
+          added += 1;
+        }
+      }
+      audit(user, 'contacts.imported', added + ' contatos importados, ' + updated + ' atualizados em "' + workspace.name + '".', workspace.id);
+      saveDb();
+      return sendJson(res, 201, { ok: true, added, updated, total: parsed.length });
+    }
+    if (req.method === 'POST' && !parts[2]) {
+      const body = await readBody(req);
+      const phone = String(body.phone || '').replace(/\D/g, '');
+      const email = cleanEmail(body.email || '');
+      if (!phone && !email) return sendJson(res, 400, { ok: false, error: 'Informe WhatsApp ou e-mail do contato.' });
+      const contact = { id: uid('contact'), workspaceId: workspace.id,
+        name: String(body.name || '').trim().slice(0, 120), phone, email,
+        tags: String(body.tags || '').split(',').map((t) => t.trim()).filter(Boolean).slice(0, 10),
+        optIn: true, source: 'manual', createdAt: now() };
+      db.contacts.unshift(contact);
+      saveDb();
+      return sendJson(res, 201, { ok: true, contact });
+    }
+    if (req.method === 'DELETE' && parts[2]) {
+      const before = db.contacts.length;
+      db.contacts = db.contacts.filter((c) => !(c.id === parts[2] && c.workspaceId === workspace.id));
+      if (db.contacts.length === before) return sendJson(res, 404, { ok: false, error: 'Contato não encontrado.' });
+      saveDb();
+      return sendJson(res, 200, { ok: true });
+    }
+    return sendJson(res, 404, { ok: false, error: 'Rota não encontrada.' });
+  }
+
+  if (resource === 'broadcasts') {
+    if (!Array.isArray(db.broadcasts)) db.broadcasts = [];
+    if (req.method === 'GET' && !parts[2]) {
+      const contacts = (db.contacts || []).filter((c) => c.workspaceId === workspace.id);
+      return sendJson(res, 200, {
+        broadcasts: db.broadcasts.filter((b) => b.workspaceId === workspace.id).slice(0, 100),
+        contactsTotal: contacts.length,
+        tags: [...new Set(contacts.flatMap((c) => c.tags || []))],
+        whatsappNumbers: allWhatsAppNumbers(workspace).map((n) => ({ id: n.id, label: n.label || n.phoneNumberId })),
+      });
+    }
+    if (req.method === 'POST' && !parts[2]) {
+      const body = await readBody(req);
+      const name = String(body.name || '').trim().slice(0, 120);
+      const message = String(body.message || '').trim().slice(0, 1000);
+      const templateName = String(body.templateName || '').trim().slice(0, 120);
+      if (name.length < 2) return sendJson(res, 400, { ok: false, error: 'Dê um nome à campanha.' });
+      if (!message && !templateName) return sendJson(res, 400, { ok: false, error: 'Escreva a mensagem ou informe o template aprovado.' });
+      const when = body.scheduledAt ? new Date(body.scheduledAt) : new Date();
+      if (Number.isNaN(when.getTime())) return sendJson(res, 400, { ok: false, error: 'Data/hora inválida.' });
+      const bc = { id: uid('bc'), workspaceId: workspace.id, name,
+        channel: body.channel === 'instagram' ? 'instagram' : 'whatsapp',
+        message, templateName, templateLanguage: 'pt_BR',
+        tag: String(body.tag || '').trim().slice(0, 40),
+        whatsappNumberId: String(body.whatsappNumberId || ''),
+        scheduledAt: when.toISOString(),
+        status: when.getTime() <= Date.now() + 30000 ? 'enviando' : 'agendado',
+        total: 0, sent: 0, failed: 0, createdAt: now(), createdBy: user.id };
+      db.broadcasts.unshift(bc);
+      audit(user, 'broadcast.created', 'Disparo "' + name + '" ' + bc.status + ' em "' + workspace.name + '".', workspace.id);
+      saveDb();
+      if (bc.status === 'enviando') void sendBroadcast(bc);
+      return sendJson(res, 201, { ok: true, broadcast: bc });
+    }
+    if (req.method === 'POST' && parts[2] && parts[3] === 'cancel') {
+      const bc = db.broadcasts.find((b) => b.id === parts[2] && b.workspaceId === workspace.id);
+      if (!bc) return sendJson(res, 404, { ok: false, error: 'Campanha não encontrada.' });
+      if (bc.status !== 'agendado') return sendJson(res, 409, { ok: false, error: 'Só dá para cancelar campanha agendada.' });
+      bc.status = 'cancelado';
+      saveDb();
+      return sendJson(res, 200, { ok: true });
+    }
+    if (req.method === 'DELETE' && parts[2]) {
+      const before = db.broadcasts.length;
+      db.broadcasts = db.broadcasts.filter((b) => !(b.id === parts[2] && b.workspaceId === workspace.id));
+      if (db.broadcasts.length === before) return sendJson(res, 404, { ok: false, error: 'Campanha não encontrada.' });
+      saveDb();
+      return sendJson(res, 200, { ok: true });
+    }
+    return sendJson(res, 404, { ok: false, error: 'Rota não encontrada.' });
   }
 
   if (resource === 'creative') {
@@ -3511,7 +3712,7 @@ var SECTIONS=[
   ['dashboard','Dashboard','▦'],['campaigns','Campanhas e fluxos','⚡'],
   ['inbox','Caixa de entrada','✉'],['leads','Leads','◎'],
   ['simulator','Simulador','◐'],['instagram','Instagram','⬢'],
-  ['schedules','Agendamentos','▤'],
+  ['schedules','Agendamentos','▤'],['broadcasts','Disparos','➤'],
   ['integrations','Integrações','⇄',true],
   ['clients','Clientes','♟',true],['billing','Financeiro','$',true],['audit','Auditoria','☰',true],
   ['subscription','Minha assinatura','$'],['settings','Minha conta','⚙']
@@ -3643,6 +3844,7 @@ async function render(){
     else if(state.section==='simulator')viewSimulator(el);
     else if(state.section==='instagram')await viewInstagram(el);
     else if(state.section==='schedules')await viewSchedules(el);
+    else if(state.section==='broadcasts')await viewBroadcasts(el);
     else if(state.section==='integrations')await viewIntegrations(el);
     else if(state.section==='clients')await viewClients(el);
     else if(state.section==='billing')await viewBilling(el);
@@ -4794,6 +4996,107 @@ async function changePlan(planId){
   catch(e){toast(e.message)}
 }
 
+var BC_STATUS={agendado:['Agendado','neutral'],enviando:['Enviando...','neutral'],
+  enviado:['Enviado','on'],erro:['Erro','off'],cancelado:['Cancelado','off']};
+async function viewBroadcasts(el){
+  var d=await api(scoped('/api/broadcasts'));
+  var c=await api(scoped('/api/contacts'));
+  el.innerHTML='<h1>Disparos de campanha</h1>'
+    +'<p class="subtitle">Importe contatos, segmente por tag e programe campanhas de marketing no WhatsApp ou Instagram — igual às grandes plataformas, em português e em real.</p>'
+
+    +'<div class="card" style="margin-bottom:16px"><h2>Contatos ('+c.total+')</h2>'
+    +'<p class="muted" style="line-height:1.6">Importe um CSV com colunas <code>nome;whatsapp;email;tags</code> (aceita vírgula ou ponto e vírgula). '
+    +'Envie só para quem autorizou receber mensagens — disparo sem consentimento pode bloquear seu número.</p>'
+    +'<div class="row"><div><label>Arquivo CSV</label><input type="file" id="csvFile" accept=".csv,text/csv,text/plain"></div>'
+    +'<div><label>Tag para todos os importados (opcional)</label><input id="importTag" placeholder="Ex.: clientes-2026"></div></div>'
+    +'<label>ou cole a lista aqui (uma pessoa por linha)</label>'
+    +'<textarea id="csvText" rows="4" placeholder="nome;whatsapp;email;tags&#10;Maria Silva;11999998888;maria@email.com;vip"></textarea>'
+    +'<div style="display:flex;gap:9px;flex-wrap:wrap"><button class="btn" onclick="importContacts()">Importar contatos</button></div>'
+    +'<p id="importMsg" class="muted"></p>'
+    +(c.contacts.length?'<table><tr><th>Nome</th><th>WhatsApp</th><th>E-mail</th><th>Tags</th><th></th></tr>'
+      +c.contacts.slice(0,50).map(function(x){
+        return '<tr><td><strong>'+esc(x.name||'—')+'</strong></td><td>'+esc(x.phone||'—')+'</td><td>'+esc(x.email||'—')+'</td>'
+          +'<td>'+(x.tags||[]).map(function(t){return '<span class="badge neutral">'+esc(t)+'</span>'}).join(' ')+'</td>'
+          +'<td><button class="btn danger small" onclick="deleteContact(\\''+x.id+'\\')">Excluir</button></td></tr>';
+      }).join('')+'</table>'+(c.total>50?'<p class="muted">Mostrando 50 de '+c.total+' contatos.</p>':'')
+      :'<p class="muted">Nenhum contato ainda. Importe sua lista para começar.</p>')
+    +'</div>'
+
+    +'<div class="card" style="margin-bottom:16px"><h2>Nova campanha</h2>'
+    +'<div class="row"><div><label>Nome da campanha</label><input id="bcName" placeholder="Ex.: Promoção de sexta"></div>'
+    +'<div><label>Canal</label><select id="bcChannel"><option value="whatsapp">WhatsApp</option>'
+    +'<option value="instagram">Instagram (direct)</option></select></div>'
+    +'<div><label>Enviar para</label><select id="bcTag"><option value="">Todos os contatos ('+d.contactsTotal+')</option>'
+    +d.tags.map(function(t){return '<option value="'+esc(t)+'">Tag: '+esc(t)+'</option>'}).join('')+'</select></div></div>'
+    +(d.whatsappNumbers.length?'<label>Número de WhatsApp remetente</label><select id="bcNumber">'
+      +d.whatsappNumbers.map(function(n){return '<option value="'+esc(n.id)+'">'+esc(n.label)+'</option>'}).join('')+'</select>'
+      :'<div class="banner err">Nenhum número de WhatsApp cadastrado. Cadastre em Integrações → WhatsApp para disparar.</div>')
+    +'<label>Mensagem</label><textarea id="bcMessage" rows="4" placeholder="Oi {nome}! Sexta tem promoção aqui na {empresa}. Quer que eu reserve a sua?"></textarea>'
+    +'<p class="muted">Use {nome} e {empresa} para personalizar. No WhatsApp, mensagem livre só chega para quem falou com você nas últimas 24h.</p>'
+    +'<label>Template aprovado da Meta (para quem está fora das 24h)</label>'
+    +'<input id="bcTemplate" placeholder="Nome do template aprovado (opcional — substitui a mensagem livre)">'
+    +'<label>Quando enviar</label><input type="datetime-local" id="bcWhen">'
+    +'<p class="muted">Deixe vazio para enviar agora, ou programe dia e horário.</p>'
+    +'<div style="display:flex;gap:9px;flex-wrap:wrap">'
+    +'<button class="btn" onclick="createBroadcast()">Programar / enviar campanha</button></div>'
+    +'<p id="bcMsg" class="muted"></p></div>'
+
+    +'<div class="card"><h2>Campanhas</h2>'
+    +(d.broadcasts.length?'<table><tr><th>Campanha</th><th>Canal</th><th>Público</th><th>Quando</th><th>Status</th><th>Resultado</th><th></th></tr>'
+      +d.broadcasts.map(function(b){
+        var st=BC_STATUS[b.status]||[b.status,'neutral'];
+        return '<tr><td><strong>'+esc(b.name)+'</strong></td><td>'+esc(b.channel)+'</td>'
+          +'<td>'+esc(b.tag||'Todos')+'</td><td>'+esc(fmtDate(b.scheduledAt))+'</td>'
+          +'<td><span class="badge '+st[1]+'">● '+st[0]+'</span></td>'
+          +'<td>'+(b.total?b.sent+'/'+b.total+' enviados'+(b.failed?' · '+b.failed+' falhas':''):'—')+'</td>'
+          +'<td style="white-space:nowrap">'
+          +(b.status==='agendado'?'<button class="btn ghost small" onclick="cancelBroadcast(\\''+b.id+'\\')">Cancelar</button> ':'')
+          +'<button class="btn danger small" onclick="deleteBroadcast(\\''+b.id+'\\')">Excluir</button></td></tr>';
+      }).join('')+'</table>'
+      :'<p class="muted">Nenhuma campanha ainda.</p>')
+    +'</div>';
+}
+async function importContacts(){
+  var msg=document.getElementById('importMsg');
+  var file=document.getElementById('csvFile').files[0];
+  var text=document.getElementById('csvText').value;
+  try{
+    if(file)text=await file.text();
+    if(!text.trim()){msg.textContent='Escolha o arquivo ou cole a lista.';return}
+    var d=await api(scoped('/api/contacts/import'),{method:'POST',
+      body:JSON.stringify({csv:text,tag:document.getElementById('importTag').value})});
+    toast(d.added+' contatos importados, '+d.updated+' atualizados.');
+    render();
+  }catch(e){msg.textContent=e.message}
+}
+async function deleteContact(id){
+  if(!confirm('Excluir este contato?'))return;
+  try{await api(scoped('/api/contacts/'+id),{method:'DELETE'});render()}catch(e){toast(e.message)}
+}
+async function createBroadcast(){
+  var msg=document.getElementById('bcMsg');
+  var when=document.getElementById('bcWhen').value;
+  try{
+    var d=await api(scoped('/api/broadcasts'),{method:'POST',body:JSON.stringify({
+      name:document.getElementById('bcName').value,
+      channel:document.getElementById('bcChannel').value,
+      tag:document.getElementById('bcTag').value,
+      whatsappNumberId:document.getElementById('bcNumber')?document.getElementById('bcNumber').value:'',
+      message:document.getElementById('bcMessage').value,
+      templateName:document.getElementById('bcTemplate').value,
+      scheduledAt:when?new Date(when).toISOString():null})});
+    toast(d.broadcast.status==='agendado'?'Campanha programada!':'Campanha enviando...');
+    render();
+  }catch(e){msg.textContent=e.message}
+}
+async function cancelBroadcast(id){
+  try{await api(scoped('/api/broadcasts/'+id+'/cancel'),{method:'POST',body:'{}'});render()}catch(e){toast(e.message)}
+}
+async function deleteBroadcast(id){
+  if(!confirm('Excluir esta campanha do histórico?'))return;
+  try{await api(scoped('/api/broadcasts/'+id),{method:'DELETE'});render()}catch(e){toast(e.message)}
+}
+
 async function viewClients(el){
   var d=await api('/api/admin/clients');state.clients=d.clients;
   el.innerHTML='<h1>Clientes da <span class="grad">Techne</span></h1>'
@@ -5253,6 +5556,8 @@ const server = http.createServer(async (req, res) => {
 dbReady.then(() => server.listen(PORT, () => {
   runScheduler(); // retoma agendamentos vencidos ao subir
   setInterval(runScheduler, 60 * 1000).unref();
+  setInterval(() => { void runBroadcastScheduler(); }, 60 * 1000).unref();
+  void runBroadcastScheduler();
   console.log(`Techne Automações ouvindo na porta ${PORT} (dados em ${DATA_DIR})`);
   if (!ADMIN_EMAIL || !ADMIN_PASSWORD) {
     console.log('Aviso: ADMIN_EMAIL/ADMIN_PASSWORD não definidos; nenhum administrador será criado e o login ficará indisponível.');
