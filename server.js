@@ -2035,6 +2035,13 @@ async function handleApi(req, res, url) {
         return sendJson(res, 502, { ok: false, error: err.message });
       }
     }
+    if (req.method === 'POST' && parts[2] === 'caption') {
+      const body = await readBody(req);
+      const prompt = String(body.prompt || '').trim().slice(0, 600);
+      if (prompt.length < 3) return sendJson(res, 400, { ok: false, error: 'Descreva o post ou escreva um rascunho da legenda primeiro.' });
+      const caption = (await generateCaption(workspace, prompt, 0)) || fallbackCaption(workspace, prompt);
+      return sendJson(res, 200, { ok: true, caption });
+    }
     if (req.method === 'POST' && parts[2] === 'sequence') {
       const body = await readBody(req);
       const prompt = String(body.prompt || '').trim().slice(0, 600);
@@ -4120,6 +4127,19 @@ async function generateAiSequence(){
     render();
   }catch(e){msg.textContent=e.message;btn.disabled=false}
 }
+async function generateAiCaption(){
+  var field=document.getElementById('schCaption');
+  var prompt=field.value.trim();
+  var msg=document.getElementById('aiCaptionMsg');var btn=document.getElementById('aiCaptionBtn');
+  if(prompt.length<3){msg.textContent='Descreva o post no campo da legenda primeiro (ex.: sexta da pizza, 20% off).';return}
+  btn.disabled=true;msg.textContent='Gerando legenda...';
+  try{
+    var d=await api(scoped('/api/creative/caption'),{method:'POST',body:JSON.stringify({prompt:prompt})});
+    field.value=d.caption;updateSchedulePreview();
+    msg.textContent='Legenda gerada! Ajuste como quiser.';
+  }catch(e){msg.textContent=e.message}
+  btn.disabled=false;
+}
 function newSchedule(){state.editingSchedule={type:'reel',mediaUrl:'',caption:'',scheduledAt:new Date(Date.now()+3600e3).toISOString()};render()}
 function editSchedule(id){
   var sch=state.schedules.filter(function(x){return x.id===id})[0];
@@ -4143,7 +4163,9 @@ function viewScheduleEditor(el){
     +'</div>'
     +'<label>ou cole o link público (https)</label>'
     +'<input id="schMedia" placeholder="https://seudominio.com.br/video.mp4" value="'+esc(sch.mediaUrl||'')+'" oninput="updateSchedulePreview()">'
-    +'<label>Legenda</label><textarea id="schCaption" rows="5" maxlength="2200" placeholder="Escreva a legenda com hashtags…" oninput="updateSchedulePreview()">'+esc(sch.caption||'')+'</textarea>'
+    +'<label>Legenda</label><textarea id="schCaption" rows="5" maxlength="2200" placeholder="Escreva a legenda com hashtags… ou descreva o post e clique em Gerar legenda com IA" oninput="updateSchedulePreview()">'+esc(sch.caption||'')+'</textarea>'
+    +'<div style="margin:8px 0 4px"><button class="btn ghost small" id="aiCaptionBtn" onclick="generateAiCaption()">✦ Gerar legenda com IA</button>'
+    +'<span id="aiCaptionMsg" class="muted" style="margin-left:9px"></span></div>'
     +'<label>Data e hora da publicação</label>'
     +'<input type="datetime-local" id="schWhen" value="'+toLocalInput(sch.scheduledAt)+'" onchange="updateSchedulePreview()">'
     +'<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:6px">'
