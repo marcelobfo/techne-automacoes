@@ -3511,7 +3511,7 @@ const PAGE = `<!doctype html>
   .metric{font-size:36px;font-weight:800;letter-spacing:-.03em;line-height:1;color:var(--ink)}
   .metric-label{color:var(--muted);font-weight:600;margin-top:8px;font-size:13.5px}
   .metric-delta{margin-top:10px;font-size:12.5px;font-weight:700;color:var(--ok)}
-  .hero{border-radius:16px;padding:28px;margin-bottom:20px;background:var(--ink);color:#e6edf7}
+  .hero{border-radius:16px;padding:28px;margin-bottom:20px;background:#14213d;color:#e6edf7}
   .hero h1{margin-top:0;color:#fff}
   .hero p{color:#b9c7da;max-width:640px;line-height:1.6;margin:0 0 18px}
   .btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;background:var(--accent);
@@ -3575,7 +3575,7 @@ const PAGE = `<!doctype html>
   .conv{cursor:pointer}.conv:hover td{background:#f6f9fb}
 
   #login{position:fixed;inset:0;z-index:50;display:grid;grid-template-columns:1.1fr 1fr;background:var(--bg);overflow-y:auto}
-  .login-hero{padding:52px;display:flex;flex-direction:column;justify-content:center;background:var(--ink);color:#e6edf7}
+  .login-hero{padding:52px;display:flex;flex-direction:column;justify-content:center;background:#14213d;color:#e6edf7}
   .login-hero h1{font-size:clamp(34px,4.6vw,52px);max-width:600px;color:#fff}
   .login-hero h1 .grad{color:#67e8f9}
   .login-hero p{color:#b9c7da;font-size:17px;line-height:1.65;max-width:530px}
