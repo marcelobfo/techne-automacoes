@@ -715,17 +715,27 @@ async function runFlow(conv) {
     conv.state = { campaignId: null, stepIndex: 0, awaiting: null, data: {}, tags: [] };
     return replies;
   }
-  while (conv.state.stepIndex < campaign.steps.length) {
+  let guard = 0;
+  while (conv.state.stepIndex < campaign.steps.length && guard < 60) {
+    guard += 1;
     const step = campaign.steps[conv.state.stepIndex];
+    const advance = () => {
+      if (step.nextId) {
+        const idx = campaign.steps.findIndex((x) => x.id === step.nextId);
+        conv.state.stepIndex = idx >= 0 ? idx : campaign.steps.length;
+      } else {
+        advance();
+      }
+    };
     if (step.type === 'message') {
       const buttons = (step.buttons || []).filter(Boolean);
       replies.push({ text: renderText(step.text, conv.state.data), buttons });
-      conv.state.stepIndex += 1;
+      advance();
       if (buttons.length) { conv.state.awaiting = { type: 'button', buttons }; return replies; }
     } else if (step.type === 'collect') {
       replies.push({ text: renderText(step.prompt, conv.state.data), buttons: [] });
       conv.state.awaiting = { type: 'collect', field: step.field };
-      conv.state.stepIndex += 1;
+      advance();
       return replies;
     } else if (step.type === 'webhook' || step.type === 'sheets' || step.type === 'zapier' || step.type === 'crm') {
       const ws = db.workspaces.find((w) => w.id === conv.workspaceId);
@@ -739,14 +749,14 @@ async function runFlow(conv) {
             origem: campaign ? campaign.name : (conv.channel || '') },
         });
       }
-      conv.state.stepIndex += 1;
+      advance();
     } else if (step.type === 'whatsapp') {
       const ws = db.workspaces.find((w) => w.id === conv.workspaceId);
       const d = conv.state.data || {};
       if (ws && d.whatsapp) {
         void sendWhatsAppText(ws, d.whatsapp, renderText(step.text, d));
       }
-      conv.state.stepIndex += 1;
+      advance();
     } else if (step.type === 'ai') {
       const ws = db.workspaces.find((w) => w.id === conv.workspaceId);
       const d = conv.state.data || {};
@@ -754,19 +764,19 @@ async function runFlow(conv) {
         step.instructions || '') : null;
       if (aiText) replies.push({ text: aiText, buttons: [] });
       else if (step.fallback) replies.push({ text: renderText(step.fallback, d), buttons: [] });
-      conv.state.stepIndex += 1;
+      advance();
     } else if (step.type === 'setfield') {
       if (step.field) conv.state.data[step.field] = renderText(step.value || '', conv.state.data);
-      conv.state.stepIndex += 1;
+      advance();
     } else if (step.type === 'calendar') {
       const ws = db.workspaces.find((w) => w.id === conv.workspaceId);
       const link = ws ? (getIntegrations(ws).calendar.link || '').trim() : '';
       const text = renderText(step.text || 'Agende aqui:', conv.state.data) + (link ? `\n${link}` : '');
       replies.push({ text, buttons: [] });
-      conv.state.stepIndex += 1;
+      advance();
     } else if (step.type === 'tag') {
       if (step.tag && !conv.state.tags.includes(step.tag)) conv.state.tags.push(step.tag);
-      conv.state.stepIndex += 1;
+      advance();
     } else if (step.type === 'link') {
       let text = renderText(step.text, conv.state.data);
       if (step.url) text += `\n${step.url}`;
@@ -775,9 +785,9 @@ async function runFlow(conv) {
         ? (getIntegrations(ws).calendar.link || '').trim() : '';
       if (calendarLink) text += `\n\nAgende aqui: ${calendarLink}`;
       replies.push({ text, buttons: [] });
-      conv.state.stepIndex += 1;
+      advance();
     } else {
-      conv.state.stepIndex += 1;
+      advance();
     }
   }
   upsertLead(conv);
@@ -1584,24 +1594,41 @@ function clientIp(req) {
 
 function sanitizeCampaign(input, workspaceId, existing) {
   const triggerType = input.trigger && input.trigger.type === 'comment' ? 'comment' : 'direct';
-  const steps = Array.isArray(input.steps) ? input.steps.slice(0, 30).map((s) => {
-    if (!s || typeof s !== 'object') return { type: 'message', text: '', buttons: [] };
-    if (s.type === 'collect') {
-      return {
-        type: 'collect',
-        field: ['nome', 'whatsapp', 'email'].includes(s.field) ? s.field : 'nome',
-        prompt: String(s.prompt || '').slice(0, 1000),
-      };
-    }
-    if (s.type === 'tag') return { type: 'tag', tag: String(s.tag || '').slice(0, 60) };
-    if (s.type === 'link') {
-      return { type: 'link', text: String(s.text || '').slice(0, 1000), url: String(s.url || '').slice(0, 500) };
-    }
-    return {
-      type: 'message', text: String(s.text || '').slice(0, 1000),
-      buttons: (Array.isArray(s.buttons) ? s.buttons : [])
-        .map((b) => String(b).slice(0, 40)).filter(Boolean).slice(0, 6),
+  const types = ['message', 'collect', 'tag', 'link', 'whatsapp', 'webhook', 'sheets',
+    'zapier', 'crm', 'ai', 'calendar', 'save', 'setfield'];
+  const steps = Array.isArray(input.steps) ? input.steps.slice(0, 30).map((s, i) => {
+    if (!s || typeof s !== 'object') return { id: 'step-' + i, type: 'message', text: '', buttons: [] };
+    const step = {
+      id: String(s.id || ('step-' + i)).slice(0, 40),
+      type: types.includes(s.type) ? s.type : 'message',
+      x: Math.max(0, Math.min(4000, Number(s.x) || 0)),
+      y: Math.max(0, Math.min(4000, Number(s.y) || 0)),
+      nextId: String(s.nextId || '').slice(0, 40),
     };
+    if (step.type === 'collect') {
+      step.field = ['nome', 'whatsapp', 'email'].includes(s.field) ? s.field : 'nome';
+      step.prompt = String(s.prompt || '').slice(0, 1000);
+    } else if (step.type === 'tag') {
+      step.tag = String(s.tag || '').slice(0, 60);
+    } else if (step.type === 'link' || step.type === 'calendar') {
+      step.text = String(s.text || '').slice(0, 1000);
+      step.url = String(s.url || '').slice(0, 500);
+    } else if (step.type === 'whatsapp' || step.type === 'ai') {
+      step.text = String(s.text || s.prompt || '').slice(0, 1000);
+      step.prompt = String(s.prompt || s.text || '').slice(0, 1000);
+      step.fallback = String(s.fallback || '').slice(0, 1000);
+    } else if (['webhook', 'sheets', 'zapier', 'crm'].includes(step.type)) {
+      step.url = String(s.url || '').slice(0, 500);
+      step.event = String(s.event || 'lead.criado').slice(0, 60);
+    } else if (step.type === 'save' || step.type === 'setfield') {
+      step.field = ['nome', 'whatsapp', 'email', 'interesse'].includes(s.field) ? s.field : 'interesse';
+      step.value = String(s.value || '').slice(0, 200);
+    } else {
+      step.text = String(s.text || '').slice(0, 1000);
+      step.buttons = (Array.isArray(s.buttons) ? s.buttons : [])
+        .map((b) => String(b).slice(0, 40)).filter(Boolean).slice(0, 6);
+    }
+    return step;
   }) : [];
   return {
     id: existing ? existing.id : uid('camp'),
@@ -3428,6 +3455,25 @@ const PAGE = `<!doctype html>
   .modal-overlay .login-card{position:relative;animation:modalIn .22s ease}
   @keyframes modalIn{from{opacity:0;transform:translateY(14px) scale(.98)}to{opacity:1;transform:none}}
   .modal-close{position:absolute;top:12px;right:14px;background:transparent;border:0;font-size:22px;cursor:pointer;color:var(--muted);line-height:1}
+  /* editor visual de fluxos */
+  .flow-wrap{display:grid;grid-template-columns:1fr 330px;gap:16px;align-items:start}
+  @media (max-width:900px){.flow-wrap{grid-template-columns:1fr}}
+  .flow-canvas{position:relative;height:560px;overflow:auto;border:1px solid var(--line);border-radius:16px;
+    background:radial-gradient(circle,#cbd5e1 1px,transparent 1px);background-size:22px 22px;background-color:var(--panel)}
+  body.dark .flow-canvas{background:radial-gradient(circle,#2b3a4f 1px,transparent 1px);background-size:22px 22px;background-color:#101825}
+  .flow-node{position:absolute;width:210px;background:var(--panel);border:2px solid var(--line);border-radius:14px;
+    padding:12px 14px;cursor:grab;box-shadow:var(--shadow);user-select:none;touch-action:none;z-index:2}
+  .flow-node:active{cursor:grabbing}
+  .flow-node.selected{border-color:var(--accent)}
+  .flow-node .ft{font-weight:850;font-size:13.5px;display:flex;justify-content:space-between;gap:8px}
+  .flow-node .fb{color:var(--muted);font-size:12.5px;line-height:1.45;margin-top:5px;overflow:hidden;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical}
+  .flow-node .connect{position:absolute;right:-13px;top:50%;transform:translateY(-50%);width:26px;height:26px;border-radius:50%;
+    border:2px solid var(--accent);background:var(--panel);color:var(--accent);cursor:pointer;font-weight:900;line-height:1;z-index:3}
+  .flow-node .connect.armed{background:var(--accent);color:#fff}
+  .flow-palette{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
+  .flow-palette button{border:1px solid var(--line);background:var(--panel);color:var(--text);border-radius:999px;
+    padding:8px 13px;cursor:pointer;font-weight:750;font-size:13px}
+  .flow-palette button:hover{border-color:var(--accent);color:var(--accent)}
   /* fundo animado da home: aneis girando e brilhos suaves */
   #login{position:fixed;inset:0;z-index:50}
   .bg-fx{position:absolute;inset:0;overflow:hidden;pointer-events:none;z-index:0}
@@ -3956,6 +4002,7 @@ async function viewDashboard(el){
 }
 async function viewCampaigns(el){
   var d=await api(scoped('/api/campaigns'));state.campaigns=d.campaigns;
+  if(state.editing!==null&&state.visualEditor){viewFlowEditor(el);return}
   if(state.editing!==null){viewCampaignEditor(el);return}
   el.innerHTML='<h1>Campanhas e <span class="grad">fluxos</span></h1>'
     +'<p class="subtitle">Cada campanha espera uma palavra-chave e conduz a conversa até virar lead. Ative, pause e ajuste quando quiser.</p>'
@@ -3966,6 +4013,7 @@ async function viewCampaigns(el){
         +' com <strong style="color:#fff">'+esc(c.trigger.keyword)+'</strong> · '+c.steps.length+' passos</p></div>'
         +'<div style="flex:0 0 auto"><span class="badge '+(c.active?'on':'off')+'">● '+(c.active?'Ativa':'Pausada')+'</span></div></div>'
         +'<div style="margin-top:14px;display:flex;gap:9px;flex-wrap:wrap">'
+        +'<button class="btn small" onclick="editCampaignVisual(\\''+c.id+'\\')">✦ Editor visual</button>'
         +'<button class="btn ghost small" onclick="editCampaign(\\''+c.id+'\\')">Editar fluxo</button>'
         +'<button class="btn ghost small" onclick="toggleCampaign(\\''+c.id+'\\')">'+(c.active?'Pausar':'Ativar')+'</button>'
         +'<button class="btn danger small" onclick="deleteCampaign(\\''+c.id+'\\')">Excluir</button>'
@@ -4030,10 +4078,134 @@ function setStepType(i,type){
     webhook:{type:'webhook',url:''},sheets:{type:'sheets'},zapier:{type:'zapier'},crm:{type:'crm'},
     ai:{type:'ai',prompt:'',fallback:''},calendar:{type:'calendar',text:'Agende aqui:'},
     setfield:{type:'setfield',field:'interesse',value:''}};
-  state.editing.steps[i]=defaults[type];render();
+  var old=state.editing.steps[i];
+  state.editing.steps[i]=Object.assign({},defaults[type],{id:old.id,x:old.x,y:old.y,nextId:old.nextId});
+  render();
 }
 function removeStep(i){state.editing.steps.splice(i,1);render()}
 function addStep(){state.editing.steps.push({type:'message',text:'',buttons:[]});render()}
+
+var STEP_LABELS={message:'💬 Mensagem',collect:'✎ Coletar dado',tag:'🏷 Tag',link:'🔗 Link final',
+  whatsapp:'🟢 WhatsApp',webhook:'⇄ Webhook',sheets:'▦ Google Sheets',zapier:'⚡ Zapier/Make',
+  crm:'◎ CRM',ai:'✦ Agente de IA',calendar:'▤ Agendamento',setfield:'✎ Salvar dado',save:'✎ Salvar dado'};
+function ensureStepIds(c){
+  c.steps.forEach(function(st,i){
+    if(!st.id)st.id='step-'+Date.now().toString(36)+'-'+i;
+    if(!st.x&&!st.y){st.x=40+(i%3)*260;st.y=40+Math.floor(i/3)*190}
+  });
+}
+function editCampaignVisual(id){
+  state.editing=JSON.parse(JSON.stringify(state.campaigns.find(function(c){return c.id===id})));
+  ensureStepIds(state.editing);
+  state.visualEditor=true;state.selectedStep=0;state.connectFrom=null;
+  render();
+}
+function stepSummary(st){
+  return st.text||st.prompt||st.tag||st.url||st.value||(st.buttons&&st.buttons.join(' · '))||'Clique para editar';
+}
+function flowArrows(c){
+  var paths='';
+  c.steps.forEach(function(st,i){
+    var target=null;
+    if(st.nextId)target=c.steps.find(function(x){return x.id===st.nextId});
+    else if(i<c.steps.length-1)target=c.steps[i+1];
+    if(!target)return;
+    var x1=st.x+210,y1=st.y+45,x2=target.x,y2=target.y+45;
+    var mx=Math.max(40,Math.abs(x2-x1)/2);
+    paths+='<path d="M'+x1+','+y1+' C'+(x1+mx)+','+y1+' '+(x2-mx)+','+y2+' '+x2+','+y2+'" fill="none" stroke="#0e7490" stroke-width="2.5" marker-end="url(#arrow)"/>';
+  });
+  return '<svg width="2400" height="1600" style="position:absolute;inset:0;z-index:1;pointer-events:none">'
+    +'<defs><marker id="arrow" markerWidth="9" markerHeight="9" refX="7" refY="3" orient="auto">'
+    +'<path d="M0,0 L8,3 L0,6 Z" fill="#0e7490"/></marker></defs>'+paths+'</svg>';
+}
+function viewFlowEditor(el){
+  var c=state.editing;ensureStepIds(c);
+  var sel=c.steps[state.selectedStep];
+  el.innerHTML='<h1>Editor visual — '+esc(c.name)+'</h1>'
+    +'<p class="subtitle">Arraste os cards, clique no círculo ➜ de um card e depois no card de destino para ligar a setinha. Clique num card para editar ao lado.</p>'
+    +'<div class="card" style="margin-bottom:14px"><div class="row">'
+    +'<div><label>Nome da campanha</label><input value="'+esc(c.name)+'" oninput="state.editing.name=this.value"></div>'
+    +'<div><label>Gatilho</label><select onchange="state.editing.trigger.type=this.value">'
+    +'<option value="direct"'+(c.trigger.type==='direct'?' selected':'')+'>Palavra-chave no direct</option>'
+    +'<option value="comment"'+(c.trigger.type==='comment'?' selected':'')+'>Palavra-chave em comentário</option></select></div>'
+    +'<div><label>Palavra-chave</label><input value="'+esc(c.trigger.keyword)+'" oninput="state.editing.trigger.keyword=this.value"></div></div>'
+    +'<div class="flow-palette"><span class="muted" style="align-self:center;font-weight:800">Adicionar:</span>'
+    +Object.keys(STEP_LABELS).filter(function(t){return t!=='save'}).map(function(t){
+        return '<button onclick="addFlowStep(\\''+t+'\\')">'+STEP_LABELS[t]+'</button>';
+      }).join('')+'</div></div>'
+    +'<div class="flow-wrap"><div class="flow-canvas" id="flowCanvas">'+flowArrows(c)
+    +c.steps.map(function(st,i){
+        return '<div class="flow-node'+(i===state.selectedStep?' selected':'')+'" data-node="'+i+'" '
+          +'style="left:'+st.x+'px;top:'+st.y+'px" onpointerdown="dragNode(event,'+i+')">'
+          +'<div class="ft"><span>'+(STEP_LABELS[st.type]||st.type)+'</span><span class="muted">'+(i+1)+'</span></div>'
+          +'<div class="fb">'+esc(stepSummary(st))+'</div>'
+          +'<button class="connect'+(state.connectFrom===i?' armed':'')+'" title="Ligar ao próximo" '
+          +'onpointerdown="event.stopPropagation()" onclick="armConnect(event,'+i+')">➜</button></div>';
+      }).join('')
+    +'</div>'
+    +'<div class="card"><h2 style="margin-top:0">'+(sel?(STEP_LABELS[sel.type]||sel.type):'Selecione um card')+'</h2>'
+    +(sel?stepFields(sel,state.selectedStep)
+      +'<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">'
+      +'<button class="btn ghost small" onclick="clearConnection('+state.selectedStep+')">Desligar setinha</button>'
+      +'<button class="btn danger small" onclick="removeFlowStep('+state.selectedStep+')">Excluir card</button></div>'
+      :'<p class="muted">Clique num card do fluxo.</p>')
+    +'</div></div>'
+    +'<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:16px">'
+    +'<button class="btn" onclick="saveCampaign()">Salvar campanha</button>'
+    +'<button class="btn ghost" onclick="state.visualEditor=false;render()">Editor em lista</button>'
+    +'<button class="btn ghost" onclick="state.editing=null;state.visualEditor=false;render()">Cancelar</button></div>';
+}
+function addFlowStep(type){
+  var defaults={message:{type:'message',text:'',buttons:[]},collect:{type:'collect',field:'nome',prompt:''},
+    tag:{type:'tag',tag:''},link:{type:'link',text:'',url:''},whatsapp:{type:'whatsapp',text:''},
+    webhook:{type:'webhook',url:''},sheets:{type:'sheets'},zapier:{type:'zapier'},crm:{type:'crm'},
+    ai:{type:'ai',prompt:'',fallback:''},calendar:{type:'calendar',text:'Agende aqui:'},
+    setfield:{type:'setfield',field:'interesse',value:''}};
+  var st=Object.assign({},defaults[type]||defaults.message);
+  st.id='step-'+Date.now().toString(36);
+  var n=state.editing.steps.length;
+  st.x=40+(n%3)*260;st.y=40+Math.floor(n/3)*190;
+  state.editing.steps.push(st);
+  state.selectedStep=n;
+  render();
+}
+function removeFlowStep(i){
+  var removed=state.editing.steps[i];
+  state.editing.steps.splice(i,1);
+  state.editing.steps.forEach(function(st){if(st.nextId===removed.id)st.nextId=''});
+  state.selectedStep=Math.max(0,i-1);
+  render();
+}
+function clearConnection(i){state.editing.steps[i].nextId='__fim__';render()}
+function armConnect(ev,i){
+  ev.stopPropagation();
+  state.connectFrom=state.connectFrom===i?null:i;
+  render();
+}
+function dragNode(ev,i){
+  if(state.connectFrom!==null&&state.connectFrom!==i){
+    state.editing.steps[state.connectFrom].nextId=state.editing.steps[i].id;
+    state.connectFrom=null;state.selectedStep=i;render();return;
+  }
+  state.selectedStep=i;
+  var node=ev.currentTarget;var st=state.editing.steps[i];
+  var startX=ev.clientX-st.x,startY=ev.clientY-st.y;var moved=false;
+  function move(e){
+    moved=true;
+    st.x=Math.max(0,e.clientX-startX);st.y=Math.max(0,e.clientY-startY);
+    node.style.left=st.x+'px';node.style.top=st.y+'px';
+    var canvas=document.getElementById('flowCanvas');
+    var svg=canvas.querySelector('svg');
+    if(svg)svg.outerHTML=flowArrows(state.editing);
+  }
+  function up(){
+    document.removeEventListener('pointermove',move);
+    document.removeEventListener('pointerup',up);
+    render();
+  }
+  document.addEventListener('pointermove',move);
+  document.addEventListener('pointerup',up);
+}
 function viewCampaignEditor(el){
   var c=state.editing;
   el.innerHTML='<h1>'+(c.id?'Editar campanha':'Nova campanha')+'</h1>'
@@ -4058,7 +4230,7 @@ async function saveCampaign(){
   try{
     if(c.id)await api(scoped('/api/campaigns/'+c.id),{method:'PUT',body:JSON.stringify(c)});
     else await api(scoped('/api/campaigns'),{method:'POST',body:JSON.stringify(c)});
-    state.editing=null;toast('Campanha salva.');render();
+    state.editing=null;state.visualEditor=false;toast('Campanha salva.');render();
   }catch(e){toast(e.message)}
 }
 async function viewInbox(el){
