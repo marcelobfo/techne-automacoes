@@ -120,8 +120,11 @@ function emptyIntegrations() {
   return {
     webhook: { url: '', events: ['lead.criado', 'conversa.iniciada'] },
     whatsapp: { phoneNumberId: '', token: '' },
-    ai: { enabled: false, apiKey: '', model: 'gpt-4o-mini', instructions: '' },
+    ai: { enabled: false, provider: 'openai', apiKey: '', model: 'gpt-4o-mini', instructions: '', knowledge: '' },
     calendar: { link: '' },
+    sheets: { url: '' },
+    zapier: { url: '' },
+    crm: { url: '', provider: '' },
   };
 }
 function normalizeIntegrations(raw) {
@@ -133,6 +136,9 @@ function normalizeIntegrations(raw) {
     whatsapp: { ...base.whatsapp, ...(raw.whatsapp || {}) },
     ai: { ...base.ai, ...(raw.ai || {}) },
     calendar: { ...base.calendar, ...(raw.calendar || {}) },
+    sheets: { ...base.sheets, ...(raw.sheets || {}) },
+    zapier: { ...base.zapier, ...(raw.zapier || {}) },
+    crm: { ...base.crm, ...(raw.crm || {}) },
   };
 }
 function getIntegrations(workspace) {
@@ -146,10 +152,15 @@ function publicIntegrations(workspace) {
     webhook: { url: it.webhook.url, events: it.webhook.events, configured: Boolean(it.webhook.url) },
     whatsapp: { phoneNumberId: it.whatsapp.phoneNumberId, hasToken: Boolean(it.whatsapp.token),
       configured: Boolean(it.whatsapp.phoneNumberId && it.whatsapp.token) },
-    ai: { enabled: Boolean(it.ai.enabled), model: it.ai.model || 'gpt-4o-mini',
-      instructions: it.ai.instructions || '', hasApiKey: Boolean(it.ai.apiKey),
+    ai: { enabled: Boolean(it.ai.enabled), provider: it.ai.provider || 'openai',
+      model: it.ai.model || 'gpt-4o-mini',
+      instructions: it.ai.instructions || '', knowledge: it.ai.knowledge || '',
+      hasApiKey: Boolean(it.ai.apiKey),
       configured: Boolean(it.ai.enabled && it.ai.apiKey) },
     calendar: { link: it.calendar.link, configured: Boolean(it.calendar.link) },
+    sheets: { url: it.sheets.url, configured: Boolean(it.sheets.url) },
+    zapier: { url: it.zapier.url, configured: Boolean(it.zapier.url) },
+    crm: { url: it.crm.url, provider: it.crm.provider || '', configured: Boolean(it.crm.url) },
   };
 }
 
@@ -364,10 +375,11 @@ function inScope(record, workspace) {
  * Fire-and-forget: falha aqui nunca quebra o fluxo de atendimento.
  * Log só com evento/workspace/status — sem dados pessoais nem segredos.
  */
-async function fireWebhook(workspace, event, { campaign = null, contact = {}, test = false } = {}) {
+async function fireWebhook(workspace, event, { campaign = null, contact = {}, test = false, dest = 'webhook', urlOverride = '' } = {}) {
   const it = getIntegrations(workspace);
-  const url = (it.webhook.url || '').trim();
-  if (!url || !(it.webhook.events || []).includes(event)) return { skipped: true };
+  const url = (urlOverride || (it[dest] && it[dest].url) || '').trim();
+  if (!url) return { skipped: true };
+  if (dest === 'webhook' && !test && !(it.webhook.events || []).includes(event)) return { skipped: true };
   const payload = {
     event,
     test: Boolean(test),
@@ -387,52 +399,129 @@ async function fireWebhook(workspace, event, { campaign = null, contact = {}, te
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(8000),
     });
-    console.log(`[integracoes] webhook evento=${event} workspace=${workspace.slug}: HTTP ${res.status}`);
+    console.log(`[integracoes] ${dest} evento=${event} workspace=${workspace.slug}: HTTP ${res.status}`);
     return { ok: res.ok, status: res.status };
   } catch (err) {
-    console.log(`[integracoes] webhook evento=${event} workspace=${workspace.slug}: falha (${err.message})`);
+    console.log(`[integracoes] ${dest} evento=${event} workspace=${workspace.slug}: falha (${err.message})`);
     return { ok: false, error: err.message };
   }
 }
 
+/* Envia o evento para todos os destinos configurados (webhook, Sheets, Zapier/Make, CRM). */
+function fireIntegrations(workspace, event, opts = {}) {
+  for (const dest of ['webhook', 'sheets', 'zapier', 'crm']) {
+    void fireWebhook(workspace, event, { ...opts, dest });
+  }
+}
+
 /*
- * Resposta do agente de IA (OpenAI) quando nenhuma campanha casa com a
+ * Resposta do agente de IA (OpenAI/Gemini/Claude) quando nenhuma campanha casa com a
  * mensagem do direct. Em qualquer erro retorna null e o fluxo segue
  * com a resposta padrão — nunca quebra o atendimento.
  */
-async function aiReply(workspace, userText) {
+function knowledgeChunks(knowledge, query) {
+  const text = String(knowledge || '').trim();
+  if (!text) return '';
+  const chunks = text.split(/\n\s*\n/).map((c) => c.trim()).filter(Boolean);
+  const words = normalize(query).toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 2);
+  const scored = chunks.map((c) => {
+    const nc = normalize(c).toLowerCase();
+    let score = 0;
+    for (const w of words) if (nc.includes(w)) score += 1;
+    return { c, score };
+  }).sort((a, b) => b.score - a.score);
+  const picked = scored.filter((x) => x.score > 0).slice(0, 4).map((x) => x.c);
+  const use = picked.length ? picked : chunks.slice(0, 2);
+  return use.join('\n\n').slice(0, 6000);
+}
+
+async function aiReply(workspace, userText, extraInstructions = '') {
   const ai = getIntegrations(workspace).ai;
   if (!ai.enabled || !ai.apiKey) return null;
-  const instructions = (ai.instructions || '').trim() ||
+  const provider = ai.provider || 'openai';
+  let instructions = (ai.instructions || '').trim() ||
     `Você é o atendimento automático da empresa ${workspace.name} no Instagram. ` +
     'Responda de forma curta, simpática e em português, ajudando a pessoa e ' +
     'convidando para continuar a conversa. Não invente preços nem prazos.';
+  const kb = knowledgeChunks(ai.knowledge, userText);
+  if (kb) instructions += '\n\nBase de conhecimento da empresa (use só estas informações; se não estiver aqui, diga que vai confirmar):\n' + kb;
+  if (extraInstructions) instructions += '\n\n' + extraInstructions;
+  instructions = instructions.slice(0, 12000);
+  const user = String(userText || '').slice(0, 1000);
   try {
-    const res = await fetch(`${OPENAI_API_BASE}/v1/chat/completions`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ai.apiKey}` },
-      body: JSON.stringify({
-        model: ai.model || 'gpt-4o-mini',
-        messages: [
-          { role: 'system', content: instructions.slice(0, 4000) },
-          { role: 'user', content: String(userText || '').slice(0, 1000) },
-        ],
-        max_tokens: 300,
-        temperature: 0.7,
-      }),
-      signal: AbortSignal.timeout(20000),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      console.log(`[integracoes] IA workspace=${workspace.slug}: HTTP ${res.status}`);
-      return null;
+    let text = '';
+    if (provider === 'gemini') {
+      const model = ai.model || 'gemini-2.0-flash';
+      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': ai.apiKey },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: instructions }] },
+          contents: [{ role: 'user', parts: [{ text: user }] }],
+          generationConfig: { maxOutputTokens: 300, temperature: 0.7 },
+        }),
+        signal: AbortSignal.timeout(20000),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { console.log(`[integracoes] IA gemini workspace=${workspace.slug}: HTTP ${res.status}`); return null; }
+      const parts = data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts;
+      text = Array.isArray(parts) ? parts.map((p) => p.text || '').join('').trim() : '';
+    } else if (provider === 'claude') {
+      const res = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-api-key': ai.apiKey, 'anthropic-version': '2023-06-01' },
+        body: JSON.stringify({
+          model: ai.model || 'claude-haiku-4-5-20251001', max_tokens: 300, temperature: 0.7,
+          system: instructions, messages: [{ role: 'user', content: user }],
+        }),
+        signal: AbortSignal.timeout(20000),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { console.log(`[integracoes] IA claude workspace=${workspace.slug}: HTTP ${res.status}`); return null; }
+      text = Array.isArray(data.content)
+        ? data.content.filter((b) => b.type === 'text').map((b) => b.text).join('').trim() : '';
+    } else {
+      const res = await fetch(`${OPENAI_API_BASE}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ai.apiKey}` },
+        body: JSON.stringify({
+          model: ai.model || 'gpt-4o-mini',
+          messages: [
+            { role: 'system', content: instructions },
+            { role: 'user', content: user },
+          ],
+          max_tokens: 300, temperature: 0.7,
+        }),
+        signal: AbortSignal.timeout(20000),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { console.log(`[integracoes] IA openai workspace=${workspace.slug}: HTTP ${res.status}`); return null; }
+      text = data.choices && data.choices[0] && data.choices[0].message &&
+        String(data.choices[0].message.content || '').trim();
     }
-    const text = data.choices && data.choices[0] && data.choices[0].message &&
-      String(data.choices[0].message.content || '').trim();
     return text ? text.slice(0, 1000) : null;
   } catch (err) {
     console.log(`[integracoes] IA workspace=${workspace.slug}: falha (${err.message})`);
     return null;
+  }
+}
+
+/* Envia texto pelo WhatsApp Cloud API do workspace. Retorna {ok} sem lançar. */
+async function sendWhatsAppText(workspace, toDigits, message) {
+  const wa = getIntegrations(workspace).whatsapp;
+  const digits = String(toDigits || '').replace(/\D/g, '');
+  if (!wa.phoneNumberId || !wa.token || !digits || !message) return { ok: false, skipped: true };
+  const to = digits.length <= 11 ? '55' + digits : digits;
+  try {
+    const { ok, status } = await graphFetch(`/${encodeURIComponent(wa.phoneNumberId)}/messages`, {
+      method: 'POST', token: wa.token,
+      body: { messaging_product: 'whatsapp', to, type: 'text', text: { body: String(message).slice(0, 1000) } },
+    });
+    console.log(`[integracoes] whatsapp workspace=${workspace.slug}: ${ok ? 'ok' : 'HTTP ' + status}`);
+    return { ok };
+  } catch (err) {
+    console.log(`[integracoes] whatsapp workspace=${workspace.slug}: falha (${err.message})`);
+    return { ok: false };
   }
 }
 
@@ -496,7 +585,7 @@ function upsertLead(conv) {
   if (isNew || after !== before) {
     const workspace = db.workspaces.find((w) => w.id === conv.workspaceId);
     if (workspace) {
-      void fireWebhook(workspace, 'lead.criado', {
+      fireIntegrations(workspace, 'lead.criado', {
         campaign,
         contact: {
           nome: lead.nome, whatsapp: lead.whatsapp, email: lead.email,
@@ -509,7 +598,7 @@ function upsertLead(conv) {
   return lead;
 }
 
-function runFlow(conv) {
+async function runFlow(conv) {
   const replies = [];
   const campaign = db.campaigns.find((c) => c.id === conv.state.campaignId && c.workspaceId === conv.workspaceId);
   if (!campaign) {
@@ -528,6 +617,43 @@ function runFlow(conv) {
       conv.state.awaiting = { type: 'collect', field: step.field };
       conv.state.stepIndex += 1;
       return replies;
+    } else if (step.type === 'webhook' || step.type === 'sheets' || step.type === 'zapier' || step.type === 'crm') {
+      const ws = db.workspaces.find((w) => w.id === conv.workspaceId);
+      if (ws) {
+        const d = conv.state.data || {};
+        void fireWebhook(ws, step.event || 'lead.criado', {
+          campaign, dest: step.type === 'webhook' ? 'webhook' : step.type,
+          urlOverride: step.type === 'webhook' ? (step.url || '') : '',
+          contact: { nome: d.nome || '', whatsapp: d.whatsapp || '', email: d.email || '',
+            username: conv.username || '', tags: conv.state.tags || [],
+            origem: campaign ? campaign.name : (conv.channel || '') },
+        });
+      }
+      conv.state.stepIndex += 1;
+    } else if (step.type === 'whatsapp') {
+      const ws = db.workspaces.find((w) => w.id === conv.workspaceId);
+      const d = conv.state.data || {};
+      if (ws && d.whatsapp) {
+        void sendWhatsAppText(ws, d.whatsapp, renderText(step.text, d));
+      }
+      conv.state.stepIndex += 1;
+    } else if (step.type === 'ai') {
+      const ws = db.workspaces.find((w) => w.id === conv.workspaceId);
+      const d = conv.state.data || {};
+      const aiText = ws ? await aiReply(ws, renderText(step.prompt || 'Cumprimente e ajude o cliente.', d),
+        step.instructions || '') : null;
+      if (aiText) replies.push({ text: aiText, buttons: [] });
+      else if (step.fallback) replies.push({ text: renderText(step.fallback, d), buttons: [] });
+      conv.state.stepIndex += 1;
+    } else if (step.type === 'setfield') {
+      if (step.field) conv.state.data[step.field] = renderText(step.value || '', conv.state.data);
+      conv.state.stepIndex += 1;
+    } else if (step.type === 'calendar') {
+      const ws = db.workspaces.find((w) => w.id === conv.workspaceId);
+      const link = ws ? (getIntegrations(ws).calendar.link || '').trim() : '';
+      const text = renderText(step.text || 'Agende aqui:', conv.state.data) + (link ? `\n${link}` : '');
+      replies.push({ text, buttons: [] });
+      conv.state.stepIndex += 1;
     } else if (step.type === 'tag') {
       if (step.tag && !conv.state.tags.includes(step.tag)) conv.state.tags.push(step.tag);
       conv.state.stepIndex += 1;
@@ -562,7 +688,7 @@ function getOrCreateConversation(workspaceId, { userId, username, channel }) {
     db.conversations.unshift(conv);
     const workspace = db.workspaces.find((w) => w.id === workspaceId);
     if (workspace) {
-      void fireWebhook(workspace, 'conversa.iniciada', {
+      fireIntegrations(workspace, 'conversa.iniciada', {
         contact: { username: username || '', origem: channel },
       });
     }
@@ -609,7 +735,7 @@ async function handleUserMessage(workspace, { userId, username, channel, trigger
       conv.state.data[awaiting.field] = result.value;
       conv.state.awaiting = null;
       upsertLead(conv);
-      replies = runFlow(conv);
+      replies = await runFlow(conv);
     }
   } else if (awaiting && awaiting.type === 'button') {
     const chosen = awaiting.buttons.find((b) => normalize(b) === normalize(text)) ||
@@ -619,7 +745,7 @@ async function handleUserMessage(workspace, { userId, username, channel, trigger
     } else if (chosen) {
       conv.state.data.interesse = chosen;
       conv.state.awaiting = null;
-      replies = runFlow(conv);
+      replies = await runFlow(conv);
     } else {
       conv.state = { campaignId: null, stepIndex: 0, awaiting: null, data: {}, tags: [] };
       replies = await startCampaignIfMatches(workspace, conv, triggerType, text);
@@ -1878,8 +2004,11 @@ async function handleApi(req, res, url) {
       }
       if (body.ai && typeof body.ai === 'object') {
         it.ai.enabled = Boolean(body.ai.enabled);
-        it.ai.model = String(body.ai.model || 'gpt-4o-mini').trim().slice(0, 80) || 'gpt-4o-mini';
+        it.ai.provider = ['openai', 'gemini', 'claude'].includes(body.ai.provider) ? body.ai.provider : 'openai';
+        it.ai.model = String(body.ai.model || '').trim().slice(0, 80) ||
+          ({ openai: 'gpt-4o-mini', gemini: 'gemini-2.0-flash', claude: 'claude-haiku-4-5-20251001' })[it.ai.provider];
         it.ai.instructions = String(body.ai.instructions || '').slice(0, 4000);
+        it.ai.knowledge = String(body.ai.knowledge || '').slice(0, 60000);
         const apiKey = String(body.ai.apiKey || '').trim();
         if (apiKey) it.ai.apiKey = apiKey; // vazio mantém a atual
         if (body.ai.clearApiKey) it.ai.apiKey = '';
@@ -1890,6 +2019,15 @@ async function handleApi(req, res, url) {
         if (link && !validUrl(link)) return sendJson(res, 400, { ok: false, error: 'Link de agendamento inválido (use http:// ou https://).' });
         it.calendar.link = link;
         changed.push('calendário');
+      }
+      for (const dest of ['sheets', 'zapier', 'crm']) {
+        if (body[dest] && typeof body[dest] === 'object') {
+          const url = String(body[dest].url || '').trim().slice(0, 500);
+          if (url && !validUrl(url)) return sendJson(res, 400, { ok: false, error: 'URL inválida (use http:// ou https://).' });
+          it[dest].url = url;
+          if (dest === 'crm') it.crm.provider = String(body.crm.provider || '').trim().slice(0, 60);
+          changed.push(dest);
+        }
       }
       if (!changed.length) return sendJson(res, 400, { ok: false, error: 'Nada para salvar.' });
       audit(user, 'integrations.updated',
@@ -1917,6 +2055,22 @@ async function handleApi(req, res, url) {
           : `O destino respondeu com erro${result.status ? ' (HTTP ' + result.status + ')' : ''}. Confira a URL.`,
       });
     }
+    if (req.method === 'POST' && ['sheets', 'zapier', 'crm'].includes(parts[2]) && parts[3] === 'test') {
+      const dest = parts[2];
+      const it = getIntegrations(workspace);
+      if (!it[dest].url) return sendJson(res, 400, { ok: false, error: 'Configure a URL antes de testar.' });
+      const result = await fireWebhook(workspace, 'lead.criado', {
+        test: true, dest,
+        campaign: { id: 'teste', name: 'Campanha de teste' },
+        contact: { nome: 'Lead de teste', whatsapp: '11999999999', email: 'teste@exemplo.com.br',
+          tags: ['teste'], origem: 'botão Enviar teste' },
+      });
+      return sendJson(res, result.ok ? 200 : 502, {
+        ok: Boolean(result.ok),
+        error: result.ok ? undefined
+          : `O destino respondeu com erro${result.status ? ' (HTTP ' + result.status + ')' : ''}. Confira a URL.`,
+      });
+    }
     if (req.method === 'POST' && parts[2] === 'whatsapp' && parts[3] === 'test') {
       const wa = getIntegrations(workspace).whatsapp;
       if (!wa.phoneNumberId || !wa.token) {
@@ -1938,19 +2092,29 @@ async function handleApi(req, res, url) {
     }
     if (req.method === 'POST' && parts[2] === 'ai' && parts[3] === 'test') {
       const ai = getIntegrations(workspace).ai;
-      if (!ai.apiKey) return sendJson(res, 400, { ok: false, error: 'Informe a chave da OpenAI antes de testar.' });
+      if (!ai.apiKey) return sendJson(res, 400, { ok: false, error: 'Informe a chave/token antes de testar.' });
+      const provider = ai.provider || 'openai';
+      const names = { openai: 'OpenAI', gemini: 'Gemini', claude: 'Claude' };
       try {
-        const res2 = await fetch(`${OPENAI_API_BASE}/v1/models`, {
-          headers: { Authorization: `Bearer ${ai.apiKey}` },
-          signal: AbortSignal.timeout(15000),
-        });
+        let res2;
+        if (provider === 'gemini') {
+          res2 = await fetch('https://generativelanguage.googleapis.com/v1beta/models',
+            { headers: { 'x-goog-api-key': ai.apiKey }, signal: AbortSignal.timeout(15000) });
+        } else if (provider === 'claude') {
+          res2 = await fetch('https://api.anthropic.com/v1/models',
+            { headers: { 'x-api-key': ai.apiKey, 'anthropic-version': '2023-06-01' },
+              signal: AbortSignal.timeout(15000) });
+        } else {
+          res2 = await fetch(`${OPENAI_API_BASE}/v1/models`,
+            { headers: { Authorization: `Bearer ${ai.apiKey}` }, signal: AbortSignal.timeout(15000) });
+        }
         if (!res2.ok) {
           return sendJson(res, 502, { ok: false,
-            error: `A OpenAI recusou a chave (HTTP ${res2.status}). Confira se a chave está correta e ativa.` });
+            error: `O ${names[provider]} recusou a chave (HTTP ${res2.status}). Confira se a chave está correta e ativa.` });
         }
         return sendJson(res, 200, { ok: true });
       } catch (err) {
-        return sendJson(res, 502, { ok: false, error: 'Falha de rede ao consultar a OpenAI. Tente de novo em instantes.' });
+        return sendJson(res, 502, { ok: false, error: `Falha de rede ao consultar o ${names[provider]}. Tente de novo em instantes.` });
       }
     }
     return sendJson(res, 404, { ok: false, error: 'Rota não encontrada.' });
@@ -2270,7 +2434,7 @@ const PAGE = `<!doctype html>
     .brand small{display:none}
     .side-foot{display:none}
     #menuBtn{display:block}
-    .sidebar{gap:10px}
+    .sidebar{gap:10px;z-index:70}
     #nav{position:fixed;top:0;left:0;bottom:0;width:min(280px,82vw);z-index:60;
       display:flex!important;flex-direction:column;gap:2px;background:#14213d;
       padding:74px 14px calc(18px + env(safe-area-inset-bottom));overflow-y:auto;
@@ -2577,7 +2741,10 @@ async function toggleCampaign(id){await api(scoped('/api/campaigns/'+id+'/toggle
 async function deleteCampaign(id){if(confirm('Excluir esta campanha?')){await api(scoped('/api/campaigns/'+id),{method:'DELETE'});toast('Campanha excluída.');render()}}
 function stepFields(step,i){
   var type='<label>Tipo do passo</label><select onchange="setStepType('+i+',this.value)">'
-    +[['message','💬 Mensagem'],['collect','✎ Coletar dado'],['tag','🏷 Aplicar tag'],['link','↗ Mensagem final com link']]
+    +[['message','💬 Mensagem'],['collect','✎ Coletar dado'],['tag','🏷 Aplicar tag'],['link','↗ Mensagem final com link'],
+      ['whatsapp','🟢 Enviar WhatsApp'],['webhook','⇄ Webhook'],['sheets','▦ Google Sheets'],['zapier','⚡ Zapier / Make'],
+      ['crm','◎ CRM / e-mail marketing'],['ai','✦ Agente de IA responde'],['calendar','▤ Link de agendamento'],
+      ['setfield','✎ Salvar dado no lead']]
       .map(function(o){return '<option value="'+o[0]+'"'+(step.type===o[0]?' selected':'')+'>'+o[1]+'</option>'}).join('')+'</select>';
   var body='';
   if(step.type==='message'){
@@ -2591,6 +2758,27 @@ function stepFields(step,i){
       +'<label>Pergunta para o seguidor</label><input value="'+esc(step.prompt||'')+'" oninput="state.editing.steps['+i+'].prompt=this.value">';
   }else if(step.type==='tag'){
     body='<label>Tag aplicada ao lead</label><input value="'+esc(step.tag||'')+'" oninput="state.editing.steps['+i+'].tag=this.value" placeholder="ex.: lead-agente">';
+  }else if(step.type==='whatsapp'){
+    body='<p class="muted" style="line-height:1.6">Envia pelo WhatsApp oficial da empresa para o número coletado no fluxo (use um passo Coletar dado → WhatsApp antes). Texto livre só dentro da janela de 24h.</p>'
+      +'<label>Mensagem do WhatsApp (use {nome} se quiser)</label><textarea rows="3" oninput="state.editing.steps['+i+'].text=this.value">'+esc(step.text||'')+'</textarea>';
+  }else if(step.type==='webhook'){
+    body='<p class="muted" style="line-height:1.6">Avisa outra ferramenta (POST JSON) com os dados coletados até aqui. Deixe a URL vazia para usar o webhook de Integrações.</p>'
+      +'<label>URL do webhook (opcional)</label><input value="'+esc(step.url||'')+'" oninput="state.editing.steps['+i+'].url=this.value" placeholder="https://...">';
+  }else if(step.type==='sheets'||step.type==='zapier'||step.type==='crm'){
+    var destName={sheets:'Google Sheets',zapier:'Zapier / Make',crm:'CRM / e-mail marketing'}[step.type];
+    body='<p class="muted" style="line-height:1.6">Envia o lead (nome, WhatsApp, e-mail, tags, campanha) para o destino <strong>'+destName+'</strong> configurado em Integrações. Configure a URL lá uma vez e use em qualquer fluxo.</p>';
+  }else if(step.type==='ai'){
+    body='<p class="muted" style="line-height:1.6">O agente de IA (Integrações) gera a resposta usando as instruções e a base de conhecimento da empresa.</p>'
+      +'<label>O que pedir para a IA neste passo</label><textarea rows="2" oninput="state.editing.steps['+i+'].prompt=this.value" placeholder="Ex.: Apresente os planos e convide para agendar.">'+esc(step.prompt||'')+'</textarea>'
+      +'<label>Mensagem se a IA estiver desligada</label><input value="'+esc(step.fallback||'')+'" oninput="state.editing.steps['+i+'].fallback=this.value" placeholder="Ex.: Já te passo os detalhes!">';
+  }else if(step.type==='calendar'){
+    body='<label>Texto antes do link</label><input value="'+esc(step.text||'')+'" oninput="state.editing.steps['+i+'].text=this.value" placeholder="Agende aqui:">'
+      +'<p class="muted" style="line-height:1.6">Usa o link de Integrações → Calendário.</p>';
+  }else if(step.type==='setfield'){
+    body='<label>Campo</label><select onchange="state.editing.steps['+i+'].field=this.value">'
+      +[['interesse','Interesse'],['nome','Nome'],['whatsapp','WhatsApp'],['email','E-mail']]
+        .map(function(o){return '<option value="'+o[0]+'"'+(step.field===o[0]?' selected':'')+'>'+o[1]+'</option>'}).join('')+'</select>'
+      +'<label>Valor salvo</label><input value="'+esc(step.value||'')+'" oninput="state.editing.steps['+i+'].value=this.value" placeholder="ex.: Plano Pro">';
   }else if(step.type==='link'){
     body='<label>Texto final (use {nome} ou {email} se quiser)</label><textarea rows="3" oninput="state.editing.steps['+i+'].text=this.value">'+esc(step.text||'')+'</textarea>'
       +'<label>Link</label><input value="'+esc(step.url||'')+'" oninput="state.editing.steps['+i+'].url=this.value" placeholder="https://...">';
@@ -2600,7 +2788,10 @@ function stepFields(step,i){
 }
 function setStepType(i,type){
   var defaults={message:{type:'message',text:'',buttons:[]},collect:{type:'collect',field:'nome',prompt:''},
-    tag:{type:'tag',tag:''},link:{type:'link',text:'',url:''}};
+    tag:{type:'tag',tag:''},link:{type:'link',text:'',url:''},whatsapp:{type:'whatsapp',text:''},
+    webhook:{type:'webhook',url:''},sheets:{type:'sheets'},zapier:{type:'zapier'},crm:{type:'crm'},
+    ai:{type:'ai',prompt:'',fallback:''},calendar:{type:'calendar',text:'Agende aqui:'},
+    setfield:{type:'setfield',field:'interesse',value:''}};
   state.editing.steps[i]=defaults[type];render();
 }
 function removeStep(i){state.editing.steps.splice(i,1);render()}
@@ -3120,16 +3311,23 @@ async function viewIntegrations(el){
     +'<button class="btn" onclick="saveWhatsapp()">Salvar</button>'
     +'<button class="btn ghost" onclick="testIntegration(\\'whatsapp\\')">Testar conexão</button></div></div>'
 
-    +'<div class="card"><div class="row"><div><h2>Agente de IA (OpenAI)</h2>'
+    +'<div class="card"><div class="row"><div><h2>Agente de IA</h2>'
     +'<p class="muted" style="line-height:1.6;margin:0">Quando nenhuma campanha casar com a mensagem do direct, a IA responde com as instruções da empresa. Campanhas têm prioridade.</p></div>'
     +'<div style="flex:0 0 auto">'+intStatus(it.ai.configured,it.ai.enabled?'Ligado':'Configurado')+'</div></div>'
     +'<label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin:10px 0">'
     +'<input type="checkbox" id="aiEnabled" style="width:auto;margin:0"'+(it.ai.enabled?' checked':'')+'> Agente de IA ligado</label>'
-    +'<label>Chave da OpenAI</label><input id="aiKey" type="password" autocomplete="off" placeholder="'
-    +(it.ai.hasApiKey?'Chave configurada — deixe vazio para manter':'sk-...')+'">'
-    +'<label>Modelo</label><input id="aiModel" value="'+esc(it.ai.model)+'" placeholder="gpt-4o-mini">'
-    +'<label>Instruções da empresa</label><textarea id="aiInstructions" rows="4" placeholder="Ex.: Você é o atendimento da Clínica Sorriso. Horário: seg a sex, 8h–18h. Convide para agendar avaliação. Não passe preços.">'
+    +'<label>Provedor preferencial</label><select id="aiProvider" onchange="aiProviderHint()">'
+    +[['openai','OpenAI (ChatGPT)'],['gemini','Google Gemini'],['claude','Anthropic Claude']]
+      .map(function(o){return '<option value="'+o[0]+'"'+(it.ai.provider===o[0]?' selected':'')+'>'+o[1]+'</option>'}).join('')+'</select>'
+    +'<label>Chave / token do provedor</label><input id="aiKey" type="password" autocomplete="off" placeholder="'
+    +(it.ai.hasApiKey?'Token configurado — deixe vazio para manter':'Cole a chave da API')+'">'
+    +'<label>Modelo preferencial</label><input id="aiModel" value="'+esc(it.ai.model)+'" placeholder="gpt-4o-mini">'
+    +'<p class="muted" id="aiHint" style="line-height:1.6;margin:4px 0 0"></p>'
+    +'<label>Instruções da empresa (prompt do agente)</label><textarea id="aiInstructions" rows="4" placeholder="Ex.: Você é o atendimento da Clínica Sorriso. Horário: seg a sex, 8h–18h. Convide para agendar avaliação. Não passe preços.">'
     +esc(it.ai.instructions)+'</textarea>'
+    +'<label>Base de conhecimento (RAG)</label><textarea id="aiKnowledge" rows="7" placeholder="Cole aqui preços, horários, serviços, regras, perguntas frequentes... Separe os assuntos por linha em branco: o agente busca os trechos certos para cada pergunta e responde só com base neles.">'
+    +esc(it.ai.knowledge||'')+'</textarea>'
+    +'<p class="muted" style="line-height:1.6">Quanto mais completa a base, menos a IA inventa. Atualize quando preços ou regras mudarem.</p>'
     +'<div style="display:flex;gap:9px;flex-wrap:wrap">'
     +'<button class="btn" onclick="saveAi()">Salvar</button>'
     +'<button class="btn ghost" onclick="testIntegration(\\'ai\\')">Testar chave</button></div></div>'
@@ -3140,19 +3338,36 @@ async function viewIntegrations(el){
     +'<label>Link de agendamento</label><input id="calLink" value="'+esc(it.calendar.link)+'" placeholder="https://calendly.com/sua-empresa">'
     +'<button class="btn" onclick="saveCalendar()">Salvar</button></div>'
 
-    +'<div class="card"><div class="row"><div><h2>Google Sheets, Zapier e Make</h2>'
-    +'<p class="muted" style="line-height:1.6;margin:0">Use o <strong>webhook de saída</strong>: cole a URL do Zapier/Make (ou do Apps Script da planilha) e cada lead novo cai direto na planilha ou no fluxo.</p></div>'
-    +'<div style="flex:0 0 auto">'+intStatus(it.webhook.configured)+'</div></div>'
-    +'<p class="muted" style="line-height:1.6">Evento recomendado: <code>lead.criado</code> — vai com nome, WhatsApp, e-mail, tags, campanha e origem.</p>'
-    +'<button class="btn ghost" onclick="testIntegration(\\'webhook\\')">Enviar teste</button></div>'
+    +'<div class="card"><div class="row"><div><h2>Google Sheets</h2>'
+    +'<p class="muted" style="line-height:1.6;margin:0">Cada lead novo cai direto na sua planilha.</p></div>'
+    +'<div style="flex:0 0 auto">'+intStatus(it.sheets.configured)+'</div></div>'
+    +'<p class="muted" style="line-height:1.6">Como conectar: na planilha, abra <strong>Extensões → Apps Script</strong>, publique como <strong>App da Web</strong> (acesso: qualquer pessoa) e cole aqui a URL gerada. O lead chega em JSON com nome, WhatsApp, e-mail, tags, campanha e origem.</p>'
+    +'<label>URL do Apps Script da planilha</label><input id="sheetsUrl" value="'+esc(it.sheets.url)+'" placeholder="https://script.google.com/macros/s/.../exec">'
+    +'<div style="display:flex;gap:9px;flex-wrap:wrap;margin-top:10px">'
+    +'<button class="btn" onclick="saveDest(\\'sheets\\')">Salvar</button>'
+    +'<button class="btn ghost" onclick="testIntegration(\\'sheets\\')">Enviar teste</button></div></div>'
+
+    +'<div class="card"><div class="row"><div><h2>Zapier e Make</h2>'
+    +'<p class="muted" style="line-height:1.6;margin:0">Conecte com milhares de ferramentas pelo gatilho de webhook.</p></div>'
+    +'<div style="flex:0 0 auto">'+intStatus(it.zapier.configured)+'</div></div>'
+    +'<p class="muted" style="line-height:1.6">Como conectar: no Zapier crie um Zap com <strong>Webhooks by Zapier → Catch Hook</strong> (ou no Make, um cenário com <strong>Custom webhook</strong>) e cole aqui a URL do gatilho. Cada lead novo dispara o seu fluxo.</p>'
+    +'<label>URL do gatilho (Zapier/Make)</label><input id="zapierUrl" value="'+esc(it.zapier.url)+'" placeholder="https://hooks.zapier.com/hooks/catch/...">'
+    +'<div style="display:flex;gap:9px;flex-wrap:wrap;margin-top:10px">'
+    +'<button class="btn" onclick="saveDest(\\'zapier\\')">Salvar</button>'
+    +'<button class="btn ghost" onclick="testIntegration(\\'zapier\\')">Enviar teste</button></div></div>'
 
     +'<div class="card"><div class="row"><div><h2>CRM e e-mail marketing</h2>'
-    +'<p class="muted" style="line-height:1.6;margin:0">RD Station, HubSpot, Pipedrive, Mailchimp e afins entram pelo mesmo <strong>webhook de saída</strong> (direto ou via Zapier/Make), sem digitar lead na mão.</p></div>'
-    +'<div style="flex:0 0 auto">'+intStatus(it.webhook.configured)+'</div></div>'
-    +'<p class="muted" style="line-height:1.6">Cada lead novo chega com nome, WhatsApp, e-mail, campanha e origem — pronto para entrar no seu CRM.</p>'
-    +'<button class="btn ghost" onclick="testIntegration(\\'webhook\\')">Enviar teste</button></div>'
+    +'<p class="muted" style="line-height:1.6;margin:0">RD Station, HubSpot, Pipedrive, Mailchimp e afins, sem digitar lead na mão.</p></div>'
+    +'<div style="flex:0 0 auto">'+intStatus(it.crm.configured)+'</div></div>'
+    +'<p class="muted" style="line-height:1.6">Como conectar: use a URL de webhook/entrada do seu CRM (ou a de um Zap/Make apontando para ele). Cada lead novo chega com nome, WhatsApp, e-mail, campanha e origem.</p>'
+    +'<label>Ferramenta</label><input id="crmProvider" value="'+esc(it.crm.provider||'')+'" placeholder="ex.: RD Station, HubSpot, Mailchimp">'
+    +'<label>URL de entrada do CRM</label><input id="crmUrl" value="'+esc(it.crm.url)+'" placeholder="https://...">'
+    +'<div style="display:flex;gap:9px;flex-wrap:wrap;margin-top:10px">'
+    +'<button class="btn" onclick="saveDest(\\'crm\\')">Salvar</button>'
+    +'<button class="btn ghost" onclick="testIntegration(\\'crm\\')">Enviar teste</button></div></div>'
 
     +'</div>';
+  aiProviderHint();
 }
 async function saveIntegration(body,msg){
   try{
@@ -3168,11 +3383,25 @@ function saveWhatsapp(){
   saveIntegration({whatsapp:{phoneNumberId:document.getElementById('waPhoneId').value,
     token:document.getElementById('waToken').value}},'Pronto! WhatsApp salvo.');
 }
+function aiProviderHint(){
+  var p=document.getElementById('aiProvider').value;
+  var hints={openai:'OpenAI: chave em platform.openai.com. Modelos: gpt-4o-mini (econômico), gpt-4o.',
+    gemini:'Gemini: chave gratuita em aistudio.google.com. Modelos: gemini-2.0-flash (econômico), gemini-2.5-flash.',
+    claude:'Claude: chave em console.anthropic.com. Modelos: claude-haiku-4-5-20251001 (econômico), claude-sonnet-4-5.'};
+  var el=document.getElementById('aiHint');if(el)el.textContent=hints[p]||'';
+}
 function saveAi(){
   saveIntegration({ai:{enabled:document.getElementById('aiEnabled').checked,
+    provider:document.getElementById('aiProvider').value,
     apiKey:document.getElementById('aiKey').value,
     model:document.getElementById('aiModel').value,
-    instructions:document.getElementById('aiInstructions').value}},'Pronto! Agente de IA salvo.');
+    instructions:document.getElementById('aiInstructions').value,
+    knowledge:document.getElementById('aiKnowledge').value}},'Pronto! Agente de IA salvo.');
+}
+function saveDest(dest){
+  var body={};body[dest]={url:document.getElementById(dest+'Url').value};
+  if(dest==='crm')body.crm.provider=document.getElementById('crmProvider').value;
+  saveIntegration(body,'Pronto! Conexão salva.');
 }
 function saveCalendar(){
   saveIntegration({calendar:{link:document.getElementById('calLink').value}},'Pronto! Link de agendamento salvo.');
