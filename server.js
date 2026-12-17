@@ -119,7 +119,7 @@ function normalizeInstagram(ig) {
 function emptyIntegrations() {
   return {
     webhook: { url: '', events: ['lead.criado', 'conversa.iniciada'] },
-    whatsapp: { phoneNumberId: '', token: '' },
+    whatsapp: { phoneNumberId: '', token: '', wabaId: '' },
     whatsappNumbers: [],
     ai: { enabled: false, provider: 'openai', apiKey: '', model: 'gpt-4o-mini', instructions: '', knowledge: '', knowledgeFiles: [],
       channels: { instagram: true, comments: false, whatsapp: false, messenger: false } },
@@ -154,10 +154,10 @@ function publicIntegrations(workspace) {
   const it = getIntegrations(workspace);
   return {
     webhook: { url: it.webhook.url, events: it.webhook.events, configured: Boolean(it.webhook.url) },
-    whatsapp: { phoneNumberId: it.whatsapp.phoneNumberId, hasToken: Boolean(it.whatsapp.token),
+    whatsapp: { phoneNumberId: it.whatsapp.phoneNumberId, wabaId: it.whatsapp.wabaId || '', hasToken: Boolean(it.whatsapp.token),
       configured: Boolean(it.whatsapp.phoneNumberId && it.whatsapp.token) },
     whatsappNumbers: (it.whatsappNumbers || []).map((n) => ({ id: n.id, label: n.label || '',
-      phoneNumberId: n.phoneNumberId || '', hasToken: Boolean(n.token),
+      phoneNumberId: n.phoneNumberId || '', wabaId: n.wabaId || '', hasToken: Boolean(n.token),
       configured: Boolean(n.phoneNumberId && n.token) })),
     ai: { enabled: Boolean(it.ai.enabled), provider: it.ai.provider || 'openai',
       model: it.ai.model || 'gpt-4o-mini',
@@ -609,7 +609,8 @@ function allWhatsAppNumbers(workspace) {
   const it = getIntegrations(workspace);
   const list = [];
   if (it.whatsapp.phoneNumberId && it.whatsapp.token) {
-    list.push({ id: 'principal', label: 'Principal', phoneNumberId: it.whatsapp.phoneNumberId, token: it.whatsapp.token });
+    list.push({ id: 'principal', label: 'Principal', phoneNumberId: it.whatsapp.phoneNumberId,
+      wabaId: it.whatsapp.wabaId || '', token: it.whatsapp.token });
   }
   for (const n of it.whatsappNumbers || []) {
     if (n.phoneNumberId && n.token) list.push(n);
@@ -2204,6 +2205,63 @@ async function handleApi(req, res, url) {
     } });
   }
 
+  if (resource === 'whatsapp' && parts[2] === 'templates') {
+    const numbers = allWhatsAppNumbers(workspace);
+    const number = numbers.find((n) => n.wabaId) || numbers[0];
+    if (!number) return sendJson(res, 400, { ok: false, error: 'Cadastre um número de WhatsApp em Integrações primeiro.' });
+    if (!number.wabaId) {
+      return sendJson(res, 400, { ok: false, error: 'Informe o ID da conta WhatsApp Business (WABA) no cadastro do número, em Integrações → WhatsApp.' });
+    }
+    if (req.method === 'GET') {
+      try {
+        const r = await fetch(`https://graph.facebook.com/${GRAPH_API_VERSION}/${encodeURIComponent(number.wabaId)}/message_templates?limit=100&fields=name,status,category,language,components`, {
+          headers: { Authorization: 'Bearer ' + number.token }, signal: AbortSignal.timeout(20000) });
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          const msg = data.error && data.error.message ? data.error.message : 'HTTP ' + r.status;
+          return sendJson(res, 502, { ok: false, error: 'A Meta recusou a consulta de templates: ' + msg });
+        }
+        return sendJson(res, 200, { templates: (data.data || []).map((t) => ({
+          name: t.name, status: t.status, category: t.category, language: t.language,
+          components: t.components || [] })) });
+      } catch (err) {
+        return sendJson(res, 502, { ok: false, error: 'Falha de rede ao consultar a Meta.' });
+      }
+    }
+    if (req.method === 'POST') {
+      const body = await readBody(req);
+      const name = String(body.name || '').trim().toLowerCase().replace(/[^a-z0-9_]/g, '_').slice(0, 80);
+      const category = ['MARKETING', 'UTILITY'].includes(body.category) ? body.category : 'MARKETING';
+      const text = String(body.text || '').trim().slice(0, 1024);
+      if (name.length < 3) return sendJson(res, 400, { ok: false, error: 'Dê um nome ao template (letras minúsculas e underline).' });
+      if (text.length < 10) return sendJson(res, 400, { ok: false, error: 'Escreva o texto do template. Use {{1}} para o nome do cliente.' });
+      const components = [{ type: 'BODY', text }];
+      const buttonText = String(body.buttonText || '').trim().slice(0, 25);
+      const buttonUrl = String(body.buttonUrl || '').trim();
+      if (buttonText && /^https:\/\//.test(buttonUrl)) {
+        components.push({ type: 'BUTTONS', buttons: [{ type: 'URL', text: buttonText, url: buttonUrl }] });
+      }
+      try {
+        const r = await fetch(`https://graph.facebook.com/${GRAPH_API_VERSION}/${encodeURIComponent(number.wabaId)}/message_templates`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + number.token },
+          body: JSON.stringify({ name, category, language: 'pt_BR', components }),
+          signal: AbortSignal.timeout(20000) });
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          const msg = data.error && data.error.message ? data.error.message : 'HTTP ' + r.status;
+          return sendJson(res, 502, { ok: false, error: 'A Meta recusou o template: ' + msg });
+        }
+        audit(user, 'whatsapp.template_created', 'Template "' + name + '" enviado para aprovação da Meta.', workspace.id);
+        saveDb();
+        return sendJson(res, 201, { ok: true, template: { name, status: data.status || 'PENDING', category } });
+      } catch (err) {
+        return sendJson(res, 502, { ok: false, error: 'Falha de rede ao falar com a Meta.' });
+      }
+    }
+    return sendJson(res, 404, { ok: false, error: 'Rota não encontrada.' });
+  }
+
   if (resource === 'contacts') {
     if (!Array.isArray(db.contacts)) db.contacts = [];
     if (req.method === 'GET' && !parts[2]) {
@@ -2962,11 +3020,13 @@ async function handleApi(req, res, url) {
           return { id: String(n.id || ('wa-' + (i + 1))).slice(0, 40),
             label: String(n.label || '').trim().slice(0, 60),
             phoneNumberId: String(n.phoneNumberId || '').trim().slice(0, 64),
+            wabaId: String(n.wabaId || '').trim().slice(0, 64),
             token: String(n.token || '').trim() || old.token || '' };
         }).filter((n) => n.phoneNumberId);
       }
       if (body.whatsapp && typeof body.whatsapp === 'object') {
         it.whatsapp.phoneNumberId = String(body.whatsapp.phoneNumberId || '').trim().slice(0, 64);
+        it.whatsapp.wabaId = String(body.whatsapp.wabaId || '').trim().slice(0, 64);
         const token = String(body.whatsapp.token || '').trim();
         if (token) it.whatsapp.token = token; // vazio mantém o atual
         if (body.whatsapp.clearToken) it.whatsapp.token = '';
@@ -3712,7 +3772,7 @@ var SECTIONS=[
   ['dashboard','Dashboard','▦'],['campaigns','Campanhas e fluxos','⚡'],
   ['inbox','Caixa de entrada','✉'],['leads','Leads','◎'],
   ['simulator','Simulador','◐'],['instagram','Instagram','⬢'],
-  ['schedules','Agendamentos','▤'],['broadcasts','Disparos','➤'],
+  ['schedules','Agendamentos','▤'],['broadcasts','Disparos','➤'],['contacts','Contatos','☎'],
   ['integrations','Integrações','⇄',true],
   ['clients','Clientes','♟',true],['billing','Financeiro','$',true],['audit','Auditoria','☰',true],
   ['subscription','Minha assinatura','$'],['settings','Minha conta','⚙']
@@ -3845,6 +3905,7 @@ async function render(){
     else if(state.section==='instagram')await viewInstagram(el);
     else if(state.section==='schedules')await viewSchedules(el);
     else if(state.section==='broadcasts')await viewBroadcasts(el);
+    else if(state.section==='contacts')await viewContacts(el);
     else if(state.section==='integrations')await viewIntegrations(el);
     else if(state.section==='clients')await viewClients(el);
     else if(state.section==='billing')await viewBilling(el);
@@ -4545,6 +4606,7 @@ async function viewIntegrations(el){
     +'<p class="muted" style="line-height:1.6;margin:0">Envie mensagem para os leads direto da tela de Leads, pelo número oficial da empresa. Texto livre só dentro da janela de 24h.</p></div>'
     +'<div style="flex:0 0 auto">'+intStatus(it.whatsapp.configured)+'</div></div>'
     +'<label>Phone number ID</label><input id="waPhoneId" value="'+esc(it.whatsapp.phoneNumberId)+'" placeholder="ex.: 123456789012345">'
+    +'<label>ID da conta WhatsApp Business (WABA)</label><input id="waWabaId" value="'+esc(it.whatsapp.wabaId||'')+'" placeholder="Necessário para listar/criar templates aprovados">'
     +'<label>Token de acesso</label><input id="waToken" type="password" autocomplete="off" placeholder="'
     +(it.whatsapp.hasToken?'Token configurado — deixe vazio para manter':'Cole o token da Cloud API')+'">'
     +'<h3 style="margin:18px 0 6px">Outros números de WhatsApp</h3>'
@@ -4554,7 +4616,8 @@ async function viewIntegrations(el){
           +'<div><input data-wa-label="'+i+'" value="'+esc(n.label)+'" placeholder="Nome (ex.: Vendas)"></div>'
           +'<div><input data-wa-id="'+i+'" value="'+esc(n.phoneNumberId)+'" placeholder="Phone number ID"></div>'
           +'<div><input data-wa-token="'+i+'" type="password" autocomplete="off" placeholder="'
-          +(n.hasToken?'Token configurado — vazio mantém':'Token da Meta')+'"></div></div>';
+          +(n.hasToken?'Token configurado — vazio mantém':'Token da Meta')+'"></div>'
+          +'<div><input data-wa-waba="'+i+'" value="'+esc(n.wabaId||'')+'" placeholder="WABA ID (templates)"></div></div>';
       }).join('')+'</div>'
     +'<button class="btn ghost small" onclick="addWaNumber()">+ Adicionar número</button>'
     +'<div style="display:flex;gap:9px;flex-wrap:wrap;margin-top:14px">'
@@ -4723,7 +4786,8 @@ function addWaNumber(){
   div.setAttribute('data-wa-row',i);
   div.innerHTML='<div><input data-wa-label="'+i+'" placeholder="Nome (ex.: Suporte)"></div>'
     +'<div><input data-wa-id="'+i+'" placeholder="Phone number ID"></div>'
-    +'<div><input data-wa-token="'+i+'" type="password" autocomplete="off" placeholder="Token da Meta"></div>';
+    +'<div><input data-wa-token="'+i+'" type="password" autocomplete="off" placeholder="Token da Meta"></div>'
+    +'<div><input data-wa-waba="'+i+'" placeholder="WABA ID (templates)"></div>';
   wrap.appendChild(div);
 }
 function collectWaNumbers(){
@@ -4733,12 +4797,14 @@ function collectWaNumbers(){
     var id=document.querySelector('[data-wa-id="'+i+'"]').value.trim();
     if(!id)return;
     list.push({id:'wa-'+i,label:document.querySelector('[data-wa-label="'+i+'"]').value.trim(),
-      phoneNumberId:id,token:document.querySelector('[data-wa-token="'+i+'"]').value.trim()});
+      phoneNumberId:id,token:document.querySelector('[data-wa-token="'+i+'"]').value.trim(),
+      wabaId:(document.querySelector('[data-wa-waba="'+i+'"]')||{value:''}).value.trim()});
   });
   return list;
 }
 function saveWhatsapp(){
   saveIntegration({whatsappNumbers:collectWaNumbers(),whatsapp:{phoneNumberId:document.getElementById('waPhoneId').value,
+wabaId:document.getElementById('waWabaId').value,
     token:document.getElementById('waToken').value}},'Pronto! WhatsApp salvo.');
 }
 function aiProviderHint(){
@@ -5035,6 +5101,24 @@ async function viewBroadcasts(el){
     +'<p class="muted">Use {nome} e {empresa} para personalizar. No WhatsApp, mensagem livre só chega para quem falou com você nas últimas 24h.</p>'
     +'<label>Template aprovado da Meta (para quem está fora das 24h)</label>'
     +'<input id="bcTemplate" placeholder="Nome do template aprovado (opcional — substitui a mensagem livre)">'
+    +'<div style="margin:8px 0 4px"><button class="btn ghost small" onclick="openTemplates()">Ver templates aprovados da Meta</button></div>'
+    +'<div class="modal-overlay" id="templatesModal" onclick="if(event.target===this)closeTemplates()">'
+    +'<div class="login-card" style="width:min(640px,94vw);max-height:88vh;overflow-y:auto">'
+    +'<button class="modal-close" onclick="closeTemplates()" aria-label="Fechar">×</button>'
+    +'<h2 style="margin-top:0">Templates do WhatsApp</h2>'
+    +'<p class="muted" style="line-height:1.6">Mensagens pré-aprovadas pela Meta para marketing e utilidade — são elas que alcançam quem está fora da janela de 24h.</p>'
+    +'<div id="templatesList"><p class="muted">Carregando...</p></div>'
+    +'<h3 style="margin:20px 0 6px">Criar novo template</h3>'
+    +'<label>Nome (minúsculas e underline)</label><input id="tplName" placeholder="ex.: promocao_sexta">'
+    +'<label>Categoria</label><select id="tplCategory"><option value="MARKETING">Marketing (promoção)</option>'
+    +'<option value="UTILITY">Utilidade (aviso, confirmação)</option></select>'
+    +'<label>Texto</label><textarea id="tplText" rows="3" placeholder="Oi {{1}}! Sexta tem promoção aqui. Quer aproveitar?"></textarea>'
+    +'<p class="muted">Use {{1}} onde entra o nome do cliente.</p>'
+    +'<div class="row"><div><label>Botão (opcional)</label><input id="tplButton" placeholder="Ex.: Ver oferta"></div>'
+    +'<div><label>Link do botão</label><input id="tplUrl" placeholder="https://..."></div></div>'
+    +'<button class="btn" onclick="createTemplate()">Enviar para aprovação da Meta</button>'
+    +'<p id="tplMsg" class="muted"></p>'
+    +'</div></div>'
     +'<label>Quando enviar</label><input type="datetime-local" id="bcWhen">'
     +'<p class="muted">Deixe vazio para enviar agora, ou programe dia e horário.</p>'
     +'<div style="display:flex;gap:9px;flex-wrap:wrap">'
@@ -5095,6 +5179,89 @@ async function cancelBroadcast(id){
 async function deleteBroadcast(id){
   if(!confirm('Excluir esta campanha do histórico?'))return;
   try{await api(scoped('/api/broadcasts/'+id),{method:'DELETE'});render()}catch(e){toast(e.message)}
+}
+
+function closeTemplates(){document.getElementById('templatesModal').classList.remove('open')}
+async function openTemplates(){
+  document.getElementById('templatesModal').classList.add('open');
+  var list=document.getElementById('templatesList');
+  list.innerHTML='<p class="muted">Consultando a Meta...</p>';
+  try{
+    var d=await api(scoped('/api/whatsapp/templates'));
+    if(!d.templates.length){list.innerHTML='<p class="muted">Nenhum template ainda. Crie o primeiro abaixo.</p>';return}
+    list.innerHTML=d.templates.map(function(t){
+      var body=(t.components||[]).filter(function(c){return c.type==='BODY'})[0];
+      var btns=(t.components||[]).filter(function(c){return c.type==='BUTTONS'})[0];
+      var approved=t.status==='APPROVED';
+      return '<div class="card" style="box-shadow:none;margin-bottom:10px;padding:16px">'
+        +'<div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap">'
+        +'<strong>'+esc(t.name)+'</strong>'
+        +'<span class="badge '+(approved?'on':'neutral')+'">● '+esc(t.status)+' · '+esc(t.category)+'</span></div>'
+        +'<div style="background:#e7f6ec;border-radius:12px;padding:12px 14px;margin:10px 0;line-height:1.55;color:#1c2733">'
+        +esc(body?body.text:'').replace(/\{\{1\}\}/g,'<strong>Maria</strong>')
+        +(btns&&btns.buttons?btns.buttons.map(function(b){
+            return '<div style="text-align:center;border-top:1px solid #cfe6d6;margin-top:10px;padding-top:8px;color:#0e7490;font-weight:800">'+esc(b.text)+'</div>';
+          }).join(''):'')
+        +'</div>'
+        +(approved?'<button class="btn small" onclick="useTemplate(\\''+esc(t.name)+'\\')">Usar nesta campanha</button>'
+          :'<span class="muted">Aguardando aprovação da Meta para usar.</span>')
+        +'</div>';
+    }).join('');
+  }catch(e){list.innerHTML='<p class="warn">'+esc(e.message)+'</p>'}
+}
+function useTemplate(name){
+  document.getElementById('bcTemplate').value=name;
+  closeTemplates();
+  toast('Template "'+name+'" selecionado para a campanha.');
+}
+async function createTemplate(){
+  var msg=document.getElementById('tplMsg');
+  try{
+    var d=await api(scoped('/api/whatsapp/templates'),{method:'POST',body:JSON.stringify({
+      name:document.getElementById('tplName').value,
+      category:document.getElementById('tplCategory').value,
+      text:document.getElementById('tplText').value,
+      buttonText:document.getElementById('tplButton').value,
+      buttonUrl:document.getElementById('tplUrl').value})});
+    msg.textContent='Template "'+d.template.name+'" enviado! Status: '+d.template.status+'. A Meta costuma aprovar em minutos.';
+    openTemplates();
+  }catch(e){msg.textContent=e.message}
+}
+
+var contactFilter={q:'',tag:''};
+async function viewContacts(el){
+  var d=await api(scoped('/api/contacts'));
+  var q=contactFilter.q.toLowerCase();
+  var list=d.contacts.filter(function(c){
+    if(contactFilter.tag&&!(c.tags||[]).includes(contactFilter.tag))return false;
+    if(q&&!((c.name||'')+' '+(c.phone||'')+' '+(c.email||'')).toLowerCase().includes(q))return false;
+    return true;
+  });
+  el.innerHTML='<h1>Contatos</h1>'
+    +'<p class="subtitle">Sua base de contatos para disparos e campanhas: importe, busque e organize por tags.</p>'
+    +'<div class="card" style="margin-bottom:16px"><h2>Importar contatos</h2>'
+    +'<p class="muted" style="line-height:1.6">CSV com colunas <code>nome;whatsapp;email;tags</code> ou cole a lista. '
+    +'Só importe quem autorizou receber mensagens.</p>'
+    +'<div class="row"><div><label>Arquivo CSV</label><input type="file" id="csvFile" accept=".csv,text/csv,text/plain"></div>'
+    +'<div><label>Tag do lote (opcional)</label><input id="importTag" placeholder="Ex.: clientes-2026"></div></div>'
+    +'<label>ou cole a lista aqui</label><textarea id="csvText" rows="4" placeholder="nome;whatsapp;email;tags&#10;Maria Silva;11999998888;maria@email.com;vip"></textarea>'
+    +'<button class="btn" onclick="importContacts()">Importar contatos</button>'
+    +'<p id="importMsg" class="muted"></p></div>'
+    +'<div class="card"><div class="row"><div><h2 style="margin:0">Base ('+d.total+')</h2></div>'
+    +'<div><input id="contactSearch" placeholder="Buscar por nome, WhatsApp ou e-mail" value="'+esc(contactFilter.q)+'" oninput="contactFilter.q=this.value;render()"></div>'
+    +'<div><select onchange="contactFilter.tag=this.value;render()">'
+    +'<option value="">Todas as tags</option>'
+    +d.tags.map(function(t){return '<option value="'+esc(t)+'"'+(contactFilter.tag===t?' selected':'')+'>'+esc(t)+'</option>'}).join('')
+    +'</select></div></div>'
+    +(list.length?'<table><tr><th>Nome</th><th>WhatsApp</th><th>E-mail</th><th>Tags</th><th>Origem</th><th></th></tr>'
+      +list.slice(0,200).map(function(c){
+        return '<tr><td><strong>'+esc(c.name||'—')+'</strong></td><td>'+esc(c.phone||'—')+'</td><td>'+esc(c.email||'—')+'</td>'
+          +'<td>'+(c.tags||[]).map(function(t){return '<span class="badge neutral">'+esc(t)+'</span>'}).join(' ')+'</td>'
+          +'<td>'+esc(c.source||'—')+'</td>'
+          +'<td><button class="btn danger small" onclick="deleteContact(\\''+c.id+'\\')">Excluir</button></td></tr>';
+      }).join('')+'</table>'
+      :'<p class="muted">Nenhum contato encontrado com esse filtro.</p>')
+    +'</div>';
 }
 
 async function viewClients(el){
