@@ -127,6 +127,12 @@ function emptyIntegrations() {
     sheets: { url: '' },
     zapier: { url: '' },
     crm: { url: '', provider: '' },
+    crmProviders: {
+      rdstation: { apiKey: '', conversion: 'techne-automacoes' },
+      mailchimp: { apiKey: '', listId: '' },
+      activecampaign: { accountUrl: '', apiToken: '', tag: 'techne-automacoes' },
+      leadlovers: { token: '', machineCode: '', sequenceCode: '' },
+    },
   };
 }
 function normalizeIntegrations(raw) {
@@ -143,6 +149,12 @@ function normalizeIntegrations(raw) {
     sheets: { ...base.sheets, ...(raw.sheets || {}) },
     zapier: { ...base.zapier, ...(raw.zapier || {}) },
     crm: { ...base.crm, ...(raw.crm || {}) },
+    crmProviders: {
+      rdstation: { ...base.crmProviders.rdstation, ...((raw.crmProviders || {}).rdstation || {}) },
+      mailchimp: { ...base.crmProviders.mailchimp, ...((raw.crmProviders || {}).mailchimp || {}) },
+      activecampaign: { ...base.crmProviders.activecampaign, ...((raw.crmProviders || {}).activecampaign || {}) },
+      leadlovers: { ...base.crmProviders.leadlovers, ...((raw.crmProviders || {}).leadlovers || {}) },
+    },
   };
 }
 function getIntegrations(workspace) {
@@ -171,6 +183,22 @@ function publicIntegrations(workspace) {
     sheets: { url: it.sheets.url, configured: Boolean(it.sheets.url) },
     zapier: { url: it.zapier.url, configured: Boolean(it.zapier.url) },
     crm: { url: it.crm.url, provider: it.crm.provider || '', configured: Boolean(it.crm.url) },
+    crmProviders: {
+      rdstation: { hasApiKey: Boolean(it.crmProviders.rdstation.apiKey),
+        conversion: it.crmProviders.rdstation.conversion || '',
+        configured: Boolean(it.crmProviders.rdstation.apiKey) },
+      mailchimp: { hasApiKey: Boolean(it.crmProviders.mailchimp.apiKey),
+        listId: it.crmProviders.mailchimp.listId || '',
+        configured: Boolean(it.crmProviders.mailchimp.apiKey && it.crmProviders.mailchimp.listId) },
+      activecampaign: { accountUrl: it.crmProviders.activecampaign.accountUrl || '',
+        hasApiToken: Boolean(it.crmProviders.activecampaign.apiToken),
+        tag: it.crmProviders.activecampaign.tag || '',
+        configured: Boolean(it.crmProviders.activecampaign.accountUrl && it.crmProviders.activecampaign.apiToken) },
+      leadlovers: { hasToken: Boolean(it.crmProviders.leadlovers.token),
+        machineCode: it.crmProviders.leadlovers.machineCode || '',
+        sequenceCode: it.crmProviders.leadlovers.sequenceCode || '',
+        configured: Boolean(it.crmProviders.leadlovers.token && it.crmProviders.leadlovers.machineCode) },
+    },
   };
 }
 
@@ -496,6 +524,101 @@ async function fireWebhook(workspace, event, { campaign = null, contact = {}, te
 function fireIntegrations(workspace, event, opts = {}) {
   for (const dest of ['webhook', 'sheets', 'zapier', 'crm']) {
     void fireWebhook(workspace, event, { ...opts, dest });
+  }
+  if (event === 'lead.criado' && opts.contact) {
+    void sendLeadToCrmProviders(workspace, opts.contact, opts.campaign);
+  }
+}
+async function crmFetch(url, options) {
+  const res = await fetch(url, { ...options, signal: AbortSignal.timeout(15000) });
+  const data = await res.json().catch(() => ({}));
+  return { ok: res.ok, status: res.status, data };
+}
+async function sendLeadToProvider(workspace, provider, contact, campaign) {
+  const cfg = getIntegrations(workspace).crmProviders[provider];
+  const name = contact.nome || '';
+  const email = contact.email || '';
+  const phone = contact.whatsapp || '';
+  const tags = contact.tags || [];
+  if (provider === 'rdstation') {
+    if (!cfg.apiKey || (!email && !phone)) return { skipped: true };
+    return crmFetch('https://api.rd.services/platform/conversions?api_key=' + encodeURIComponent(cfg.apiKey), {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ event_type: 'CONVERSION', event_family: 'CDP', payload: {
+        conversion_identifier: cfg.conversion || 'techne-automacoes',
+        name, email: email || undefined, mobile_phone: phone || undefined,
+        tags: tags.concat(['techne-automacoes']),
+        cf_origem: campaign ? campaign.name : 'Instagram',
+      } }),
+    });
+  }
+  if (provider === 'mailchimp') {
+    if (!cfg.apiKey || !cfg.listId || !email) return { skipped: true };
+    const dc = cfg.apiKey.split('-').pop();
+    const hash = crypto.createHash('md5').update(email.toLowerCase()).digest('hex');
+    const auth = 'Basic ' + Buffer.from('anystring:' + cfg.apiKey).toString('base64');
+    const r = await crmFetch(`https://${dc}.api.mailchimp.com/3.0/lists/${encodeURIComponent(cfg.listId)}/members/${hash}`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json', Authorization: auth },
+      body: JSON.stringify({ email_address: email, status_if_new: 'subscribed',
+        merge_fields: { FNAME: name.split(' ')[0] || '', LNAME: name.split(' ').slice(1).join(' ') } }),
+    });
+    if (r.ok && tags.length) {
+      await crmFetch(`https://${dc}.api.mailchimp.com/3.0/lists/${encodeURIComponent(cfg.listId)}/members/${hash}/tags`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: auth },
+        body: JSON.stringify({ tags: tags.map((t) => ({ name: t, status: 'active' })) }),
+      }).catch(() => {});
+    }
+    return r;
+  }
+  if (provider === 'activecampaign') {
+    if (!cfg.accountUrl || !cfg.apiToken || !email) return { skipped: true };
+    const base = cfg.accountUrl.replace(/\/+$/, '');
+    const headers = { 'Content-Type': 'application/json', 'Api-Token': cfg.apiToken };
+    const r = await crmFetch(base + '/api/3/contact/sync', {
+      method: 'POST', headers,
+      body: JSON.stringify({ contact: { email, firstName: name.split(' ')[0] || '',
+        lastName: name.split(' ').slice(1).join(' '), phone } }),
+    });
+    const contactId = r.data && r.data.contact && r.data.contact.id;
+    const tagName = cfg.tag || tags[0];
+    if (r.ok && contactId && tagName) {
+      const tagRes = await crmFetch(base + '/api/3/tags', {
+        method: 'POST', headers, body: JSON.stringify({ tag: { tag: tagName, tagType: 'contact' } }),
+      }).catch(() => null);
+      let tagId = tagRes && tagRes.data && tagRes.data.tag && tagRes.data.tag.id;
+      if (!tagId) {
+        const list = await crmFetch(base + '/api/3/tags?search=' + encodeURIComponent(tagName),
+          { headers }).catch(() => null);
+        tagId = list && list.data && list.data.tags && list.data.tags[0] && list.data.tags[0].id;
+      }
+      if (tagId) {
+        await crmFetch(base + '/api/3/contactTags', {
+          method: 'POST', headers,
+          body: JSON.stringify({ contactTag: { contact: contactId, tag: tagId } }),
+        }).catch(() => {});
+      }
+    }
+    return r;
+  }
+  if (provider === 'leadlovers') {
+    if (!cfg.token || !cfg.machineCode || !email) return { skipped: true };
+    return crmFetch('https://api.leadlovers.com/webapi/lead?token=' + encodeURIComponent(cfg.token), {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ MachineCode: Number(cfg.machineCode) || cfg.machineCode,
+        EmailSequenceCode: cfg.sequenceCode ? (Number(cfg.sequenceCode) || cfg.sequenceCode) : undefined,
+        Name: name, Email: email, Telephone: phone, Tags: tags.join(',') }),
+    });
+  }
+  return { skipped: true };
+}
+async function sendLeadToCrmProviders(workspace, contact, campaign) {
+  for (const provider of ['rdstation', 'mailchimp', 'activecampaign', 'leadlovers']) {
+    try {
+      const r = await sendLeadToProvider(workspace, provider, contact, campaign);
+      if (!r.skipped) console.log(`[crm] ${provider} workspace=${workspace.slug}: HTTP ${r.status}`);
+    } catch (err) {
+      console.log(`[crm] ${provider} workspace=${workspace.slug}: falha (${err.message})`);
+    }
   }
 }
 
@@ -2289,6 +2412,23 @@ async function handleApi(req, res, url) {
     return sendJson(res, 404, { ok: false, error: 'Rota não encontrada.' });
   }
 
+  if (resource === 'crm' && parts[2] === 'test' && req.method === 'POST') {
+    const body = await readBody(req);
+    const provider = String(body.provider || '');
+    if (!['rdstation', 'mailchimp', 'activecampaign', 'leadlovers'].includes(provider)) {
+      return sendJson(res, 400, { ok: false, error: 'Provedor desconhecido.' });
+    }
+    try {
+      const r = await sendLeadToProvider(workspace, provider,
+        { nome: 'Teste Techne', email: user.email, whatsapp: '', tags: ['teste-techne'] }, null);
+      if (r.skipped) return sendJson(res, 400, { ok: false, error: 'Preencha as credenciais e salve antes de testar.' });
+      if (!r.ok) return sendJson(res, 502, { ok: false, error: 'A plataforma recusou (HTTP ' + r.status + '). Confira as credenciais.' });
+      return sendJson(res, 200, { ok: true });
+    } catch (err) {
+      return sendJson(res, 502, { ok: false, error: 'Falha de rede: ' + err.message });
+    }
+  }
+
   if (resource === 'contacts') {
     if (!Array.isArray(db.contacts)) db.contacts = [];
     if (req.method === 'GET' && !parts[2]) {
@@ -3050,6 +3190,28 @@ async function handleApi(req, res, url) {
             wabaId: String(n.wabaId || '').trim().slice(0, 64),
             token: String(n.token || '').trim() || old.token || '' };
         }).filter((n) => n.phoneNumberId);
+      }
+      if (body.crmProviders && typeof body.crmProviders === 'object') {
+        const cp = body.crmProviders;
+        if (cp.rdstation) {
+          if (String(cp.rdstation.apiKey || '').trim()) it.crmProviders.rdstation.apiKey = String(cp.rdstation.apiKey).trim();
+          it.crmProviders.rdstation.conversion = String(cp.rdstation.conversion || 'techne-automacoes').trim().slice(0, 80);
+        }
+        if (cp.mailchimp) {
+          if (String(cp.mailchimp.apiKey || '').trim()) it.crmProviders.mailchimp.apiKey = String(cp.mailchimp.apiKey).trim();
+          it.crmProviders.mailchimp.listId = String(cp.mailchimp.listId || '').trim().slice(0, 80);
+        }
+        if (cp.activecampaign) {
+          it.crmProviders.activecampaign.accountUrl = String(cp.activecampaign.accountUrl || '').trim().slice(0, 200);
+          if (String(cp.activecampaign.apiToken || '').trim()) it.crmProviders.activecampaign.apiToken = String(cp.activecampaign.apiToken).trim();
+          it.crmProviders.activecampaign.tag = String(cp.activecampaign.tag || '').trim().slice(0, 80);
+        }
+        if (cp.leadlovers) {
+          if (String(cp.leadlovers.token || '').trim()) it.crmProviders.leadlovers.token = String(cp.leadlovers.token).trim();
+          it.crmProviders.leadlovers.machineCode = String(cp.leadlovers.machineCode || '').trim().slice(0, 40);
+          it.crmProviders.leadlovers.sequenceCode = String(cp.leadlovers.sequenceCode || '').trim().slice(0, 40);
+        }
+        changed.push('CRM');
       }
       if (body.whatsapp && typeof body.whatsapp === 'object') {
         it.whatsapp.phoneNumberId = String(body.whatsapp.phoneNumberId || '').trim().slice(0, 64);
@@ -4904,6 +5066,52 @@ async function viewIntegrations(el){
     +'<button class="btn" onclick="saveDest(\\'crm\\')">Salvar</button>'
     +'<button class="btn ghost" onclick="testIntegration(\\'crm\\')">Enviar teste</button></div></div>'
 
+    +'<div class="card"><div class="row"><div><h2>RD Station</h2>'
+    +'<p class="muted" style="line-height:1.6;margin:0">Lead novo vira conversão na Base de Leads e pode disparar automações no RD.</p></div>'
+    +'<div style="flex:0 0 auto">'+intStatus(it.crmProviders.rdstation.configured)+'</div></div>'
+    +'<p class="muted" style="line-height:1.6">Onde pegar: RD Station → App Store → Gerar chave de API. Cole a chave aqui.</p>'
+    +'<label>Chave de API do RD Station</label><input id="rdApiKey" type="password" autocomplete="off" placeholder="'
+    +(it.crmProviders.rdstation.hasApiKey?'Chave configurada — vazio mantém':'Cole a chave de API')+'">'
+    +'<label>Identificador da conversão</label><input id="rdConversion" value="'+esc(it.crmProviders.rdstation.conversion)+'" placeholder="techne-automacoes">'
+    +'<div style="display:flex;gap:9px;flex-wrap:wrap;margin-top:10px">'
+    +'<button class="btn" onclick="saveCrmProviders()">Salvar</button>'
+    +'<button class="btn ghost" onclick="testCrmProvider(\\'rdstation\\')">Enviar lead de teste</button></div></div>'
+
+    +'<div class="card"><div class="row"><div><h2>Mailchimp</h2>'
+    +'<p class="muted" style="line-height:1.6;margin:0">Lead novo entra na sua audiência com nome e tags.</p></div>'
+    +'<div style="flex:0 0 auto">'+intStatus(it.crmProviders.mailchimp.configured)+'</div></div>'
+    +'<p class="muted" style="line-height:1.6">Onde pegar: Mailchimp → Account → Extras → API Keys → Create A Key. O ID da audiência fica em Audience → Settings.</p>'
+    +'<label>API Key do Mailchimp</label><input id="mcApiKey" type="password" autocomplete="off" placeholder="'
+    +(it.crmProviders.mailchimp.hasApiKey?'Chave configurada — vazio mantém':'ex.: abc123...-us14')+'">'
+    +'<label>ID da audiência (lista)</label><input id="mcListId" value="'+esc(it.crmProviders.mailchimp.listId)+'" placeholder="ex.: a1b2c3d4e5">'
+    +'<div style="display:flex;gap:9px;flex-wrap:wrap;margin-top:10px">'
+    +'<button class="btn" onclick="saveCrmProviders()">Salvar</button>'
+    +'<button class="btn ghost" onclick="testCrmProvider(\\'mailchimp\\')">Enviar lead de teste</button></div></div>'
+
+    +'<div class="card"><div class="row"><div><h2>ActiveCampaign</h2>'
+    +'<p class="muted" style="line-height:1.6;margin:0">Lead novo vira contato com tag, pronto para as automações.</p></div>'
+    +'<div style="flex:0 0 auto">'+intStatus(it.crmProviders.activecampaign.configured)+'</div></div>'
+    +'<p class="muted" style="line-height:1.6">Onde pegar: ActiveCampaign → Settings → Developer: lá estão a URL da conta e a chave de API.</p>'
+    +'<label>URL da conta</label><input id="acUrl" value="'+esc(it.crmProviders.activecampaign.accountUrl)+'" placeholder="https://suaempresa.api-us1.com">'
+    +'<label>Chave de API</label><input id="acToken" type="password" autocomplete="off" placeholder="'
+    +(it.crmProviders.activecampaign.hasApiToken?'Chave configurada — vazio mantém':'Cole a chave de API')+'">'
+    +'<label>Tag aplicada</label><input id="acTag" value="'+esc(it.crmProviders.activecampaign.tag)+'" placeholder="techne-automacoes">'
+    +'<div style="display:flex;gap:9px;flex-wrap:wrap;margin-top:10px">'
+    +'<button class="btn" onclick="saveCrmProviders()">Salvar</button>'
+    +'<button class="btn ghost" onclick="testCrmProvider(\\'activecampaign\\')">Enviar lead de teste</button></div></div>'
+
+    +'<div class="card"><div class="row"><div><h2>Leadlovers</h2>'
+    +'<p class="muted" style="line-height:1.6;margin:0">Lead novo entra direto na máquina/funil que você escolher.</p></div>'
+    +'<div style="flex:0 0 auto">'+intStatus(it.crmProviders.leadlovers.configured)+'</div></div>'
+    +'<p class="muted" style="line-height:1.6">Onde pegar: Leadlovers → perfil → Preferências → Token Web API. O código da máquina aparece na URL da máquina.</p>'
+    +'<label>Token Web API</label><input id="llToken" type="password" autocomplete="off" placeholder="'
+    +(it.crmProviders.leadlovers.hasToken?'Token configurado — vazio mantém':'Cole o token')+'">'
+    +'<div class="row"><div><label>Código da máquina</label><input id="llMachine" value="'+esc(it.crmProviders.leadlovers.machineCode)+'" placeholder="ex.: 12345"></div>'
+    +'<div><label>Código da sequência (opcional)</label><input id="llSequence" value="'+esc(it.crmProviders.leadlovers.sequenceCode)+'" placeholder="ex.: 678"></div></div>'
+    +'<div style="display:flex;gap:9px;flex-wrap:wrap;margin-top:10px">'
+    +'<button class="btn" onclick="saveCrmProviders()">Salvar</button>'
+    +'<button class="btn ghost" onclick="testCrmProvider(\\'leadlovers\\')">Enviar lead de teste</button></div></div>'
+
     +'</div>';
   aiProviderHint();
   kbState=(it.ai.knowledgeFiles||[]).slice(0,10);
@@ -5065,6 +5273,26 @@ function saveAi(){
       whatsapp:document.getElementById('aiCh_whatsapp').checked,
       messenger:document.getElementById('aiCh_messenger').checked}}},
     'Pronto! Agente de IA salvo.');
+}
+function saveCrmProviders(){
+  saveIntegration({crmProviders:{
+    rdstation:{apiKey:document.getElementById('rdApiKey').value,
+      conversion:document.getElementById('rdConversion').value},
+    mailchimp:{apiKey:document.getElementById('mcApiKey').value,
+      listId:document.getElementById('mcListId').value},
+    activecampaign:{accountUrl:document.getElementById('acUrl').value,
+      apiToken:document.getElementById('acToken').value,
+      tag:document.getElementById('acTag').value},
+    leadlovers:{token:document.getElementById('llToken').value,
+      machineCode:document.getElementById('llMachine').value,
+      sequenceCode:document.getElementById('llSequence').value}}},
+    'Pronto! Integrações de CRM salvas.');
+}
+async function testCrmProvider(provider){
+  try{
+    await api(scoped('/api/crm/test'),{method:'POST',body:JSON.stringify({provider:provider})});
+    toast('Lead de teste enviado! Confira lá na plataforma.');
+  }catch(e){toast(e.message)}
 }
 function saveDest(dest){
   var body={};body[dest]={url:document.getElementById(dest+'Url').value};
