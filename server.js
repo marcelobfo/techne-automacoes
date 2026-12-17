@@ -2810,6 +2810,49 @@ const PAGE = `<!doctype html>
     border-radius:18px;padding:32px;box-shadow:var(--shadow)}
   .login-card .btn{width:100%;padding:13px}
   .signature{letter-spacing:.26em;font-size:9.5px;color:var(--muted);font-weight:700;margin-top:24px;text-align:center}
+  /* barra de rolagem personalizada */
+  ::-webkit-scrollbar{width:10px;height:10px}
+  ::-webkit-scrollbar-track{background:transparent}
+  ::-webkit-scrollbar-thumb{background:linear-gradient(180deg,#155e75,#0e7490);border-radius:999px;border:2px solid transparent;background-clip:padding-box}
+  ::-webkit-scrollbar-thumb:hover{background:#22a7c9;background-clip:padding-box}
+  html{scrollbar-width:thin;scrollbar-color:#0e7490 transparent}
+  /* home escura total */
+  #login{display:block;background:#0b1220;overflow-y:auto}
+  .login-hero{max-width:1180px;margin:0 auto;padding:26px 28px 70px;background:transparent;min-height:100%}
+  .topbar{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:6px 0 34px;flex-wrap:wrap}
+  .topbar-actions{display:flex;gap:10px;flex-wrap:wrap}
+  .btn-cta{background:#0e7490;color:#fff;border:0;border-radius:11px;padding:13px 22px;font-weight:850;cursor:pointer;font-size:15px}
+  .btn-cta:hover{background:#155e75}
+  .btn-ghost-dark{background:transparent;color:#e6edf7;border:1px solid rgba(255,255,255,.35);border-radius:11px;padding:12px 20px;font-weight:800;cursor:pointer;font-size:15px}
+  .btn-ghost-dark:hover{border-color:#67e8f9;color:#67e8f9}
+  .cta-row{display:flex;gap:12px;flex-wrap:wrap;margin:26px 0 8px}
+  .cta-note{color:#8fa3bb;font-size:13.5px}
+  .landing-section{margin-top:56px}
+  .landing-section h2{color:#fff;font-size:clamp(24px,3.4vw,34px);margin:0 0 10px}
+  .landing-section>p{max-width:680px}
+  .benefit-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px;margin-top:22px}
+  .benefit{background:rgba(255,255,255,.045);border:1px solid rgba(255,255,255,.12);border-radius:15px;padding:20px}
+  .benefit b{color:#fff;display:block;margin-bottom:6px;font-size:16px}
+  .benefit p{color:#aebdd2;font-size:14.5px;margin:0;line-height:1.6}
+  .pain-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px;margin-top:22px}
+  .pain{border-radius:15px;padding:20px;border:1px solid rgba(255,255,255,.12)}
+  .pain.bad{background:rgba(185,28,28,.10)}
+  .pain.good{background:rgba(21,128,61,.12)}
+  .pain b{color:#fff;display:block;margin-bottom:10px}
+  .pain ul{margin:0;padding-left:18px;color:#c3d2e4;line-height:1.75;font-size:14.5px}
+  .faq{margin-top:20px;display:grid;gap:10px;max-width:820px}
+  .faq details{background:rgba(255,255,255,.045);border:1px solid rgba(255,255,255,.12);border-radius:13px;padding:16px 18px}
+  .faq summary{color:#fff;font-weight:800;cursor:pointer}
+  .faq p{color:#aebdd2;line-height:1.65;margin:10px 0 0;font-size:14.5px}
+  .final-cta{margin-top:60px;text-align:center;background:rgba(14,116,144,.16);border:1px solid rgba(103,232,249,.35);border-radius:20px;padding:44px 26px}
+  .final-cta h2{color:#fff;font-size:clamp(26px,3.6vw,38px);margin:0 0 12px}
+  .final-cta p{margin:0 auto 24px;max-width:560px}
+  /* modal de login */
+  .modal-overlay{position:fixed;inset:0;z-index:80;background:rgba(4,10,20,.72);display:none;place-items:center;padding:18px;backdrop-filter:blur(3px)}
+  .modal-overlay.open{display:grid}
+  .modal-overlay .login-card{position:relative;animation:modalIn .22s ease}
+  @keyframes modalIn{from{opacity:0;transform:translateY(14px) scale(.98)}to{opacity:1;transform:none}}
+  .modal-close{position:absolute;top:12px;right:14px;background:transparent;border:0;font-size:22px;cursor:pointer;color:var(--muted);line-height:1}
 
 
   /* ---------- home / login: demonstração animada ---------- */
@@ -2961,9 +3004,20 @@ const PAGE = `<!doctype html>
 
 <div id="login" class="hidden">
   <section class="login-hero">
-    <div class="brand"><div class="logo">TECHNE <span>AUTOMAÇÕES</span></div><small>TECHNE DIGITAL</small></div>
+    <div class="topbar">
+      <div class="brand"><div class="logo">TECHNE <span>AUTOMAÇÕES</span></div><small>TECHNE DIGITAL</small></div>
+      <div class="topbar-actions">
+        <button class="btn-ghost-dark" onclick="openLogin()">Entrar</button>
+        <a href="/cadastro" class="btn-cta" style="text-decoration:none">Criar minha conta</a>
+      </div>
+    </div>
     <h1>Seu Instagram atendendo, vendendo e postando <span class="grad">sozinho.</span></h1>
-    <p>Comentário vira conversa, conversa vira lead e o post sai no horário — tudo em um painel só, para a sua empresa e para os seus clientes.</p>
+    <p>Enquanto você lê isto, alguém comentou no post de um concorrente e recebeu resposta em segundos. Com a Techne Automações, esse alguém é o seu cliente: comentário vira conversa, conversa vira lead e o post sai no horário — 24 horas por dia, sem você ficar preso no celular.</p>
+    <div class="cta-row">
+      <a href="/cadastro" class="btn-cta" style="text-decoration:none">Começar agora →</a>
+      <button class="btn-ghost-dark" onclick="openLogin()">Já sou cliente, entrar</button>
+    </div>
+    <p class="cta-note">Assinatura mensal em real · cancele quando quiser · automação oficial via API da Meta, sem risco para a sua conta</p>
 
     <div class="demo" aria-label="Demonstração animada de uma conversa automática">
       <div class="demo-phone">
@@ -2992,14 +3046,73 @@ const PAGE = `<!doctype html>
       <div class="example"><b>Infoproduto</b><p>Live ou post de lançamento: comentário vira direct, captura o e-mail e entrega o material sem ninguém online.</p></div>
     </div>
 
+    <div class="landing-section">
+      <h2>Você está perdendo venda no direct — e nem percebe</h2>
+      <p>Cliente que comenta e não recebe resposta não espera: ele compra de quem respondeu primeiro. Veja a diferença:</p>
+      <div class="pain-grid">
+        <div class="pain bad"><b>Sem automação</b><ul>
+          <li>Comentário “EU QUERO” sem resposta por horas</li>
+          <li>Direct acumulado no fim de semana e feriado</li>
+          <li>Lead perdido porque ninguém anotou o WhatsApp</li>
+          <li>Post esquecido no horário de pico</li>
+          <li>Você refém do celular o dia inteiro</li></ul></div>
+        <div class="pain good"><b>Com a Techne Automações</b><ul>
+          <li>Resposta em segundos, dia e noite</li>
+          <li>Direct que coleta nome, WhatsApp e e-mail sozinho</li>
+          <li>Lead organizado no painel, pronto para o comercial</li>
+          <li>Reels e posts agendados publicando sozinhos</li>
+          <li>Você só entra para fechar a venda</li></ul></div>
+      </div>
+    </div>
+
+    <div class="landing-section">
+      <h2>Tudo que a sua empresa precisa, em um painel só</h2>
+      <div class="benefit-grid">
+        <div class="benefit"><b>⚡ Automação no direct e comentários</b><p>Palavra-chave dispara conversa com botões, coleta os dados do cliente e entrega link, preço ou agendamento — sem ninguém online.</p></div>
+        <div class="benefit"><b>▤ Agendamento de posts e Reels</b><p>Programe a semana inteira de conteúdo e veja a prévia exatamente como vai aparecer no Instagram.</p></div>
+        <div class="benefit"><b>✦ Agente de IA com a sua base</b><p>Uma IA que responde dúvidas usando as informações da sua empresa — preços, horários, serviços — no seu tom.</p></div>
+        <div class="benefit"><b>🟢 WhatsApp integrado</b><p>O lead capturado no Instagram já pode receber mensagem no WhatsApp, onde a venda realmente fecha.</p></div>
+        <div class="benefit"><b>◎ Leads e caixa de entrada</b><p>Todos os contatos com tags, origem e histórico. Nada de lead perdido em conversa esquecida.</p></div>
+        <div class="benefit"><b>⇄ Integrações</b><p>Google Sheets, Zapier, Make, CRM e webhook: o lead cai direto na ferramenta que você já usa.</p></div>
+      </div>
+      <div class="cta-row"><a href="/cadastro" class="btn-cta" style="text-decoration:none">Quero automatizar meu Instagram →</a></div>
+    </div>
+
+    <div class="landing-section">
+      <h2>Perguntas frequentes</h2>
+      <div class="faq">
+        <details><summary>Isso pode bloquear minha conta do Instagram?</summary>
+          <p>Não. A Techne Automações usa a API oficial da Meta — a mesma via das ferramentas aprovadas. Nada de robô paralelo ou senha compartilhada com terceiros.</p></details>
+        <details><summary>Preciso saber programar?</summary>
+          <p>Não. Você monta o fluxo clicando: palavra-chave, mensagem, botões e coleta de dados. A gente configura junto com você no começo.</p></details>
+        <details><summary>Funciona para o meu tipo de negócio?</summary>
+          <p>Loja, clínica, prestador de serviço, infoproduto, restaurante: se o seu cliente chama no direct ou comenta nos posts, a automação trabalha por você.</p></details>
+        <details><summary>Posso cancelar quando quiser?</summary>
+          <p>Pode. A assinatura é mensal, sem fidelidade, e o cancelamento é feito por você mesmo dentro da plataforma.</p></details>
+        <details><summary>E se eu atendo vários clientes?</summary>
+          <p>Cada cliente tem o espaço dele, isolado: campanhas, leads e agendamentos separados, sem mistura de dados.</p></details>
+      </div>
+    </div>
+
+    <div class="final-cta">
+      <h2>Seu próximo cliente já está no seu direct.</h2>
+      <p>Ative a automação hoje e pare de perder venda por demora na resposta. Leva poucos minutos para começar.</p>
+      <div class="cta-row" style="justify-content:center">
+        <a href="/cadastro" class="btn-cta" style="text-decoration:none">Criar minha conta agora →</a>
+        <button class="btn-ghost-dark" onclick="openLogin()">Entrar na plataforma</button>
+      </div>
+      <p class="cta-note" style="margin-top:14px">Seja Notado. Seja Lembrado.</p>
+    </div>
+
     <div class="features">
       <span>Automações no direct e comentários</span><span>Agendamento de posts e Reels</span>
       <span>WhatsApp</span><span>Agente de IA</span><span>Leads e caixa de entrada</span>
       <span>Integrações e webhook</span><span>Um espaço por cliente</span>
     </div>
   </section>
-  <section class="login-side">
+  <div class="modal-overlay" id="loginModal" onclick="if(event.target===this)closeLogin()">
     <div class="login-card">
+      <button class="modal-close" onclick="closeLogin()" aria-label="Fechar">×</button>
       <h2 style="font-size:26px;margin-bottom:6px">Bem-vindo de volta</h2>
       <p class="muted" style="margin:0 0 22px;line-height:1.55">Entre com o e-mail e a senha da sua conta Techne Automações.</p>
       <label>E-mail</label>
@@ -3016,7 +3129,7 @@ const PAGE = `<!doctype html>
       <div class="login-links"><a href="/privacidade">Privacidade</a> · <a href="/termos">Termos de Uso</a> · <a href="/exclusao-de-dados">Exclusão de dados</a></div>
       <div class="signature">TECHNE DIGITAL · SEJA NOTADO. SEJA LEMBRADO.</div>
     </div>
-  </section>
+  </div>
 </div>
 
 <div id="menuOverlay" onclick="toggleMenu(false)"></div>
@@ -3088,6 +3201,8 @@ async function api(path,opts){
 function showLogin(){
   document.getElementById('login').classList.remove('hidden');
   document.getElementById('shell').classList.add('hidden');
+  var q=new URLSearchParams(location.search);
+  if(q.get('login')||q.get('social'))openLogin();
 }
 async function forgotPassword(ev){
   ev.preventDefault();
@@ -3129,6 +3244,12 @@ async function boot(){
   renderChrome();
   render();
 }
+function openLogin(){
+  document.getElementById('loginModal').classList.add('open');
+  setTimeout(function(){var e=document.getElementById('loginEmail');if(e)e.focus()},60);
+}
+function closeLogin(){document.getElementById('loginModal').classList.remove('open')}
+document.addEventListener('keydown',function(e){if(e.key==='Escape')closeLogin()});
 function applyTheme(){
   var t='light';try{t=localStorage.getItem('techne-theme')||'light'}catch(e){}
   document.body.classList.toggle('dark',t==='dark');
