@@ -3408,17 +3408,50 @@ function enhanceIntegrationCards(){
     while(card.children.length>1)body.appendChild(card.children[1]);
     card.appendChild(body);
     if(head){head.style.cursor='pointer';head.title='Toque para abrir e editar';
-      head.addEventListener('click',function(){
-        var open=body.style.display!=='none';
-        document.querySelectorAll('#intGrid .int-body').forEach(function(b){b.style.display='none'});
-        body.style.display=open?'none':'block';
+      head.addEventListener('click',function(ev){
+        ev.stopPropagation();
+        if(card.classList.contains('int-focus')){exitIntegrationFocus();return}
+        enterIntegrationFocus(card,body);
       });}
+    var back=document.createElement('button');
+    back.className='btn ghost small int-back';back.textContent='← Voltar para todas as integrações';
+    back.style.display='none';back.style.marginBottom='12px';
+    back.addEventListener('click',function(ev){ev.stopPropagation();exitIntegrationFocus()});
+    card.insertBefore(back,card.firstChild);
     var hint=document.createElement('p');
-    hint.className='muted';hint.style.margin='10px 0 0';hint.textContent='Toque no card para editar ▾';
+    hint.className='muted int-hint';hint.style.margin='10px 0 0';hint.textContent='Toque no card para editar ▾';
     card.insertBefore(hint,body);
   });
   filterIntegrations();
 }
+function enterIntegrationFocus(card,body){
+  document.querySelectorAll('#intGrid > .card').forEach(function(c){
+    c.style.display=(c===card)?'':'none';
+    c.classList.toggle('int-focus',c===card);
+    var b=c.querySelector('.int-body');if(b)b.style.display=(c===card)?'block':'none';
+    var bk=c.querySelector('.int-back');if(bk)bk.style.display=(c===card)?'':'none';
+    var hint=c.querySelector('.int-hint');if(hint)hint.style.display=(c===card)?'none':'';
+  });
+  card.style.gridColumn='1 / -1';
+  var search=document.getElementById('intSearch');
+  if(search&&search.closest('.card'))search.closest('.card').style.display='none';
+  window.scrollTo({top:0,behavior:'smooth'});
+}
+function exitIntegrationFocus(){
+  document.querySelectorAll('#intGrid > .card').forEach(function(c){
+    c.classList.remove('int-focus');c.style.gridColumn='';
+    var b=c.querySelector('.int-body');if(b)b.style.display='none';
+    var bk=c.querySelector('.int-back');if(bk)bk.style.display='none';
+    var hint=c.querySelector('.int-hint');if(hint)hint.style.display='';
+  });
+  var search=document.getElementById('intSearch');
+  if(search&&search.closest('.card'))search.closest('.card').style.display='';
+  filterIntegrations();
+}
+document.addEventListener('click',function(ev){
+  var focused=document.querySelector('#intGrid > .card.int-focus');
+  if(focused&&!focused.contains(ev.target))exitIntegrationFocus();
+});
 function filterIntegrations(){
   var q=(document.getElementById('intSearch').value||'').toLowerCase();
   var f=document.getElementById('intFilter').value;
