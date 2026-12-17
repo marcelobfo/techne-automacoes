@@ -231,6 +231,7 @@ async function initPostgres() {
   if (!Array.isArray(db.subscriptions)) db.subscriptions = [];
   if (!Array.isArray(db.payments)) db.payments = [];
   if (!db.settings.social) db.settings.social = { googleClientId: '', googleClientSecret: '' };
+  if (!db.settings.creativeAi) db.settings.creativeAi = { provider: 'gemini', apiKey: '', model: '', useAgentToken: true };
       ensureAdminUser();
       console.log('[postgres] dados carregados do Postgres.');
     } else {
@@ -272,6 +273,7 @@ function loadDb() {
   if (!Array.isArray(db.subscriptions)) db.subscriptions = [];
   if (!Array.isArray(db.payments)) db.payments = [];
   if (!db.settings.social) db.settings.social = { googleClientId: '', googleClientSecret: '' };
+  if (!db.settings.creativeAi) db.settings.creativeAi = { provider: 'gemini', apiKey: '', model: '', useAgentToken: true };
   ensureAdminUser();
 }
 function saveDb() {
@@ -1641,6 +1643,7 @@ function asaasError(data, status) {
 function upsertPaymentRecord(workspaceId, payment, event) {
   if (!Array.isArray(db.payments)) db.payments = [];
   if (!db.settings.social) db.settings.social = { googleClientId: '', googleClientSecret: '' };
+  if (!db.settings.creativeAi) db.settings.creativeAi = { provider: 'gemini', apiKey: '', model: '', useAgentToken: true };
   let rec = db.payments.find((p) => p.id === payment.id);
   if (!rec) { rec = { id: payment.id, workspaceId }; db.payments.unshift(rec); }
   rec.workspaceId = workspaceId || rec.workspaceId;
@@ -1677,6 +1680,116 @@ function applyPaymentStatus(workspace, payment, event) {
   } else if (['REFUNDED', 'CHARGEBACK_REQUESTED'].includes(payment.status)) {
     sub.status = 'refunded';
   }
+}
+
+function creativeAiSettings() {
+  if (!db.settings.creativeAi) db.settings.creativeAi = { provider: 'gemini', apiKey: '', model: '', useAgentToken: true };
+  return db.settings.creativeAi;
+}
+function resolveCreativeKey(workspace) {
+  const c = creativeAiSettings();
+  if (c.apiKey) return { provider: c.provider || 'gemini', apiKey: c.apiKey, model: c.model || '' };
+  if (c.useAgentToken) {
+    const ai = getIntegrations(workspace).ai;
+    if (ai.apiKey) return { provider: ai.provider || 'openai', apiKey: ai.apiKey, model: '' };
+    const techne = db.workspaces.find((w) => w.id === TECHNE_WORKSPACE_ID);
+    if (techne && techne.id !== workspace.id) {
+      const tai = getIntegrations(techne).ai;
+      if (tai.apiKey) return { provider: tai.provider || 'openai', apiKey: tai.apiKey, model: '' };
+    }
+  }
+  return null;
+}
+function aiPostsAllowed(user, workspace) {
+  if (user.role === 'admin') return true;
+  const b = billingSettings();
+  const sub = (db.subscriptions || []).find((x) => x.workspaceId === workspace.id);
+  if (!sub || sub.status !== 'active') return false;
+  if (sub.planName && sub.planName === b.planName) return Boolean(b.baseAiPosts);
+  const plan = (Array.isArray(b.plans) ? b.plans : []).find((p) => p.name === sub.planName);
+  return Boolean(plan && plan.aiPosts);
+}
+async function generateCreativeImage(workspace, prompt) {
+  const cfg = resolveCreativeKey(workspace);
+  if (!cfg) throw new Error('Token de IA não configurado. O admin precisa cadastrar em Financeiro → Criativos com IA.');
+  const fullPrompt = 'Crie um criativo quadrado para post de Instagram, profissional e chamativo, ' +
+    'sem texto pequeno ilegível. Negócio: ' + workspace.name + '. Pedido: ' + prompt;
+  if (cfg.provider === 'openai') {
+    const res = await fetch('https://api.openai.com/v1/images/generations', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + cfg.apiKey },
+      body: JSON.stringify({ model: cfg.model || 'gpt-image-1', prompt: fullPrompt, size: '1024x1024' }),
+      signal: AbortSignal.timeout(120000),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.data || !data.data[0] || !data.data[0].b64_json) {
+      throw new Error('A OpenAI não gerou a imagem (HTTP ' + res.status + '). Confira o token/modelo.');
+    }
+    return Buffer.from(data.data[0].b64_json, 'base64');
+  }
+  if (cfg.provider === 'gemini') {
+    const model = cfg.model || 'gemini-2.5-flash-image';
+    const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' +
+      encodeURIComponent(model) + ':generateContent', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cfg.apiKey },
+      body: JSON.stringify({ contents: [{ parts: [{ text: fullPrompt }] }] }),
+      signal: AbortSignal.timeout(120000),
+    });
+    const data = await res.json().catch(() => ({}));
+    const parts = data.candidates && data.candidates[0] && data.candidates[0].content &&
+      data.candidates[0].content.parts;
+    const img = Array.isArray(parts) ? parts.find((p) => p.inlineData && p.inlineData.data) : null;
+    if (!res.ok || !img) {
+      throw new Error('O Gemini não gerou a imagem (HTTP ' + res.status + '). Confira o token/modelo.');
+    }
+    return Buffer.from(img.inlineData.data, 'base64');
+  }
+  throw new Error('O Claude não gera imagens. Para criativos, use Gemini ou OpenAI no token do admin.');
+}
+async function generateCaption(workspace, prompt, dayIndex) {
+  const cfg = resolveCreativeKey(workspace);
+  if (!cfg) return '';
+  const ask = 'Escreva uma legenda curta e vendedora para Instagram (português, com emojis moderados e ' +
+    '3 a 5 hashtags) para a empresa ' + workspace.name + ', sobre: ' + prompt +
+    (dayIndex ? ' (variação do dia ' + (dayIndex + 1) + ', diferente das anteriores)' : '') +
+    '. Responda só com a legenda.';
+  try {
+    if (cfg.provider === 'gemini') {
+      const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cfg.apiKey },
+        body: JSON.stringify({ contents: [{ parts: [{ text: ask }] }] }),
+        signal: AbortSignal.timeout(30000) });
+      const data = await res.json().catch(() => ({}));
+      const parts = data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts;
+      return Array.isArray(parts) ? parts.map((p) => p.text || '').join('').trim().slice(0, 2200) : '';
+    }
+    if (cfg.provider === 'claude') {
+      const res = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-api-key': cfg.apiKey, 'anthropic-version': '2023-06-01' },
+        body: JSON.stringify({ model: 'claude-haiku-4-5-20251001', max_tokens: 400,
+          messages: [{ role: 'user', content: ask }] }),
+        signal: AbortSignal.timeout(30000) });
+      const data = await res.json().catch(() => ({}));
+      return Array.isArray(data.content) ? data.content.map((c) => c.text || '').join('').trim().slice(0, 2200) : '';
+    }
+    const res = await fetch('https://api.openai.com/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + cfg.apiKey },
+      body: JSON.stringify({ model: 'gpt-4o-mini', messages: [{ role: 'user', content: ask }], max_tokens: 400 }),
+      signal: AbortSignal.timeout(30000) });
+    const data = await res.json().catch(() => ({}));
+    return data.choices && data.choices[0] ? String(data.choices[0].message.content || '').trim().slice(0, 2200) : '';
+  } catch { return ''; }
+}
+async function saveCreativeMedia(req, user, workspace, buffer) {
+  fs.mkdirSync(MEDIA_DIR, { recursive: true });
+  const fileName = crypto.randomBytes(24).toString('hex') + '.png';
+  await fs.promises.writeFile(path.join(MEDIA_DIR, fileName), buffer);
+  if (!Array.isArray(db.media)) db.media = [];
+  db.media.unshift({ id: uid('media'), workspaceId: workspace.id, fileName, kind: 'image',
+    contentType: 'image/png', size: buffer.length, createdAt: now(), createdBy: user.id, aiGenerated: true });
+  return publicBaseUrl(req) + '/media/' + fileName;
 }
 
 async function handleApi(req, res, url) {
@@ -1790,6 +1903,7 @@ async function handleApi(req, res, url) {
   if (!Array.isArray(db.subscriptions)) db.subscriptions = [];
   if (!Array.isArray(db.payments)) db.payments = [];
   if (!db.settings.social) db.settings.social = { googleClientId: '', googleClientSecret: '' };
+  if (!db.settings.creativeAi) db.settings.creativeAi = { provider: 'gemini', apiKey: '', model: '', useAgentToken: true };
       db.passwordResets = db.passwordResets.filter((r) => r.userId !== target.id);
       db.passwordResets.push({
         userId: target.id,
@@ -1886,6 +2000,61 @@ async function handleApi(req, res, url) {
     } });
   }
 
+  if (resource === 'creative') {
+    if (!aiPostsAllowed(user, workspace)) {
+      return sendJson(res, 403, { ok: false, error: 'Criação automática de posts é um recurso do plano com IA. Faça upgrade em Minha assinatura ou fale com a Techne.' });
+    }
+    if (req.method === 'POST' && parts[2] === 'generate') {
+      const body = await readBody(req);
+      const prompt = String(body.prompt || '').trim().slice(0, 600);
+      if (prompt.length < 5) return sendJson(res, 400, { ok: false, error: 'Descreva o criativo que você quer.' });
+      try {
+        const buffer = await generateCreativeImage(workspace, prompt);
+        const mediaUrl = await saveCreativeMedia(req, user, workspace, buffer);
+        const caption = await generateCaption(workspace, prompt, 0);
+        audit(user, 'creative.generated', 'Criativo com IA gerado em "' + workspace.name + '".', workspace.id);
+        saveDb();
+        return sendJson(res, 201, { ok: true, mediaUrl, caption });
+      } catch (err) {
+        return sendJson(res, 502, { ok: false, error: err.message });
+      }
+    }
+    if (req.method === 'POST' && parts[2] === 'sequence') {
+      const body = await readBody(req);
+      const prompt = String(body.prompt || '').trim().slice(0, 600);
+      const days = Math.min(14, Math.max(1, Number(body.days) || 7));
+      const time = /^\d{2}:\d{2}$/.test(String(body.time || '')) ? body.time : '12:00';
+      if (prompt.length < 5) return sendJson(res, 400, { ok: false, error: 'Descreva o modelo dos posts.' });
+      const created = [];
+      const errors = [];
+      for (let i = 0; i < days; i += 1) {
+        try {
+          const buffer = await generateCreativeImage(workspace,
+            prompt + ' (variação ' + (i + 1) + ' da sequência, mesma identidade visual, cena diferente)');
+          const mediaUrl = await saveCreativeMedia(req, user, workspace, buffer);
+          const caption = await generateCaption(workspace, prompt, i);
+          const when = new Date();
+          when.setDate(when.getDate() + i + 1);
+          const [hh, mm] = time.split(':').map(Number);
+          when.setHours(hh, mm, 0, 0);
+          const sch = { id: uid('sch'), workspaceId: workspace.id, type: 'post', mediaUrl,
+            caption: caption || prompt, scheduledAt: when.toISOString(), status: 'agendado',
+            createdAt: now(), createdBy: user.id, aiGenerated: true };
+          db.schedules.unshift(sch);
+          created.push({ id: sch.id, scheduledAt: sch.scheduledAt });
+        } catch (err) {
+          errors.push('Dia ' + (i + 1) + ': ' + err.message);
+          break;
+        }
+      }
+      audit(user, 'creative.sequence', created.length + ' post(s) com IA programados em "' + workspace.name + '".', workspace.id);
+      saveDb();
+      return sendJson(res, created.length ? 201 : 502, { ok: created.length > 0, created, errors,
+        error: created.length ? undefined : errors[0] });
+    }
+    return sendJson(res, 404, { ok: false, error: 'Rota não encontrada.' });
+  }
+
   if (resource === 'subscription') {
     const b = billingSettings();
     const plans = [{ id: 'base', name: b.planName, value: Number(b.planValue) || 147, description: 'Plano principal' }]
@@ -1945,6 +2114,9 @@ async function handleApi(req, res, url) {
           hasWebhookToken: Boolean(b.webhookToken),
           webhookUrl: (process.env.APP_URL || 'https://automacoes.technedigital.com.br') + '/webhook/asaas',
           plans: Array.isArray(b.plans) ? b.plans : [],
+          creativeAi: { provider: creativeAiSettings().provider, model: creativeAiSettings().model,
+            hasApiKey: Boolean(creativeAiSettings().apiKey), useAgentToken: Boolean(creativeAiSettings().useAgentToken) },
+          baseAiPosts: Boolean(b.baseAiPosts),
           social: { googleClientId: (db.settings.social || {}).googleClientId || '',
             hasGoogleSecret: Boolean((db.settings.social || {}).googleClientSecret),
             googleRedirectUri: (process.env.APP_URL || 'https://automacoes.technedigital.com.br') + '/auth/google/callback' } },
@@ -1975,9 +2147,20 @@ async function handleApi(req, res, url) {
           name: String(p.name || '').trim().slice(0, 80),
           value: Math.max(1, Number(p.value) || 0),
           description: String(p.description || '').trim().slice(0, 200),
+          aiPosts: Boolean(p.aiPosts),
         })).filter((p) => p.name && p.value > 0);
       }
+      if (body.baseAiPosts != null) b.baseAiPosts = Boolean(body.baseAiPosts);
+      if (body.creativeAi && typeof body.creativeAi === 'object') {
+        const c = creativeAiSettings();
+        c.provider = ['gemini', 'openai', 'claude'].includes(body.creativeAi.provider) ? body.creativeAi.provider : 'gemini';
+        c.model = String(body.creativeAi.model || '').trim().slice(0, 80);
+        c.useAgentToken = Boolean(body.creativeAi.useAgentToken);
+        if (String(body.creativeAi.apiKey || '').trim()) c.apiKey = String(body.creativeAi.apiKey).trim();
+        if (body.creativeAi.clearApiKey) c.apiKey = '';
+      }
       if (!db.settings.social) db.settings.social = { googleClientId: '', googleClientSecret: '' };
+  if (!db.settings.creativeAi) db.settings.creativeAi = { provider: 'gemini', apiKey: '', model: '', useAgentToken: true };
       if (body.googleClientId != null) db.settings.social.googleClientId = String(body.googleClientId).trim();
       if (String(body.googleClientSecret || '').trim()) {
         db.settings.social.googleClientSecret = String(body.googleClientSecret).trim();
@@ -2853,6 +3036,34 @@ const PAGE = `<!doctype html>
   .modal-overlay .login-card{position:relative;animation:modalIn .22s ease}
   @keyframes modalIn{from{opacity:0;transform:translateY(14px) scale(.98)}to{opacity:1;transform:none}}
   .modal-close{position:absolute;top:12px;right:14px;background:transparent;border:0;font-size:22px;cursor:pointer;color:var(--muted);line-height:1}
+  /* fundo animado da home: aneis girando e brilhos suaves */
+  #login{position:fixed;inset:0;z-index:50}
+  .bg-fx{position:absolute;inset:0;overflow:hidden;pointer-events:none;z-index:0}
+  .bg-fx .ring{position:absolute;border:1px solid rgba(103,232,249,.16);border-radius:50%;animation:spinSlow 60s linear infinite}
+  .bg-fx .ring::after{content:'';position:absolute;top:-4px;left:50%;width:8px;height:8px;border-radius:50%;background:rgba(103,232,249,.55);box-shadow:0 0 14px rgba(103,232,249,.8)}
+  .bg-fx .ring.r1{width:560px;height:560px;top:-220px;right:-160px}
+  .bg-fx .ring.r2{width:380px;height:380px;top:38%;left:-190px;animation-direction:reverse;animation-duration:80s;border-color:rgba(167,139,250,.16)}
+  .bg-fx .ring.r2::after{background:rgba(167,139,250,.55);box-shadow:0 0 14px rgba(167,139,250,.8)}
+  .bg-fx .ring.r3{width:720px;height:720px;bottom:-420px;right:12%;animation-duration:110s;border-color:rgba(34,167,201,.12)}
+  .bg-fx .glow{position:absolute;border-radius:50%;filter:blur(90px);opacity:.5;animation:glowFloat 14s ease-in-out infinite alternate}
+  .bg-fx .glow.g1{width:420px;height:420px;background:rgba(14,116,144,.35);top:-120px;left:8%}
+  .bg-fx .glow.g2{width:360px;height:360px;background:rgba(124,58,237,.22);bottom:-100px;right:4%;animation-delay:-6s}
+  @keyframes spinSlow{to{transform:rotate(360deg)}}
+  @keyframes glowFloat{from{transform:translateY(0) scale(1)}to{transform:translateY(46px) scale(1.12)}}
+  @media (prefers-reduced-motion:reduce){.bg-fx .ring,.bg-fx .glow{animation:none}}
+  .login-hero{position:relative;z-index:1}
+  /* hover nas caixas */
+  .benefit,.pain,.example,.faq details,.login-point{transition:transform .25s ease,border-color .25s ease,background .25s ease,box-shadow .25s ease}
+  .benefit:hover,.example:hover{transform:translateY(-5px);border-color:rgba(103,232,249,.55);background:rgba(255,255,255,.08);box-shadow:0 16px 34px rgba(0,0,0,.35)}
+  .pain:hover{transform:translateY(-4px);box-shadow:0 16px 34px rgba(0,0,0,.3)}
+  .faq details:hover{border-color:rgba(103,232,249,.45)}
+  .btn-cta{transition:transform .2s ease,box-shadow .2s ease,background .2s ease}
+  .btn-cta:hover{transform:translateY(-2px);box-shadow:0 12px 26px rgba(14,116,144,.45)}
+  .btn-ghost-dark{transition:all .2s ease}
+  .btn-ghost-dark:hover{transform:translateY(-2px)}
+  .card{transition:box-shadow .25s ease,transform .25s ease}
+  .demo-phone{transition:transform .35s ease}
+  .demo-phone:hover{transform:translateY(-6px) rotate(-.6deg)}
 
 
   /* ---------- home / login: demonstração animada ---------- */
@@ -3003,6 +3214,10 @@ const PAGE = `<!doctype html>
 <body>
 
 <div id="login" class="hidden">
+  <div class="bg-fx" aria-hidden="true">
+    <div class="glow g1"></div><div class="glow g2"></div>
+    <div class="ring r1"></div><div class="ring r2"></div><div class="ring r3"></div>
+  </div>
   <section class="login-hero">
     <div class="topbar">
       <div class="brand"><div class="logo">TECHNE <span>AUTOMAÇÕES</span></div><small>TECHNE DIGITAL</small></div>
@@ -3837,7 +4052,19 @@ async function viewSchedules(el){
     +(d.instagramConnected
       ? '<p class="muted">Conta conectada: <strong>@'+esc(d.instagramUsername||'')+'</strong></p>'
       : '<div class="banner err">Seu Instagram ainda não está conectado. Conecte na tela Instagram para os posts saírem.</div>')
-    +'<p><button class="btn" onclick="newSchedule()">+ Novo agendamento</button></p>'
+    +'<p style="display:flex;gap:9px;flex-wrap:wrap"><button class="btn" onclick="newSchedule()">+ Novo agendamento</button>'
+    +'<button class="btn ghost" onclick="toggleAiCreative()">✦ Criar post com IA</button></p>'
+    +'<div id="aiCreativePanel" class="card hidden" style="margin-bottom:18px">'
+    +'<h2>Criar criativo com IA</h2>'
+    +'<p class="muted" style="line-height:1.6">Descreva o post do seu negócio e a IA cria a imagem e a legenda. '
+    +'Você pode gerar um post para revisar ou programar uma sequência diária no mesmo modelo.</p>'
+    +'<label>Descreva o criativo</label><textarea id="aiPrompt" rows="3" placeholder="Ex.: promoção de pizza de sexta, foto apetitosa, cores quentes, clima de fim de semana"></textarea>'
+    +'<div class="row"><div><label>Sequência: quantos dias</label><input id="aiDays" type="number" min="1" max="14" value="7"></div>'
+    +'<div><label>Horário diário</label><input id="aiTime" type="time" value="12:00"></div></div>'
+    +'<div style="display:flex;gap:9px;flex-wrap:wrap">'
+    +'<button class="btn" id="aiGenBtn" onclick="generateAiCreative()">Gerar um post para revisar</button>'
+    +'<button class="btn ghost" id="aiSeqBtn" onclick="generateAiSequence()">Programar sequência diária</button></div>'
+    +'<p id="aiCreativeMsg" class="muted" style="line-height:1.6"></p></div>'
     +(function(){
       var pv=d.schedules.filter(function(x){return x.id===state.previewId})[0];
       return pv?'<div style="margin:0 0 18px"><p class="preview-title">Prévia no Instagram</p>'+igPreview(pv)+'</div>':'';
@@ -3845,6 +4072,37 @@ async function viewSchedules(el){
     +(d.schedules.length
       ? '<div class="card" style="padding:6px 14px"><table><thead><tr><th>Conteúdo</th><th>Quando</th><th>Status</th><th></th></tr></thead><tbody>'+rows+'</tbody></table></div>'
       : '<div class="card empty"><div class="big">▤</div><h2>Nenhum agendamento ainda</h2><p>Crie o primeiro e deixe a publicação por nossa conta.</p></div>');
+}
+function toggleAiCreative(){
+  document.getElementById('aiCreativePanel').classList.toggle('hidden');
+}
+async function generateAiCreative(){
+  var prompt=document.getElementById('aiPrompt').value.trim();
+  var msg=document.getElementById('aiCreativeMsg');var btn=document.getElementById('aiGenBtn');
+  if(prompt.length<5){msg.textContent='Descreva o criativo primeiro.';return}
+  btn.disabled=true;msg.textContent='Gerando imagem e legenda com IA... pode levar alguns segundos.';
+  try{
+    var d=await api(scoped('/api/creative/generate'),{method:'POST',body:JSON.stringify({prompt:prompt})});
+    state.editingSchedule={type:'post',mediaUrl:d.mediaUrl,caption:d.caption||'',
+      scheduledAt:new Date(Date.now()+3600e3).toISOString()};
+    toast('Criativo gerado! Confira a prévia e programe.');
+    render();
+  }catch(e){msg.textContent=e.message;btn.disabled=false}
+}
+async function generateAiSequence(){
+  var prompt=document.getElementById('aiPrompt').value.trim();
+  var days=Number(document.getElementById('aiDays').value)||7;
+  var time=document.getElementById('aiTime').value||'12:00';
+  var msg=document.getElementById('aiCreativeMsg');var btn=document.getElementById('aiSeqBtn');
+  if(prompt.length<5){msg.textContent='Descreva o modelo dos posts primeiro.';return}
+  if(!confirm('Gerar e programar '+days+' post(s), um por dia às '+time+', neste modelo?'))return;
+  btn.disabled=true;msg.textContent='Gerando a sequência com IA... isso leva um tempinho, não feche a tela.';
+  try{
+    var d=await api(scoped('/api/creative/sequence'),{method:'POST',
+      body:JSON.stringify({prompt:prompt,days:days,time:time})});
+    toast(d.created.length+' post(s) programados com IA.');
+    render();
+  }catch(e){msg.textContent=e.message;btn.disabled=false}
 }
 function newSchedule(){state.editingSchedule={type:'reel',mediaUrl:'',caption:'',scheduledAt:new Date(Date.now()+3600e3).toISOString()};render()}
 function editSchedule(id){
@@ -4194,9 +4452,25 @@ async function viewBilling(el){
     +'<div id="extraPlans">'+(b.plans||[]).map(function(p,i){
         return '<div class="row" style="margin-bottom:8px"><div><input data-plan-name="'+i+'" value="'+esc(p.name)+'" placeholder="Nome do plano"></div>'
           +'<div><input data-plan-value="'+i+'" type="number" step="0.01" min="1" value="'+esc(p.value)+'" placeholder="Valor/mês"></div>'
-          +'<div><input data-plan-desc="'+i+'" value="'+esc(p.description||'')+'" placeholder="Descrição curta"></div></div>';
+          +'<div><input data-plan-desc="'+i+'" value="'+esc(p.description||'')+'" placeholder="Descrição curta"></div>'
+          +'<label style="display:flex;gap:7px;align-items:center;cursor:pointer;white-space:nowrap">'
+          +'<input type="checkbox" data-plan-ai="'+i+'" style="width:auto;margin:0"'+(p.aiPosts?' checked':'')+'> Posts com IA</label></div>';
       }).join('')+'</div>'
     +'<button class="btn ghost small" onclick="addExtraPlan()">+ Adicionar plano</button>'
+    +'<h3 style="margin:20px 0 6px">Criativos com IA (token do admin)</h3>'
+    +'<p class="muted" style="line-height:1.6">Token usado para gerar os posts com IA dos clientes. '
+    +'Sem token aqui, a plataforma usa o token já cadastrado no agente de IA. Gemini e OpenAI geram imagem; Claude só legenda.</p>'
+    +'<div class="row"><div><label>Provedor</label><select id="creativeProvider">'
+    +'<option value="gemini"'+(b.creativeAi.provider==='gemini'?' selected':'')+'>Google Gemini</option>'
+    +'<option value="openai"'+(b.creativeAi.provider==='openai'?' selected':'')+'>OpenAI (ChatGPT)</option>'
+    +'<option value="claude"'+(b.creativeAi.provider==='claude'?' selected':'')+'>Anthropic Claude</option></select></div>'
+    +'<div><label>Modelo (opcional)</label><input id="creativeModel" value="'+esc(b.creativeAi.model||'')+'" placeholder="Padrão do provedor"></div></div>'
+    +'<label>Token/chave de API</label><input id="creativeApiKey" type="password" autocomplete="off" placeholder="'
+    +(b.creativeAi.hasApiKey?'Token configurado — deixe vazio para manter':'Cole o token do provedor')+'">'
+    +'<label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin:10px 0">'
+    +'<input type="checkbox" id="creativeUseAgent" style="width:auto;margin:0"'+(b.creativeAi.useAgentToken?' checked':'')+'> Se não houver token aqui, usar o token do agente de IA</label>'
+    +'<label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin:10px 0">'
+    +'<input type="checkbox" id="baseAiPosts" style="width:auto;margin:0"'+(b.baseAiPosts?' checked':'')+'> Plano principal inclui criação automática de posts com IA</label>'
     +'<h3 style="margin:20px 0 6px">Login social (Google)</h3>'
     +'<p class="muted" style="line-height:1.6">Crie um cliente OAuth no Google Cloud Console e cadastre este redirecionamento:<br><code>'+esc(b.social.googleRedirectUri)+'</code><br>'
     +'Quem entra com Google e ainda não é cliente cai direto no cadastro/checkout.</p>'
@@ -4234,7 +4508,9 @@ function addExtraPlan(){
   var div=document.createElement('div');div.className='row';div.style.marginBottom='8px';
   div.innerHTML='<div><input data-plan-name="'+i+'" placeholder="Nome do plano"></div>'
     +'<div><input data-plan-value="'+i+'" type="number" step="0.01" min="1" placeholder="Valor/mês"></div>'
-    +'<div><input data-plan-desc="'+i+'" placeholder="Descrição curta"></div>';
+    +'<div><input data-plan-desc="'+i+'" placeholder="Descrição curta"></div>'
+    +'<label style="display:flex;gap:7px;align-items:center;cursor:pointer;white-space:nowrap">'
+    +'<input type="checkbox" data-plan-ai="'+i+'" style="width:auto;margin:0"> Posts com IA</label>';
   wrap.appendChild(div);
 }
 function collectExtraPlans(){
@@ -4243,7 +4519,8 @@ function collectExtraPlans(){
     var i=input.getAttribute('data-plan-name');
     var value=document.querySelector('[data-plan-value="'+i+'"]').value;
     var desc=document.querySelector('[data-plan-desc="'+i+'"]').value;
-    if(input.value.trim()&&Number(value)>0)plans.push({id:'plano-'+i,name:input.value.trim(),value:Number(value),description:desc.trim()});
+    var ai=document.querySelector('[data-plan-ai="'+i+'"]');
+    if(input.value.trim()&&Number(value)>0)plans.push({id:'plano-'+i,name:input.value.trim(),value:Number(value),description:desc.trim(),aiPosts:Boolean(ai&&ai.checked)});
   });
   return plans;
 }
@@ -4258,7 +4535,12 @@ async function saveBilling(){
       webhookToken:document.getElementById('billWebhookToken').value,
       plans:collectExtraPlans(),
       googleClientId:document.getElementById('googleClientId').value,
-      googleClientSecret:document.getElementById('googleClientSecret').value})});
+      googleClientSecret:document.getElementById('googleClientSecret').value,
+      baseAiPosts:document.getElementById('baseAiPosts').checked,
+      creativeAi:{provider:document.getElementById('creativeProvider').value,
+        model:document.getElementById('creativeModel').value,
+        apiKey:document.getElementById('creativeApiKey').value,
+        useAgentToken:document.getElementById('creativeUseAgent').checked}})});
     toast('Configuração do Asaas salva.');render();
   }catch(e){toast(e.message)}
 }
