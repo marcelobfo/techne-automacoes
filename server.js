@@ -226,6 +226,10 @@ async function initPostgres() {
       if (!db.settings || typeof db.settings !== 'object') db.settings = {};
       if (!db.settings.smtp) db.settings.smtp = { host: '', port: 587, secure: false, user: '', pass: '', from: '' };
       if (!Array.isArray(db.passwordResets)) db.passwordResets = [];
+  if (!db.settings.billing) db.settings.billing = { enabled: false, environment: 'sandbox',
+    apiKey: '', webhookToken: '', planName: 'Plano Techne Automações', planValue: 147 };
+  if (!Array.isArray(db.subscriptions)) db.subscriptions = [];
+  if (!Array.isArray(db.payments)) db.payments = [];
       ensureAdminUser();
       console.log('[postgres] dados carregados do Postgres.');
     } else {
@@ -262,6 +266,10 @@ function loadDb() {
   if (!db.settings || typeof db.settings !== 'object') db.settings = {};
   if (!db.settings.smtp) db.settings.smtp = { host: '', port: 587, secure: false, user: '', pass: '', from: '' };
   if (!Array.isArray(db.passwordResets)) db.passwordResets = [];
+  if (!db.settings.billing) db.settings.billing = { enabled: false, environment: 'sandbox',
+    apiKey: '', webhookToken: '', planName: 'Plano Techne Automações', planValue: 147 };
+  if (!Array.isArray(db.subscriptions)) db.subscriptions = [];
+  if (!Array.isArray(db.payments)) db.payments = [];
   ensureAdminUser();
 }
 function saveDb() {
@@ -1602,6 +1610,72 @@ async function sendMail(to, subject, text) {
   return { ok: true };
 }
 
+function billingSettings() {
+  if (!db.settings) db.settings = {};
+  if (!db.settings.billing) db.settings.billing = { enabled: false, environment: 'sandbox',
+    apiKey: '', webhookToken: '', planName: 'Plano Techne Automações', planValue: 147 };
+  return db.settings.billing;
+}
+function asaasBase() {
+  return billingSettings().environment === 'production'
+    ? 'https://api.asaas.com/v3' : 'https://api-sandbox.asaas.com/v3';
+}
+async function asaasFetch(path, { method = 'GET', body } = {}) {
+  const b = billingSettings();
+  const res = await fetch(asaasBase() + path, {
+    method,
+    headers: { 'Content-Type': 'application/json', access_token: b.apiKey,
+      'User-Agent': 'TechneAutomacoes/1.0' },
+    body: body ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(20000),
+  });
+  const data = await res.json().catch(() => ({}));
+  return { ok: res.ok, status: res.status, data };
+}
+function asaasError(data, status) {
+  const e = data && Array.isArray(data.errors) && data.errors[0];
+  return e ? (e.description || e.code || 'Erro no Asaas') : `Asaas respondeu HTTP ${status}`;
+}
+function upsertPaymentRecord(workspaceId, payment, event) {
+  if (!Array.isArray(db.payments)) db.payments = [];
+  let rec = db.payments.find((p) => p.id === payment.id);
+  if (!rec) { rec = { id: payment.id, workspaceId }; db.payments.unshift(rec); }
+  rec.workspaceId = workspaceId || rec.workspaceId;
+  rec.subscriptionId = payment.subscription || rec.subscriptionId || '';
+  rec.status = payment.status || rec.status || '';
+  rec.value = payment.value != null ? payment.value : rec.value;
+  rec.dueDate = payment.dueDate || rec.dueDate || '';
+  rec.invoiceUrl = payment.invoiceUrl || rec.invoiceUrl || '';
+  rec.billingType = payment.billingType || rec.billingType || '';
+  rec.paidAt = payment.paymentDate || payment.clientPaymentDate || rec.paidAt || null;
+  rec.lastEvent = event || rec.lastEvent || '';
+  rec.updatedAt = now();
+  db.payments = db.payments.slice(0, 1000);
+  return rec;
+}
+function applyPaymentStatus(workspace, payment, event) {
+  if (!workspace) return;
+  if (!Array.isArray(db.subscriptions)) db.subscriptions = [];
+  let sub = db.subscriptions.find((x) => x.workspaceId === workspace.id);
+  if (!sub) { sub = { workspaceId: workspace.id }; db.subscriptions.unshift(sub); }
+  sub.lastPaymentStatus = payment.status || sub.lastPaymentStatus || '';
+  sub.updatedAt = now();
+  const paid = ['CONFIRMED', 'RECEIVED', 'RECEIVED_IN_CASH'].includes(payment.status) ||
+    ['PAYMENT_CONFIRMED', 'PAYMENT_RECEIVED'].includes(event);
+  if (paid) {
+    sub.status = 'active';
+    if (!workspace.active) {
+      workspace.active = true;
+      audit(null, 'billing.activated', `Pagamento confirmado: "${workspace.name}" ativado.`, workspace.id);
+    }
+  } else if (payment.status === 'OVERDUE' || event === 'PAYMENT_OVERDUE') {
+    sub.status = 'past_due';
+    audit(null, 'billing.overdue', `Fatura vencida de "${workspace.name}".`, workspace.id);
+  } else if (['REFUNDED', 'CHARGEBACK_REQUESTED'].includes(payment.status)) {
+    sub.status = 'refunded';
+  }
+}
+
 async function handleApi(req, res, url) {
   const parts = url.pathname.split('/').filter(Boolean); // ['api', ...]
   const resource = parts[1];
@@ -1636,6 +1710,60 @@ async function handleApi(req, res, url) {
     });
   }
 
+  /* ---------- cadastro público com checkout (Asaas) ---------- */
+  if (resource === 'signup' && req.method === 'POST') {
+    const b = billingSettings();
+    if (!b.enabled || !b.apiKey) {
+      return sendJson(res, 403, { ok: false, error: 'Cadastro online ainda não liberado. Fale com a Techne.' });
+    }
+    const body = await readBody(req);
+    const company = String(body.company || '').trim().slice(0, 120);
+    const valid = validateNewUser(body);
+    if (company.length < 2) return sendJson(res, 400, { ok: false, error: 'Informe o nome da empresa.' });
+    if (valid.error) return sendJson(res, 400, { ok: false, error: valid.error });
+    const cpfCnpj = String(body.cpfCnpj || '').replace(/\D/g, '');
+    if (cpfCnpj.length !== 11 && cpfCnpj.length !== 14) {
+      return sendJson(res, 400, { ok: false, error: 'Informe um CPF ou CNPJ válido para a cobrança.' });
+    }
+    let slug = slugify(company);
+    if (db.workspaces.some((w) => w.slug === slug)) slug = slug + '-' + crypto.randomBytes(2).toString('hex');
+    const ws = { id: uid('ws'), name: company, slug, active: false, pendingPayment: true,
+      isAdminWorkspace: false, createdAt: now(), instagram: emptyInstagram(), integrations: emptyIntegrations() };
+    const { salt, passwordHash } = hashPassword(valid.password);
+    const clientUser = { id: uid('user'), workspaceId: ws.id, role: 'client', name: valid.name,
+      email: valid.email, salt, passwordHash, active: true, mustChangePassword: false,
+      createdAt: now(), lastLoginAt: null };
+    try {
+      const cust = await asaasFetch('/customers', { method: 'POST', body: {
+        name: company, email: valid.email, cpfCnpj, externalReference: ws.id, notificationDisabled: false } });
+      if (!cust.ok) return sendJson(res, 502, { ok: false, error: asaasError(cust.data, cust.status) });
+      const due = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+      const subRes = await asaasFetch('/subscriptions', { method: 'POST', body: {
+        customer: cust.data.id, billingType: 'UNDEFINED', value: Number(b.planValue) || 147,
+        nextDueDate: due, cycle: 'MONTHLY', description: b.planName || 'Techne Automações',
+        externalReference: ws.id } });
+      if (!subRes.ok) return sendJson(res, 502, { ok: false, error: asaasError(subRes.data, subRes.status) });
+      const pays = await asaasFetch(`/subscriptions/${encodeURIComponent(subRes.data.id)}/payments`);
+      const first = pays.ok && Array.isArray(pays.data.data) ? pays.data.data[0] : null;
+      db.workspaces.push(ws);
+      db.users.push(clientUser);
+      db.campaigns.push(...starterCampaigns(ws.id, company));
+      if (!Array.isArray(db.subscriptions)) db.subscriptions = [];
+      db.subscriptions.unshift({ workspaceId: ws.id, customerId: cust.data.id,
+        subscriptionId: subRes.data.id, status: 'pending', value: Number(b.planValue) || 147,
+        cycle: 'MONTHLY', nextDueDate: subRes.data.nextDueDate || due,
+        lastPaymentStatus: first ? first.status : '', createdAt: now(), updatedAt: now() });
+      if (first) upsertPaymentRecord(ws.id, first, 'PAYMENT_CREATED');
+      audit(null, 'billing.signup', `Cadastro de "${company}" aguardando pagamento (assinatura mensal).`, ws.id);
+      saveDb();
+      return sendJson(res, 201, { ok: true, checkoutUrl: first ? first.invoiceUrl : '',
+        message: 'Cadastro criado! Conclua o pagamento para ativar sua conta.' });
+    } catch (err) {
+      console.error('[asaas] signup:', err.message);
+      return sendJson(res, 502, { ok: false, error: 'Falha ao falar com o Asaas. Tente de novo em instantes.' });
+    }
+  }
+
   /* ---------- recuperação de senha ---------- */
   if (resource === 'forgot-password' && req.method === 'POST') {
     const body = await readBody(req);
@@ -1644,6 +1772,10 @@ async function handleApi(req, res, url) {
     if (target) {
       const token = crypto.randomBytes(32).toString('hex');
       if (!Array.isArray(db.passwordResets)) db.passwordResets = [];
+  if (!db.settings.billing) db.settings.billing = { enabled: false, environment: 'sandbox',
+    apiKey: '', webhookToken: '', planName: 'Plano Techne Automações', planValue: 147 };
+  if (!Array.isArray(db.subscriptions)) db.subscriptions = [];
+  if (!Array.isArray(db.payments)) db.payments = [];
       db.passwordResets = db.passwordResets.filter((r) => r.userId !== target.id);
       db.passwordResets.push({
         userId: target.id,
@@ -1738,6 +1870,72 @@ async function handleApi(req, res, url) {
       calendarConfigured: Boolean(it.calendar.link),
       aiConfigured: Boolean(it.ai.enabled && it.ai.apiKey),
     } });
+  }
+
+  if (resource === 'admin' && parts[2] === 'billing') {
+    if (user.role !== 'admin') return sendJson(res, 403, { ok: false, error: 'Apenas o super admin.' });
+    const b = billingSettings();
+    if (req.method === 'GET' && !parts[3]) {
+      return sendJson(res, 200, {
+        billing: { enabled: Boolean(b.enabled), environment: b.environment,
+          planName: b.planName, planValue: b.planValue, hasApiKey: Boolean(b.apiKey),
+          hasWebhookToken: Boolean(b.webhookToken),
+          webhookUrl: (process.env.APP_URL || 'https://automacoes.technedigital.com.br') + '/webhook/asaas' },
+        subscriptions: (db.subscriptions || []).map((sub) => ({
+          ...sub,
+          workspaceName: (db.workspaces.find((w) => w.id === sub.workspaceId) || {}).name || '',
+          workspaceActive: Boolean((db.workspaces.find((w) => w.id === sub.workspaceId) || {}).active),
+        })),
+        payments: (db.payments || []).slice(0, 100).map((p) => ({
+          ...p,
+          workspaceName: (db.workspaces.find((w) => w.id === p.workspaceId) || {}).name || '',
+        })),
+      });
+    }
+    if (req.method === 'PUT' && !parts[3]) {
+      const body = await readBody(req);
+      b.enabled = Boolean(body.enabled);
+      b.environment = body.environment === 'production' ? 'production' : 'sandbox';
+      b.planName = String(body.planName || 'Plano Techne Automações').trim().slice(0, 120);
+      b.planValue = Math.max(1, Number(body.planValue) || 147);
+      if (String(body.apiKey || '').trim()) b.apiKey = String(body.apiKey).trim();
+      if (body.clearApiKey) b.apiKey = '';
+      if (String(body.webhookToken || '').trim()) b.webhookToken = String(body.webhookToken).trim();
+      if (body.clearWebhookToken) b.webhookToken = '';
+      audit(user, 'billing.settings_updated', 'Configuração do Asaas atualizada.');
+      saveDb();
+      return sendJson(res, 200, { ok: true });
+    }
+    if (req.method === 'POST' && parts[3] === 'test') {
+      if (!b.apiKey) return sendJson(res, 400, { ok: false, error: 'Informe a chave de API do Asaas antes de testar.' });
+      try {
+        const r = await asaasFetch('/customers?limit=1');
+        if (!r.ok) return sendJson(res, 502, { ok: false, error: asaasError(r.data, r.status) });
+        return sendJson(res, 200, { ok: true, environment: b.environment });
+      } catch (err) {
+        return sendJson(res, 502, { ok: false, error: 'Falha de rede ao falar com o Asaas.' });
+      }
+    }
+    if (req.method === 'POST' && parts[3] === 'sync') {
+      if (!b.apiKey) return sendJson(res, 400, { ok: false, error: 'Configure a chave do Asaas primeiro.' });
+      let updated = 0;
+      for (const sub of db.subscriptions || []) {
+        if (!sub.subscriptionId) continue;
+        try {
+          const r = await asaasFetch(`/subscriptions/${encodeURIComponent(sub.subscriptionId)}/payments`);
+          if (!r.ok || !Array.isArray(r.data.data)) continue;
+          const ws = db.workspaces.find((w) => w.id === sub.workspaceId);
+          for (const payment of r.data.data) {
+            upsertPaymentRecord(sub.workspaceId, payment, 'SYNC');
+            applyPaymentStatus(ws, payment, '');
+            updated += 1;
+          }
+        } catch { /* segue para a próxima */ }
+      }
+      saveDb();
+      return sendJson(res, 200, { ok: true, updated });
+    }
+    return sendJson(res, 404, { ok: false, error: 'Rota não encontrada.' });
   }
 
   if (resource === 'me' && req.method === 'GET') {
@@ -2720,7 +2918,8 @@ const PAGE = `<!doctype html>
         onkeydown="if(event.key==='Enter')doLogin()">
       <p id="loginError" class="warn" style="min-height:20px;margin:0 0 10px"></p>
       <button class="btn" onclick="doLogin()">Entrar na plataforma →</button>
-      <p style="text-align:center;margin:14px 0 0"><a href="#" onclick="forgotPassword(event)" style="color:#0e7490;font-weight:700;text-decoration:none">Esqueci minha senha</a></p>
+      <p style="text-align:center;margin:14px 0 0"><a href="#" onclick="forgotPassword(event)" style="color:#0e7490;font-weight:700;text-decoration:none">Esqueci minha senha</a>
+      · <a href="/cadastro" style="color:#0e7490;font-weight:700;text-decoration:none">Criar conta</a></p>
       <p id="forgotMsg" class="muted" style="text-align:center;line-height:1.6"></p>
       <div class="login-links"><a href="/privacidade">Privacidade</a> · <a href="/termos">Termos de Uso</a> · <a href="/exclusao-de-dados">Exclusão de dados</a></div>
       <div class="signature">TECHNE DIGITAL · SEJA NOTADO. SEJA LEMBRADO.</div>
@@ -2763,7 +2962,7 @@ var SECTIONS=[
   ['simulator','Simulador','◐'],['instagram','Instagram','⬢'],
   ['schedules','Agendamentos','▤'],
   ['integrations','Integrações','⇄',true],
-  ['clients','Clientes','♟',true],['audit','Auditoria','☰',true],
+  ['clients','Clientes','♟',true],['billing','Financeiro','$',true],['audit','Auditoria','☰',true],
   ['settings','Minha conta','⚙']
 ];
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){
@@ -2876,6 +3075,7 @@ async function render(){
     else if(state.section==='schedules')await viewSchedules(el);
     else if(state.section==='integrations')await viewIntegrations(el);
     else if(state.section==='clients')await viewClients(el);
+    else if(state.section==='billing')await viewBilling(el);
     else if(state.section==='audit')await viewAudit(el);
     else if(state.section==='settings')viewSettings(el);
   }catch(e){
@@ -3730,6 +3930,89 @@ async function testIntegration(kind){
   }catch(e){toast(e.message)}
 }
 
+function money(v){return 'R$ '+Number(v||0).toLocaleString('pt-BR',{minimumFractionDigits:2})}
+function payStatusBadge(st){
+  var map={PENDING:['Aguardando pagamento','off'],CONFIRMED:['Confirmado','on'],RECEIVED:['Recebido','on'],
+    RECEIVED_IN_CASH:['Recebido','on'],OVERDUE:['Vencido','off'],REFUNDED:['Estornado','off'],
+    active:['Ativa','on'],pending:['Aguardando pagamento','off'],past_due:['Em atraso','off'],cancelled:['Cancelada','off']};
+  var m=map[st]||[st||'—','neutral'];
+  return '<span class="badge '+m[1]+'">● '+esc(m[0])+'</span>';
+}
+async function viewBilling(el){
+  var d=await api('/api/admin/billing');var b=d.billing;
+  var active=d.subscriptions.filter(function(x){return x.status==='active'}).length;
+  var pending=d.subscriptions.filter(function(x){return x.status==='pending'}).length;
+  var overdue=d.subscriptions.filter(function(x){return x.status==='past_due'}).length;
+  el.innerHTML='<h1>Financeiro</h1>'
+    +'<p class="subtitle">Assinaturas mensais via Asaas. O status das faturas atualiza em tempo real pelo webhook — pagamento confirmado ativa a conta do cliente automaticamente.</p>'
+    +'<div class="grid"><div class="card"><div class="muted">Assinaturas ativas</div><div class="metric">'+active+'</div></div>'
+    +'<div class="card"><div class="muted">Aguardando pagamento</div><div class="metric">'+pending+'</div></div>'
+    +'<div class="card"><div class="muted">Em atraso</div><div class="metric">'+overdue+'</div></div>'
+    +'<div class="card"><div class="muted">Receita mensal prevista</div><div class="metric" style="font-size:26px">'+money(active*b.planValue)+'</div></div></div>'
+
+    +'<div class="card" style="margin:16px 0"><h2>Configuração do Asaas</h2>'
+    +'<label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin:10px 0">'
+    +'<input type="checkbox" id="billEnabled" style="width:auto;margin:0"'+(b.enabled?' checked':'')+'> Cadastro online com checkout liberado</label>'
+    +'<div class="row"><div><label>Ambiente</label><select id="billEnv">'
+    +'<option value="sandbox"'+(b.environment==='sandbox'?' selected':'')+'>Sandbox (testes)</option>'
+    +'<option value="production"'+(b.environment==='production'?' selected':'')+'>Produção (dinheiro real)</option></select></div>'
+    +'<div><label>Nome do plano</label><input id="billPlanName" value="'+esc(b.planName)+'"></div>'
+    +'<div><label>Valor mensal (R$)</label><input id="billPlanValue" type="number" step="0.01" min="1" value="'+esc(b.planValue)+'"></div></div>'
+    +'<label>Chave de API do Asaas</label><input id="billApiKey" type="password" autocomplete="off" placeholder="'
+    +(b.hasApiKey?'Chave configurada — deixe vazio para manter':'$aact_... (Integrações → API no painel do Asaas)')+'">'
+    +'<label>Token do webhook</label><input id="billWebhookToken" type="password" autocomplete="off" placeholder="'
+    +(b.hasWebhookToken?'Token configurado — deixe vazio para manter':'Crie um token e use o mesmo no webhook do Asaas')+'">'
+    +'<p class="muted" style="line-height:1.6">No painel do Asaas, em <strong>Integrações → Webhooks</strong>, cadastre esta URL com o mesmo token:<br><code>'+esc(b.webhookUrl)+'</code><br>'
+    +'Eventos: cobranças e assinaturas (pagamento criado, confirmado, recebido, vencido). Página de cadastro: <code>/cadastro</code></p>'
+    +'<div style="display:flex;gap:9px;flex-wrap:wrap">'
+    +'<button class="btn" onclick="saveBilling()">Salvar configuração</button>'
+    +'<button class="btn ghost" onclick="testBilling()">Testar conexão</button>'
+    +'<button class="btn ghost" onclick="syncBilling()">Sincronizar faturas</button></div></div>'
+
+    +'<div class="card" style="margin-bottom:16px"><h2>Assinaturas</h2>'
+    +(d.subscriptions.length?'<table><tr><th>Cliente</th><th>Status</th><th>Valor</th><th>Próximo vencimento</th><th>Última fatura</th><th>Conta</th></tr>'
+      +d.subscriptions.map(function(x){
+        return '<tr><td><strong>'+esc(x.workspaceName)+'</strong></td><td>'+payStatusBadge(x.status)+'</td>'
+          +'<td>'+money(x.value)+'/mês</td><td>'+esc(x.nextDueDate||'—')+'</td>'
+          +'<td>'+payStatusBadge(x.lastPaymentStatus)+'</td>'
+          +'<td>'+(x.workspaceActive?'<span class="badge on">● Ativa</span>':'<span class="badge off">● Bloqueada</span>')+'</td></tr>';
+      }).join('')+'</table>'
+      :'<p class="muted">Nenhuma assinatura ainda. Libere o cadastro online e compartilhe a página /cadastro.</p>')
+    +'</div>'
+
+    +'<div class="card"><h2>Faturas recentes</h2>'
+    +(d.payments.length?'<table><tr><th>Cliente</th><th>Status</th><th>Valor</th><th>Vencimento</th><th>Forma</th><th></th></tr>'
+      +d.payments.map(function(p){
+        return '<tr><td><strong>'+esc(p.workspaceName)+'</strong></td><td>'+payStatusBadge(p.status)+'</td>'
+          +'<td>'+money(p.value)+'</td><td>'+esc(p.dueDate||'—')+'</td><td>'+esc(p.billingType||'—')+'</td>'
+          +'<td>'+(p.invoiceUrl?'<a href="'+esc(p.invoiceUrl)+'" target="_blank" rel="noopener">Abrir fatura</a>':'')+'</td></tr>';
+      }).join('')+'</table>'
+      :'<p class="muted">Nenhuma fatura ainda.</p>')
+    +'</div>';
+}
+async function saveBilling(){
+  try{
+    await api('/api/admin/billing',{method:'PUT',body:JSON.stringify({
+      enabled:document.getElementById('billEnabled').checked,
+      environment:document.getElementById('billEnv').value,
+      planName:document.getElementById('billPlanName').value,
+      planValue:Number(document.getElementById('billPlanValue').value),
+      apiKey:document.getElementById('billApiKey').value,
+      webhookToken:document.getElementById('billWebhookToken').value})});
+    toast('Configuração do Asaas salva.');render();
+  }catch(e){toast(e.message)}
+}
+async function testBilling(){
+  try{var d=await api('/api/admin/billing/test',{method:'POST',body:'{}'});
+    toast('Asaas conectado ('+(d.environment==='production'?'produção':'sandbox')+').')}
+  catch(e){toast(e.message)}
+}
+async function syncBilling(){
+  try{var d=await api('/api/admin/billing/sync',{method:'POST',body:'{}'});
+    toast('Sincronizado: '+d.updated+' fatura(s) conferida(s).');render()}
+  catch(e){toast(e.message)}
+}
+
 async function viewClients(el){
   var d=await api('/api/admin/clients');state.clients=d.clients;
   el.innerHTML='<h1>Clientes da <span class="grad">Techne</span></h1>'
@@ -3973,6 +4256,39 @@ async function reset(){
 }
 </script></body></html>`;
 
+const SIGNUP_PAGE = `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Criar conta — Techne Automações</title><style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#f6f7f9;color:#1c2733;display:grid;place-items:center;min-height:100vh;padding:20px}
+.card{background:#fff;border:1px solid #e3e8ef;border-radius:16px;padding:30px;max-width:460px;width:100%}
+h1{font-size:23px;margin:0 0 8px}p{color:#5b6b7d;line-height:1.6}
+label{display:block;font-weight:700;font-size:13px;margin:14px 0 6px}
+input{width:100%;padding:12px;border:1px solid #cfd9e4;border-radius:10px;font-size:15px}
+button{width:100%;margin-top:20px;padding:13px;border:0;border-radius:10px;background:#0e7490;color:#fff;font-weight:800;font-size:15px;cursor:pointer}
+#msg{margin-top:14px;font-size:14px;line-height:1.6}</style></head><body>
+<div class="card"><h1>Criar sua conta</h1>
+<p>Automatize o Instagram da sua empresa: atendimento, leads e postagens programadas. Assinatura mensal, cancele quando quiser.</p>
+<label>Nome da empresa</label><input id="company" placeholder="Ex.: Clínica Sorriso">
+<label>Seu nome</label><input id="name" placeholder="Nome completo">
+<label>E-mail</label><input id="email" type="email" placeholder="voce@empresa.com.br">
+<label>CPF ou CNPJ (para a cobrança)</label><input id="cpfCnpj" placeholder="Somente números">
+<label>Senha</label><input id="password" type="password" placeholder="Mínimo 8 caracteres">
+<button onclick="signup()">Criar conta e ir para o pagamento</button><div id="msg"></div>
+<p style="text-align:center"><a href="/" style="color:#0e7490;font-weight:700;text-decoration:none">Já tenho conta</a></p></div>
+<script>
+async function signup(){
+  var msg=document.getElementById('msg');msg.textContent='Criando sua conta...';
+  var body={company:document.getElementById('company').value,name:document.getElementById('name').value,
+    email:document.getElementById('email').value,cpfCnpj:document.getElementById('cpfCnpj').value,
+    password:document.getElementById('password').value};
+  var r=await fetch('/api/signup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  var d=await r.json().catch(function(){return{}});
+  if(r.ok&&d.checkoutUrl){msg.textContent='Conta criada! Redirecionando para o pagamento seguro do Asaas...';location.href=d.checkoutUrl;}
+  else if(r.ok){msg.textContent=d.message||'Conta criada! Verifique seu e-mail.';}
+  else{msg.textContent=d.error||'Não foi possível criar a conta.'}
+}
+</script></body></html>`;
+
 let dbReady = (async () => {
   const fromPg = await initPostgres();
   if (!fromPg) loadDb();
@@ -4000,6 +4316,50 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/exclusao-de-dados' || url.pathname === '/exclusao-de-dados/') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(DELETION_PAGE);
+    }
+    if (url.pathname === '/webhook/asaas' && req.method === 'POST') {
+      const b = billingSettings();
+      const token = req.headers['asaas-access-token'] || '';
+      if (b.webhookToken && token !== b.webhookToken) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ ok: false }));
+      }
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
+      let payload = {};
+      try { payload = JSON.parse(raw || '{}'); } catch { /* corpo inválido */ }
+      const event = payload.event || '';
+      const payment = payload.payment || null;
+      const subscription = payload.subscription || null;
+      let ws = null;
+      const extRef = (payment && payment.externalReference) ||
+        (subscription && subscription.externalReference) || '';
+      if (extRef) ws = db.workspaces.find((w) => w.id === extRef) || null;
+      if (!ws && payment && payment.subscription) {
+        const sub = (db.subscriptions || []).find((x) => x.subscriptionId === payment.subscription);
+        if (sub) ws = db.workspaces.find((w) => w.id === sub.workspaceId) || null;
+      }
+      if (!ws && subscription && subscription.id) {
+        const sub = (db.subscriptions || []).find((x) => x.subscriptionId === subscription.id);
+        if (sub) ws = db.workspaces.find((w) => w.id === sub.workspaceId) || null;
+      }
+      if (payment && payment.id) {
+        upsertPaymentRecord(ws ? ws.id : '', payment, event);
+        applyPaymentStatus(ws, payment, event);
+      }
+      if (subscription && ws && ['SUBSCRIPTION_DELETED', 'SUBSCRIPTION_INACTIVATED'].includes(event)) {
+        const sub = (db.subscriptions || []).find((x) => x.workspaceId === ws.id);
+        if (sub) { sub.status = 'cancelled'; sub.updatedAt = now(); }
+        audit(null, 'billing.subscription_cancelled', `Assinatura de "${ws.name}" cancelada no Asaas.`, ws.id);
+      }
+      console.log(`[asaas] webhook evento=${event} workspace=${ws ? ws.slug : '?'}`);
+      saveDb();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ ok: true }));
+    }
+    if (url.pathname === '/cadastro') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(SIGNUP_PAGE);
     }
     if (url.pathname === '/redefinir-senha') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
