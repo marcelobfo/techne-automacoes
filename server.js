@@ -3301,7 +3301,17 @@ const PAGE = `<!doctype html>
   button{font:inherit}
   ::selection{background:#cffafe}
 
-  .shell{display:grid;grid-template-columns:248px 1fr;min-height:100vh}
+  .shell{display:grid;grid-template-columns:248px 1fr;min-height:100vh;transition:grid-template-columns .25s ease}
+  .shell.collapsed{grid-template-columns:64px 1fr}
+  .shell.collapsed .sidebar{padding:22px 8px}
+  .shell.collapsed .brand .logo,.shell.collapsed .brand small,
+  .shell.collapsed .side-foot,.shell.collapsed #workspacePicker{display:none}
+  .shell.collapsed .nav-item{justify-content:center;font-size:0;padding:11px 0}
+  .shell.collapsed .nav-item .ico{font-size:19px;margin:0}
+  .collapse-btn{margin-top:auto;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.18);
+    color:#dbe4f0;border-radius:10px;padding:9px;cursor:pointer;font-weight:800;font-size:13px}
+  .collapse-btn:hover{background:rgba(255,255,255,.16)}
+  .flow-canvas.expanded{position:fixed;inset:14px;z-index:90;height:auto;box-shadow:0 24px 60px rgba(0,0,0,.45)}
   .sidebar{position:sticky;top:0;height:100vh;padding:22px 14px;display:flex;flex-direction:column;gap:2px;
     background:var(--ink);color:#dbe4f0}
   .brand{padding:2px 10px 22px}
@@ -3791,6 +3801,7 @@ const PAGE = `<!doctype html>
     <button id="menuBtn" aria-label="Abrir menu" onclick="toggleMenu()">☰</button>
     <div class="brand"><div class="logo">TECHNE <span>AUTOMAÇÕES</span></div><small>TECHNE DIGITAL</small></div>
     <nav id="nav" style="display:flex;flex-direction:column;gap:2px"></nav>
+    <button class="collapse-btn" id="collapseBtn" onclick="toggleSidebar()" title="Recolher/expandir menu">⇤ Recolher menu</button>
     <div class="side-foot">
       Automação oficial via API da Meta.<br>
       <strong style="color:#fff">Seja Notado. Seja Lembrado.</strong>
@@ -3883,6 +3894,7 @@ async function boot(){
   }catch(e){showLogin();return}
   document.getElementById('login').classList.add('hidden');
   document.getElementById('shell').classList.remove('hidden');
+  applySidebar();
   if(state.me.user.role==='admin'&&!state.workspaceId)state.workspaceId=state.me.workspace.id;
   var params=new URLSearchParams(location.search);
   var ig=params.get('instagram');
@@ -3906,6 +3918,28 @@ document.addEventListener('keydown',function(e){if(e.key==='Escape')closeLogin()
 function applyTheme(){
   var t='light';try{t=localStorage.getItem('techne-theme')||'light'}catch(e){}
   document.body.classList.toggle('dark',t==='dark');
+}
+function toggleSidebar(){
+  var shell=document.getElementById('shell');
+  var collapsed=shell.classList.toggle('collapsed');
+  var btn=document.getElementById('collapseBtn');
+  if(btn)btn.textContent=collapsed?'⇥':'⇤ Recolher menu';
+  try{localStorage.setItem('techne-sidebar',collapsed?'collapsed':'open')}catch(e){}
+}
+function applySidebar(){
+  try{
+    if(localStorage.getItem('techne-sidebar')==='collapsed'){
+      document.getElementById('shell').classList.add('collapsed');
+      var btn=document.getElementById('collapseBtn');
+      if(btn)btn.textContent='⇥';
+    }
+  }catch(e){}
+}
+function toggleFlowExpand(){
+  var canvas=document.getElementById('flowCanvas');
+  var expanded=canvas.classList.toggle('expanded');
+  var btn=document.getElementById('flowExpandBtn');
+  if(btn)btn.textContent=expanded?'⤡ Recolher editor':'⤢ Expandir editor';
 }
 function toggleTheme(){
   var dark=!document.body.classList.contains('dark');
@@ -4098,6 +4132,8 @@ function editCampaignVisual(id){
   state.editing=JSON.parse(JSON.stringify(state.campaigns.find(function(c){return c.id===id})));
   ensureStepIds(state.editing);
   state.visualEditor=true;state.selectedStep=0;state.connectFrom=null;
+  var shell=document.getElementById('shell');
+  if(shell&&!shell.classList.contains('collapsed'))toggleSidebar();
   render();
 }
 function stepSummary(st){
@@ -4133,6 +4169,8 @@ function viewFlowEditor(el){
     +Object.keys(STEP_LABELS).filter(function(t){return t!=='save'}).map(function(t){
         return '<button onclick="addFlowStep(\\''+t+'\\')">'+STEP_LABELS[t]+'</button>';
       }).join('')+'</div></div>'
+    +'<div style="display:flex;justify-content:flex-end;margin-bottom:10px">'
+    +'<button class="btn ghost small" id="flowExpandBtn" onclick="toggleFlowExpand()">⤢ Expandir editor</button></div>'
     +'<div class="flow-wrap"><div class="flow-canvas" id="flowCanvas">'+flowArrows(c)
     +c.steps.map(function(st,i){
         return '<div class="flow-node'+(i===state.selectedStep?' selected':'')+'" data-node="'+i+'" '
