@@ -48,6 +48,16 @@ const SESSION_TTL_MS = 7 * 24 * 3600 * 1000;
 const LOGIN_MAX_ATTEMPTS = Number(process.env.LOGIN_MAX_ATTEMPTS || 5);
 const LOGIN_LOCK_MS = Number(process.env.LOGIN_LOCK_MS || 15 * 60 * 1000);
 const TECHNE_WORKSPACE_ID = 'ws-techne';
+// Upload de mídia dos agendamentos: arquivos em DATA_DIR/media, servidos
+// publicamente em /media/<nome-aleatório> para a Meta baixar.
+const MEDIA_DIR = path.join(DATA_DIR, 'media');
+const MEDIA_MAX_BYTES = (() => {
+  const v = Number(process.env.MEDIA_MAX_BYTES || 0);
+  return Number.isFinite(v) && v >= 1024 * 1024 ? Math.floor(v) : 100 * 1024 * 1024;
+})();
+// Opcional: base pública fixa (ex.: https://automacoes.technedigital.com.br).
+// Sem ela, a URL é montada do Host da requisição (https fora de localhost).
+const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || '').trim().replace(/\/$/, '');
 
 const uid = (prefix) => prefix + '-' + crypto.randomBytes(9).toString('hex');
 const now = () => new Date().toISOString();
@@ -156,6 +166,7 @@ function seedDb() {
     leads: [],
     conversations: [],
     schedules: [],
+    media: [],
     audit: [],
   };
 }
@@ -179,6 +190,7 @@ function loadDb() {
     saveDb();
   }
   if (!Array.isArray(db.schedules)) db.schedules = [];
+  if (!Array.isArray(db.media)) db.media = [];
   ensureAdminUser();
 }
 function saveDb() {
@@ -931,6 +943,233 @@ async function handleWebhook(req, res, url) {
 
 
 /* ================================================================== */
+/* 6.4 Upload de mídia dos agendamentos                                */
+/* ================================================================== */
+
+/*
+ * O arquivo chega como corpo binário direto (sem multipart e sem base64),
+ * em streaming para DATA_DIR/media com nome aleatório imprevisível — o
+ * nome original nunca é usado como caminho. O tipo é conferido pelos
+ * magic bytes (não pela extensão nem pelo Content-Type declarado):
+ * MP4/MOV (caixa ftyp), JPG e PNG. A rota pública GET /media/<arquivo>
+ * serve o arquivo para a Meta baixar, com suporte a Range.
+ */
+const MEDIA_CONTENT_TYPES = {
+  mp4: 'video/mp4', mov: 'video/quicktime', jpg: 'image/jpeg', png: 'image/png',
+};
+
+function detectMediaType(head) {
+  if (head.length >= 3 && head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) {
+    return { kind: 'image', ext: '.jpg', contentType: MEDIA_CONTENT_TYPES.jpg };
+  }
+  if (head.length >= 8 &&
+      head.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) {
+    return { kind: 'image', ext: '.png', contentType: MEDIA_CONTENT_TYPES.png };
+  }
+  if (head.length >= 12 && head.toString('ascii', 4, 8) === 'ftyp') {
+    const boxSize = head.readUInt32BE(0);
+    if (boxSize < 16 || boxSize > 1024) return null;
+    const brands = [];
+    const end = Math.min(head.length, boxSize);
+    for (let off = 8; off + 4 <= end; off += 4) {
+      if (off === 12) continue; // minor_version, não é brand
+      brands.push(head.toString('ascii', off, off + 4));
+    }
+    if (brands[0] === 'qt  ') {
+      return { kind: 'video', ext: '.mov', contentType: MEDIA_CONTENT_TYPES.mov };
+    }
+    const mp4Brands = new Set(['isom', 'iso2', 'iso3', 'iso4', 'iso5', 'iso6',
+      'mp41', 'mp42', 'avc1', 'dash', 'mp4v', 'M4V ', 'MSNV', 'NDAS']);
+    if (brands.some((b) => mp4Brands.has(b))) {
+      return { kind: 'video', ext: '.mp4', contentType: MEDIA_CONTENT_TYPES.mp4 };
+    }
+  }
+  return null;
+}
+
+function formatMediaSize(bytes) {
+  if (bytes >= 1024 * 1024) return (bytes / 1024 / 1024).toFixed(1).replace('.', ',') + ' MB';
+  return Math.max(1, Math.round(bytes / 1024)) + ' KB';
+}
+
+/* Base pública para montar a URL da mídia. Em produção o app roda atrás
+ * de proxy com TLS (Cloudflare/Easypanel), então host público = https;
+ * localhost continua http para desenvolvimento. PUBLIC_BASE_URL fixa
+ * a base quando definida. */
+function publicBaseUrl(req) {
+  if (PUBLIC_BASE_URL) {
+    try {
+      const u = new URL(PUBLIC_BASE_URL);
+      if (u.protocol === 'https:' || u.protocol === 'http:') return PUBLIC_BASE_URL;
+    } catch { /* ignora e monta pelo Host */ }
+  }
+  const host = String(req.headers.host || 'localhost').split(',')[0].trim();
+  const safeHost = (/^[A-Za-z0-9.-]+(?::\d{1,5})?$/.test(host) ||
+    /^\[[0-9a-fA-F:]+\](?::\d{1,5})?$/.test(host)) ? host : 'localhost';
+  const forwarded = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  let proto;
+  if (forwarded === 'https' || forwarded === 'http') proto = forwarded;
+  else if (/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(safeHost)) proto = 'http';
+  else proto = 'https';
+  return proto + '://' + safeHost;
+}
+
+async function handleMediaUpload(req, res, url, user, workspace) {
+  const expect = url.searchParams.get('expect') || '';
+  if (expect && expect !== 'video' && expect !== 'image') {
+    req.resume();
+    return sendJson(res, 400, { ok: false, error: 'Tipo de mídia inválido.' });
+  }
+  fs.mkdirSync(MEDIA_DIR, { recursive: true });
+  const tmpPath = path.join(MEDIA_DIR, '.upload-' + crypto.randomBytes(16).toString('hex') + '.tmp');
+  const discardLimit = MEDIA_MAX_BYTES * 2 + 1024 * 1024;
+  let handle = null;
+  let total = 0;
+  let tooLarge = false;
+  let head = Buffer.alloc(0);
+  try {
+    handle = await fs.promises.open(tmpPath, 'wx', 0o600);
+    for await (const chunk of req) {
+      total += chunk.length;
+      if (head.length < 64) head = Buffer.concat([head, chunk.subarray(0, 64 - head.length)]);
+      if (total > MEDIA_MAX_BYTES) tooLarge = true;
+      // Passou do limite: para de gravar, mas continua recebendo (descartando)
+      // para o navegador conseguir ler o erro claro em vez de cair a conexão.
+      if (!tooLarge) await handle.write(chunk);
+      if (total > discardLimit) {
+        await handle.close().catch(() => {});
+        handle = null;
+        await fs.promises.unlink(tmpPath).catch(() => {});
+        req.destroy();
+        return;
+      }
+    }
+    await handle.close();
+    handle = null;
+  } catch (err) {
+    if (handle) await handle.close().catch(() => {});
+    await fs.promises.unlink(tmpPath).catch(() => {});
+    if (!res.headersSent && !req.destroyed) {
+      return sendJson(res, 400, { ok: false, error: 'O envio foi interrompido. Tente enviar o arquivo de novo.' });
+    }
+    return;
+  }
+  const discard = () => fs.promises.unlink(tmpPath).catch(() => {});
+  if (tooLarge) {
+    await discard();
+    return sendJson(res, 413, { ok: false,
+      error: 'Arquivo grande demais (' + formatMediaSize(total) + '). O limite é ' +
+        Math.round(MEDIA_MAX_BYTES / 1024 / 1024) + ' MB. Envie um arquivo menor.' });
+  }
+  if (total === 0) {
+    await discard();
+    return sendJson(res, 400, { ok: false, error: 'O arquivo enviado está vazio. Escolha o arquivo de novo.' });
+  }
+  const detected = total >= 16 ? detectMediaType(head) : null;
+  if (!detected) {
+    await discard();
+    return sendJson(res, 400, { ok: false,
+      error: 'Formato não aceito. Envie vídeo em MP4 ou MOV, ou imagem em JPG ou PNG.' });
+  }
+  if (expect && detected.kind !== expect) {
+    await discard();
+    return sendJson(res, 400, { ok: false,
+      error: expect === 'video'
+        ? 'Para Reel, envie um vídeo em MP4 ou MOV.'
+        : 'Para post, envie uma imagem em JPG ou PNG.' });
+  }
+  let fileName;
+  let finalPath;
+  do {
+    fileName = crypto.randomBytes(24).toString('hex') + detected.ext;
+    finalPath = path.join(MEDIA_DIR, fileName);
+  } while (fs.existsSync(finalPath));
+  try {
+    await fs.promises.rename(tmpPath, finalPath);
+    await fs.promises.chmod(finalPath, 0o644).catch(() => {});
+  } catch (err) {
+    await discard();
+    console.error('[media] falha ao gravar arquivo:', err.message);
+    return sendJson(res, 500, { ok: false, error: 'Não conseguimos guardar o arquivo. Tente de novo em instantes.' });
+  }
+  if (!Array.isArray(db.media)) db.media = [];
+  db.media.unshift({
+    id: uid('media'), workspaceId: workspace.id, fileName,
+    kind: detected.kind, contentType: detected.contentType, size: total,
+    createdAt: now(), createdBy: user.id,
+  });
+  // Auditoria sem nome original e sem o nome aleatório (a URL é a chave).
+  audit(user, 'media.uploaded',
+    'Arquivo de ' + (detected.kind === 'video' ? 'vídeo' : 'imagem') + ' (' +
+    detected.ext.slice(1).toUpperCase() + ', ' + formatMediaSize(total) +
+    ') enviado em "' + workspace.name + '".', workspace.id);
+  try { saveDb(); } catch (err) { console.error('[media] falha ao salvar registro:', err.message); }
+  const mediaPath = '/media/' + fileName;
+  return sendJson(res, 201, {
+    ok: true, url: publicBaseUrl(req) + mediaPath, path: mediaPath,
+    kind: detected.kind, contentType: detected.contentType, size: total,
+  });
+}
+
+/* Rota pública: a Meta baixa a mídia daqui. Só aceita o nome aleatório
+ * gerado no upload (48 hex + extensão conhecida) — sem path traversal. */
+function handlePublicMedia(req, res, url) {
+  const notFound = () => {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Mídia não encontrada.');
+  };
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.writeHead(405, { Allow: 'GET, HEAD', 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end('Método não permitido.');
+  }
+  const fileName = url.pathname.slice('/media/'.length);
+  const match = /^([a-f0-9]{48})\.(mp4|mov|jpg|png)$/.exec(fileName);
+  if (!match) return notFound();
+  const filePath = path.join(MEDIA_DIR, fileName);
+  if (path.dirname(filePath) !== MEDIA_DIR) return notFound();
+  let stat;
+  try { stat = fs.statSync(filePath); } catch { return notFound(); }
+  if (!stat.isFile() || stat.size === 0) return notFound();
+
+  const headers = {
+    'Content-Type': MEDIA_CONTENT_TYPES[match[2]],
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'public, max-age=31536000, immutable',
+    'Content-Disposition': 'inline; filename="midia.' + match[2] + '"',
+  };
+  let start = 0;
+  let end = stat.size - 1;
+  let status = 200;
+  const range = req.headers.range;
+  if (range && !String(range).includes(',')) {
+    const m = /^bytes=(\d*)-(\d*)$/.exec(String(range).trim());
+    const unsatisfiable = () => {
+      res.writeHead(416, { 'Content-Range': 'bytes */' + stat.size,
+        'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Intervalo inválido.');
+    };
+    if (!m || (m[1] === '' && m[2] === '')) return unsatisfiable();
+    if (m[1] === '') {
+      const suffix = Number(m[2]);
+      if (!suffix) return unsatisfiable();
+      start = Math.max(0, stat.size - suffix);
+    } else {
+      start = Number(m[1]);
+      end = m[2] === '' ? stat.size - 1 : Math.min(Number(m[2]), stat.size - 1);
+      if (start >= stat.size || start > end) return unsatisfiable();
+    }
+    status = 206;
+    headers['Content-Range'] = 'bytes ' + start + '-' + end + '/' + stat.size;
+  }
+  headers['Content-Length'] = String(end - start + 1);
+  res.writeHead(status, headers);
+  if (req.method === 'HEAD') return res.end();
+  const stream = fs.createReadStream(filePath, { start, end });
+  stream.on('error', () => { res.destroy(); });
+  stream.pipe(res);
+}
+
+/* ================================================================== */
 /* 6.5 Agendamento de postagens no Instagram                           */
 /* ================================================================== */
 
@@ -944,7 +1183,7 @@ function sanitizeSchedule(input, workspaceId, existing) {
   let parsed = null;
   try { parsed = new URL(mediaUrl); } catch { /* inválida */ }
   if (!parsed || parsed.protocol !== 'https:') {
-    return { error: 'Informe a URL pública da mídia começando com https:// (a Meta baixa o arquivo desse endereço).' };
+    return { error: 'Envie o arquivo ou cole o link público da mídia começando com https://.' };
   }
   const when = new Date(input.scheduledAt || '');
   if (Number.isNaN(when.getTime())) return { error: 'Informe a data e a hora da publicação.' };
@@ -1531,6 +1770,14 @@ async function handleApi(req, res, url) {
     }
   }
 
+  /* ---------- upload de mídia (arquivo do aparelho) ---------- */
+  if (resource === 'media') {
+    if (req.method === 'POST' && parts[2] === 'upload' && !parts[3]) {
+      return await handleMediaUpload(req, res, url, user, workspace);
+    }
+    return sendJson(res, 404, { ok: false, error: 'Rota não encontrada.' });
+  }
+
   /* ---------- agendamentos de postagem ---------- */
   if (resource === 'schedules') {
     if (req.method === 'GET' && !parts[2]) {
@@ -1996,6 +2243,14 @@ const PAGE = `<!doctype html>
   .preview-wrap{position:sticky;top:18px}
   .preview-title{font-weight:800;color:var(--ink);margin:0 0 10px;text-align:center;font-size:13px;
     letter-spacing:.08em;text-transform:uppercase}
+  .upload-box{border:1px dashed #b9c9d6;background:#f8fafc;border-radius:12px;padding:14px;margin:6px 0 14px}
+  .upload-box input[type=file]{margin:8px 0 4px;background:#fff}
+  .upload-status{font-size:13px;line-height:1.5;color:var(--muted);min-height:20px}
+  .upload-status.ok{color:var(--ok);font-weight:700}
+  .upload-status.err{color:var(--danger);font-weight:700}
+  .upload-bar{height:8px;background:#e3e8ef;border-radius:999px;overflow:hidden;margin-top:8px;display:none}
+  .upload-bar>div{height:100%;width:0;background:var(--accent);transition:width .2s ease}
+  .btn[disabled]{opacity:.55;cursor:wait}
   @media (max-width:900px){
     .sch-layout{grid-template-columns:1fr}
     .preview-wrap{position:static;order:-1}
@@ -2133,7 +2388,8 @@ const PAGE = `<!doctype html>
 
 <script>
 var state={section:'dashboard',me:null,workspaceId:null,campaigns:[],editing:null,editingSchedule:null,schedules:[],
-  simSession:null,simChannel:'direct',simMessages:[],clients:[],previewId:null,igUsername:''};
+  simSession:null,simChannel:'direct',simMessages:[],clients:[],previewId:null,igUsername:'',
+  uploadingMedia:false};
 var SECTIONS=[
   ['dashboard','Dashboard','▦'],['campaigns','Campanhas e fluxos','⚡'],
   ['inbox','Caixa de entrada','✉'],['leads','Leads','◎'],
@@ -2588,11 +2844,11 @@ function igPreview(sch){
   var url=String(sch.mediaUrl||'').trim();
   var media;
   if(!url){
-    media='<div class="ig-placeholder" style="display:grid">Cole o link da mídia ao lado<br>para ver a prévia aqui.</div>';
+    media='<div class="ig-placeholder" style="display:grid">Envie o arquivo ao lado<br>ou cole o link para ver a prévia aqui.</div>';
   }else if(sch.type==='reel'){
     media='<video src="'+esc(url)+'" controls playsinline preload="metadata" '
       +'onerror="this.style.display=\\'none\\';this.nextElementSibling.style.display=\\'grid\\'"></video>'
-      +'<div class="ig-placeholder">Não conseguimos carregar esse vídeo.<br>Confira se o link está público e termina em .mp4.</div>';
+      +'<div class="ig-placeholder">Não conseguimos carregar esse vídeo.<br>Confira se o arquivo ou link é MP4 ou MOV e está público.</div>';
   }else{
     media='<img src="'+esc(url)+'" alt="Prévia da mídia do post" '
       +'onerror="this.style.display=\\'none\\';this.nextElementSibling.style.display=\\'grid\\'">'
@@ -2616,11 +2872,100 @@ function igPreview(sch){
     +(when?'<div class="ig-when">Programado para '+esc(when)+'</div>':'')
     +'</div>';
 }
+function uploadAccept(type){
+  return type==='reel'?'video/mp4,video/quicktime,.mp4,.mov':'image/jpeg,image/png,.jpg,.jpeg,.png';
+}
+function uploadHint(type){
+  return type==='reel'
+    ?'Vídeo do Reel em MP4 ou MOV, até 100 MB. Ao terminar o envio, a prévia atualiza sozinha.'
+    :'Imagem do post em JPG ou PNG, até 100 MB. Ao terminar o envio, a prévia atualiza sozinha.';
+}
+function formatFileSize(bytes){
+  if(bytes>=1024*1024)return (bytes/1024/1024).toFixed(1).replace('.',',')+' MB';
+  return Math.max(1,Math.round(bytes/1024))+' KB';
+}
+function setUploadStatus(msg,cls){
+  var el=document.getElementById('schUploadStatus');
+  if(el){el.textContent=msg||'';el.className='upload-status'+(cls?' '+cls:'')}
+}
+function uploadScheduleMedia(input){
+  var file=input.files&&input.files[0];if(!file||state.uploadingMedia)return;
+  var type=document.getElementById('schType').value;
+  var expect=type==='reel'?'video':'image';
+  var name=String(file.name||'').toLowerCase();
+  var okExt=expect==='video'
+    ?(name.endsWith('.mp4')||name.endsWith('.mov'))
+    :(name.endsWith('.jpg')||name.endsWith('.jpeg')||name.endsWith('.png'));
+  if(!okExt){
+    setUploadStatus(expect==='video'
+      ?'Para Reel, escolha um vídeo MP4 ou MOV.'
+      :'Para post, escolha uma imagem JPG ou PNG.','err');
+    input.value='';return;
+  }
+  if(file.size>100*1024*1024){
+    setUploadStatus('Arquivo grande demais ('+formatFileSize(file.size)+'). O limite é 100 MB.','err');
+    input.value='';return;
+  }
+  state.uploadingMedia=true;
+  var saveBtn=document.getElementById('schSaveBtn');if(saveBtn)saveBtn.disabled=true;
+  input.disabled=true;
+  var bar=document.getElementById('schUploadBar');
+  var fill=document.getElementById('schUploadBarFill');
+  if(bar)bar.style.display='block';
+  if(fill)fill.style.width='0%';
+  setUploadStatus('Enviando '+file.name+' ('+formatFileSize(file.size)+')… 0%');
+  function finish(){
+    state.uploadingMedia=false;input.disabled=false;
+    if(saveBtn)saveBtn.disabled=false;
+    input.value='';
+  }
+  var xhr=new XMLHttpRequest();
+  xhr.open('POST',scoped('/api/media/upload?expect='+expect));
+  xhr.setRequestHeader('Content-Type',file.type||'application/octet-stream');
+  xhr.upload.onprogress=function(ev){
+    if(ev.lengthComputable){
+      var pct=Math.round(ev.loaded/ev.total*100);
+      if(fill)fill.style.width=pct+'%';
+      setUploadStatus('Enviando '+file.name+'… '+pct+'%');
+    }
+  };
+  xhr.onload=function(){
+    var data={};try{data=JSON.parse(xhr.responseText||'{}')}catch(e){}
+    finish();
+    if(xhr.status>=200&&xhr.status<300&&data.url){
+      var mediaInput=document.getElementById('schMedia');
+      if(mediaInput)mediaInput.value=data.url;
+      if(state.editingSchedule)state.editingSchedule.mediaUrl=data.url;
+      if(fill)fill.style.width='100%';
+      setUploadStatus('Arquivo enviado ✓ '+file.name+' ('+formatFileSize(file.size)
+        +'). Confira a prévia e salve o agendamento.','ok');
+      updateSchedulePreview();
+      toast('Arquivo enviado. Confira a prévia e salve o agendamento.');
+    }else{
+      if(bar)bar.style.display='none';
+      if(xhr.status===401)showLogin();
+      var msg=data.error||'Não conseguimos enviar o arquivo. Tente de novo.';
+      setUploadStatus(msg,'err');toast(msg);
+    }
+  };
+  xhr.onerror=xhr.onabort=function(){
+    finish();
+    if(bar)bar.style.display='none';
+    var msg='O envio não terminou. Confira sua conexão e tente de novo.';
+    setUploadStatus(msg,'err');toast(msg);
+  };
+  xhr.send(file);
+}
 function updateSchedulePreview(){
   var box=document.getElementById('schPreview');if(!box)return;
   var when=document.getElementById('schWhen').value;
+  var type=document.getElementById('schType').value;
+  var fileInput=document.getElementById('schFile');
+  if(fileInput)fileInput.accept=uploadAccept(type);
+  var hint=document.getElementById('schUploadHint');
+  if(hint)hint.textContent=uploadHint(type);
   box.innerHTML=igPreview({
-    type:document.getElementById('schType').value,
+    type:type,
     mediaUrl:document.getElementById('schMedia').value,
     caption:document.getElementById('schCaption').value,
     scheduledAt:when?new Date(when).toISOString():''
@@ -2656,8 +3001,9 @@ async function viewSchedules(el){
     +(isAdmin()
       ? '<div class="banner">Para publicar, a conta precisa estar conectada em <strong>Instagram</strong> e o app precisa da '
         +'permissão de publicação da Meta (<strong>instagram_content_publish</strong>, liberada após o App Review). '
-        +'A mídia precisa estar em <strong>URL pública https</strong> — a Meta baixa o arquivo desse endereço.</div>'
-      : '<div class="banner">Programe o post, confira na <strong>prévia</strong> como ele vai ficar e a gente publica no seu Instagram no horário escolhido. A mídia precisa estar num link público (https).</div>')
+        +'A mídia pode ser <strong>enviada como arquivo</strong> na tela do agendamento (a plataforma gera a URL pública https) '
+        +'ou colada como <strong>URL pública https</strong> — a Meta baixa o arquivo desse endereço.</div>'
+      : '<div class="banner">Programe o post, confira na <strong>prévia</strong> como ele vai ficar e a gente publica no seu Instagram no horário escolhido. Você pode enviar o arquivo do seu aparelho ou colar um link público (https).</div>')
     +(d.instagramConnected
       ? '<p class="muted">Conta conectada: <strong>@'+esc(d.instagramUsername||'')+'</strong></p>'
       : '<div class="banner err">Seu Instagram ainda não está conectado. Conecte na tela Instagram para os posts saírem.</div>')
@@ -2678,24 +3024,32 @@ function editSchedule(id){
 function viewScheduleEditor(el){
   var sch=state.editingSchedule;
   el.innerHTML='<h1>'+(sch.id?'Editar agendamento':'Novo agendamento')+'</h1>'
-    +'<p class="subtitle">Preencha e veja ao lado como o post vai ficar no Instagram. A mídia precisa estar num link público https (vídeo para Reel, imagem para post).</p>'
+    +'<p class="subtitle">Envie o arquivo do seu aparelho ou cole um link público, e veja ao lado como o post vai ficar no Instagram.</p>'
     +'<div class="sch-layout"><div class="card">'
     +'<label>Tipo</label><select id="schType" onchange="updateSchedulePreview()">'
     +Object.keys(SCHEDULE_LABELS).map(function(t){
       return '<option value="'+t+'"'+(sch.type===t?' selected':'')+'>'+SCHEDULE_LABELS[t]+'</option>'}).join('')
     +'</select>'
-    +'<label>Link público da mídia (https)</label>'
+    +'<label>Enviar arquivo</label>'
+    +'<div class="upload-box">'
+    +'<div id="schUploadHint" class="muted" style="font-size:13.5px;line-height:1.5">'+uploadHint(sch.type)+'</div>'
+    +'<input type="file" id="schFile" accept="'+uploadAccept(sch.type)+'" onchange="uploadScheduleMedia(this)">'
+    +'<div id="schUploadStatus" class="upload-status"></div>'
+    +'<div id="schUploadBar" class="upload-bar"><div id="schUploadBarFill"></div></div>'
+    +'</div>'
+    +'<label>ou cole o link público (https)</label>'
     +'<input id="schMedia" placeholder="https://seudominio.com.br/video.mp4" value="'+esc(sch.mediaUrl||'')+'" oninput="updateSchedulePreview()">'
     +'<label>Legenda</label><textarea id="schCaption" rows="5" maxlength="2200" placeholder="Escreva a legenda com hashtags…" oninput="updateSchedulePreview()">'+esc(sch.caption||'')+'</textarea>'
     +'<label>Data e hora da publicação</label>'
     +'<input type="datetime-local" id="schWhen" value="'+toLocalInput(sch.scheduledAt)+'" onchange="updateSchedulePreview()">'
     +'<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:6px">'
-    +'<button class="btn" onclick="saveSchedule()">Salvar agendamento</button>'
+    +'<button class="btn" id="schSaveBtn" onclick="saveSchedule()">Salvar agendamento</button>'
     +'<button class="btn ghost" onclick="state.editingSchedule=null;render()">Voltar</button></div></div>'
     +'<div class="preview-wrap"><p class="preview-title">Prévia no Instagram</p>'
     +'<div id="schPreview">'+igPreview(sch)+'</div></div></div>';
 }
 async function saveSchedule(){
+  if(state.uploadingMedia){toast('Aguarde o envio do arquivo terminar para salvar.');return}
   var sch=state.editingSchedule;
   var when=document.getElementById('schWhen').value;
   var body={type:document.getElementById('schType').value,
@@ -3024,6 +3378,7 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(DELETION_PAGE);
     }
+    if (url.pathname.startsWith('/media/')) return handlePublicMedia(req, res, url);
     if (url.pathname.startsWith('/api/')) return await handleApi(req, res, url);
     if (url.pathname === '/' || url.pathname === '/index.html') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -3048,5 +3403,4 @@ server.listen(PORT, () => {
   if (!oauthConfigured()) console.log('Aviso: login unificado do Instagram não configurado (META_APP_ID/META_CONFIG_ID/META_REDIRECT_URI); conexão manual disponível.');
 });
 
-// build: correcao tela branca agendamentos
-// retry build
+// build: upload de mídia nos agendamentos (arquivo do aparelho ou link público)
