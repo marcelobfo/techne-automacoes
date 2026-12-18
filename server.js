@@ -123,7 +123,7 @@ function emptyIntegrations() {
     whatsappNumbers: [],
     ai: { enabled: false, provider: 'openai', apiKey: '', model: 'gpt-4o-mini', instructions: '', knowledge: '', knowledgeFiles: [],
       channels: { instagram: true, comments: false, whatsapp: false, messenger: false } },
-    calendar: { link: '' },
+    calendar: { link: '', icalUrl: '', calendlyToken: '', calendlyEventType: '' },
     sheets: { url: '' },
     zapier: { url: '' },
     crm: { url: '', provider: '' },
@@ -179,7 +179,7 @@ function publicIntegrations(workspace) {
       hasApiKey: Boolean(it.ai.apiKey || (db.settings && db.settings.creativeAi && db.settings.creativeAi.apiKey)),
       channels: { instagram: true, comments: false, whatsapp: false, messenger: false, ...(it.ai.channels || {}) },
       configured: Boolean(it.ai.enabled && it.ai.apiKey) },
-    calendar: { link: it.calendar.link, configured: Boolean(it.calendar.link) },
+    calendar: { link: it.calendar.link, icalUrl: it.calendar.icalUrl || '', hasCalendlyToken: Boolean(it.calendar.calendlyToken), calendlyEventType: it.calendar.calendlyEventType || '', configured: Boolean(it.calendar.link || it.calendar.icalUrl || it.calendar.calendlyToken) },
     sheets: { url: it.sheets.url, configured: Boolean(it.sheets.url) },
     zapier: { url: it.zapier.url, configured: Boolean(it.zapier.url) },
     crm: { url: it.crm.url, provider: it.crm.provider || '', configured: Boolean(it.crm.url) },
@@ -705,7 +705,55 @@ function usageLimitHit(workspace, kind) {
   return false;
 }
 
-async function aiReply(workspace, userText, extraInstructions = '') {
+
+/* ===== Memória de conversa + agenda (reciclagem automática) ===== */
+const calendarCache = new Map();
+function pruneConversations() {
+  const cutoff = Date.now() - 30 * 24 * 3600 * 1000;
+  const before = db.conversations.length;
+  db.conversations = db.conversations.filter((c) => new Date(c.updatedAt || c.createdAt).getTime() > cutoff);
+  for (const c of db.conversations) if (c.messages && c.messages.length > 60) c.messages = c.messages.slice(-60);
+  if (db.conversations.length !== before) saveDb();
+}
+async function calendarContext(workspace) {
+  const cal = getIntegrations(workspace).calendar || {};
+  const cached = calendarCache.get(workspace.id);
+  if (cached && Date.now() - cached.at < 5 * 60 * 1000) return cached.text;
+  let text = '';
+  try {
+    if (cal.calendlyToken && cal.calendlyEventType) {
+      const start = new Date(Date.now() + 3600e3).toISOString();
+      const end = new Date(Date.now() + 7 * 24 * 3600e3).toISOString();
+      const res = await fetch('https://api.calendly.com/event_type_available_times?event_type=' +
+        encodeURIComponent(cal.calendlyEventType) + '&start_time=' + encodeURIComponent(start) +
+        '&end_time=' + encodeURIComponent(end),
+        { headers: { Authorization: 'Bearer ' + cal.calendlyToken }, signal: AbortSignal.timeout(10000) });
+      const data = await res.json().catch(() => ({}));
+      const slots = (data.collection || []).filter((x) => x.status === 'available').slice(0, 12)
+        .map((x) => new Date(x.start_time).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' }));
+      if (slots.length) text = 'Horários livres no Calendly (próximos 7 dias): ' + slots.join('; ') + '.';
+    } else if (cal.icalUrl) {
+      const res = await fetch(cal.icalUrl, { signal: AbortSignal.timeout(10000) });
+      const ics = await res.text();
+      const busy = [];
+      const nowMs = Date.now(); const limit = nowMs + 7 * 24 * 3600e3;
+      for (const block of ics.split('BEGIN:VEVENT').slice(1)) {
+        const m = block.match(/DTSTART[^:\n]*:([0-9TZ]+)/);
+        if (!m) continue;
+        const raw = m[1];
+        const iso = raw.length >= 15 ? raw.slice(0,4)+'-'+raw.slice(4,6)+'-'+raw.slice(6,8)+'T'+raw.slice(9,11)+':'+raw.slice(11,13)+':'+raw.slice(13,15)+(raw.endsWith('Z')?'Z':'') : raw;
+        const t = new Date(iso).getTime();
+        if (t > nowMs && t < limit) busy.push(new Date(t).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' }));
+      }
+      text = busy.length ? 'Horários OCUPADOS na agenda (próximos 7 dias): ' + busy.slice(0, 20).join('; ') +
+        '. Não ofereça esses horários.' : 'Agenda livre nos próximos 7 dias (sem compromissos).';
+    }
+  } catch (err) { console.log('[agenda] workspace=' + workspace.slug + ': ' + err.message); }
+  calendarCache.set(workspace.id, { at: Date.now(), text });
+  return text;
+}
+
+async function aiReply(workspace, userText, extraInstructions = '', conv = null) {
   const ai = resolveAi(workspace);
   if (!ai.enabled || !ai.apiKey) return null;
   if (usageLimitHit(workspace, 'tokens')) { console.log('[uso] limite mensal de tokens atingido workspace=' + workspace.slug); return null; }
@@ -719,6 +767,20 @@ async function aiReply(workspace, userText, extraInstructions = '') {
     .join('\n\n');
   const kb = knowledgeChunks(kbText, userText);
   if (kb) instructions += '\n\nBase de conhecimento da empresa (use só estas informações; se não estiver aqui, diga que vai confirmar):\n' + kb;
+  const calLink = (getIntegrations(workspace).calendar || {}).link || '';
+  instructions += '\n\nData/hora atual: ' + new Date().toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' }) + ' (America/Sao_Paulo).';
+  instructions += '\nREGRAS DE ATENDIMENTO: você TEM memória desta conversa (histórico abaixo). Nunca recomece do zero, nunca se reapresente se já se apresentou, nunca peça de novo o que a pessoa já informou (nome, interesse, dia, horário). Avance sempre para o próximo passo. Se a pessoa quer agendar: colete nome, interesse e dia/horário; confira a agenda informada; se o horário estiver livre, RESUMA o agendamento (nome, interesse, dia e hora) e peça confirmação; quando ela confirmar, finalize dizendo que está agendado/registrado e que a equipe enviará a confirmação, e pergunte se precisa de algo mais. Se já finalizou, só responda dúvidas novas. Não prometa horário ocupado.';
+  if (calLink) instructions += '\nLink oficial de agendamento (envie quando for agendar/confirmar): ' + calLink;
+  const agenda = await calendarContext(workspace);
+  if (agenda) instructions += '\n' + agenda;
+  if (conv && conv.state && conv.state.data && Object.keys(conv.state.data).length) {
+    instructions += '\nDados já coletados desta pessoa: ' + JSON.stringify(conv.state.data).slice(0, 600);
+  }
+  if (conv && Array.isArray(conv.messages) && conv.messages.length) {
+    const histMsgs = conv.messages.length && conv.messages[conv.messages.length-1].from==='user' ? conv.messages.slice(0,-1) : conv.messages;
+    const hist = histMsgs.slice(-16).map((m) => (m.from === 'user' ? 'Cliente: ' : 'Você: ') + String(m.text || '').slice(0, 300)).join('\n');
+    instructions += '\n\nHistórico recente da conversa (continue daqui, sem repetir):\n' + hist;
+  }
   if (extraInstructions) instructions += '\n\n' + extraInstructions;
   instructions = instructions.slice(0, 12000);
   const user = String(userText || '').slice(0, 1000);
@@ -1035,7 +1097,7 @@ async function startCampaignIfMatches(workspace, conv, triggerType, text) {
       return aiComment ? [{ text: aiComment, buttons: [] }] : [];
     }
     if (channels.instagram === false) return [];
-    const aiText = await aiReply(workspace, text);
+    const aiText = await aiReply(workspace, text, '', conv);
     if (aiText) return [{ text: aiText, buttons: [] }];
     const fallback = db.campaigns.find((c) => c.workspaceId === workspace.id && c.active && c.trigger.type === 'direct');
     const keyword = fallback ? fallback.trigger.keyword : 'AGENTE';
@@ -2106,9 +2168,15 @@ async function handleWhatsAppWebhook(payload) {
           recordUsage(found.ws, 'whatsapp_received', { provider: 'whatsapp' });
           const ai = getIntegrations(found.ws).ai;
           if (!ai.enabled || !(ai.channels && ai.channels.whatsapp)) continue;
+          pruneConversations();
+          const contactName = (value.contacts && value.contacts[0] && value.contacts[0].profile && value.contacts[0].profile.name) || '';
+          const conv = getOrCreateConversation(found.ws.id, { userId: msg.from, username: contactName, channel: 'whatsapp' });
+          pushMessage(conv, 'user', msg.text.body);
           const reply = await aiReply(found.ws, msg.text.body,
-            'Você está respondendo no WhatsApp da empresa. Seja breve e acolhedor.');
+            'Você está respondendo no WhatsApp da empresa. Seja breve e acolhedor.', conv);
           if (reply) {
+            pushMessage(conv, 'bot', reply);
+            saveDb();
             const ok = await sendWhatsAppFromNumber(found.number, msg.from, reply, found.ws);
             console.log('[whatsapp] agente respondeu workspace=' + found.ws.slug + ': ' + (ok ? 'ok' : 'erro'));
           }
@@ -2130,8 +2198,11 @@ async function handleMessengerWebhook(payload) {
             w.instagram && w.instagram.accessToken;
         });
         if (!ws) continue;
+        const conv = getOrCreateConversation(ws.id, { userId: senderId, username: '', channel: 'messenger' });
+        pushMessage(conv, 'user', text);
         const reply = await aiReply(ws, text,
-          'Você está respondendo no Messenger da empresa. Seja breve e acolhedor.');
+          'Você está respondendo no Messenger da empresa. Seja breve e acolhedor.', conv);
+        if (reply) { pushMessage(conv, 'bot', reply); saveDb(); }
         if (!reply) continue;
         const res = await fetch(`https://graph.facebook.com/${GRAPH_API_VERSION}/me/messages`, {
           method: 'POST',
@@ -3376,6 +3447,9 @@ async function handleApi(req, res, url) {
         const link = String(body.calendar.link || '').trim().slice(0, 500);
         if (link && !validUrl(link)) return sendJson(res, 400, { ok: false, error: 'Link de agendamento inválido (use http:// ou https://).' });
         it.calendar.link = link;
+        if (body.calendar.icalUrl != null) it.calendar.icalUrl = String(body.calendar.icalUrl).trim().slice(0, 800);
+        if (String(body.calendar.calendlyToken || '').trim()) it.calendar.calendlyToken = String(body.calendar.calendlyToken).trim();
+        if (body.calendar.calendlyEventType != null) it.calendar.calendlyEventType = String(body.calendar.calendlyEventType).trim().slice(0, 300);
         changed.push('calendário');
       }
       for (const dest of ['sheets', 'zapier', 'crm']) {
@@ -5180,6 +5254,10 @@ async function viewIntegrations(el){
     +'<p class="muted" style="line-height:1.6;margin:0">Link do Google Agenda, Calendly ou similar. Campanhas com a opção ligada incluem “Agende aqui: link” na mensagem final.</p></div>'
     +'<div style="flex:0 0 auto">'+intStatus(it.calendar.configured)+'</div></div>'
     +'<label>Link de agendamento</label><input id="calLink" value="'+esc(it.calendar.link)+'" placeholder="https://calendly.com/sua-empresa">'
+    +'<label>Google Agenda — endereço secreto iCal (para o agente consultar horários ocupados)</label><input id="calIcal" value="'+esc(it.calendar.icalUrl||'')+'" placeholder="https://calendar.google.com/calendar/ical/.../basic.ics">'
+    +'<p class="muted" style="line-height:1.6">No Google Agenda: Configurações → sua agenda → Integrar agenda → Endereço secreto no formato iCal. Cole aqui (não compartilhe esse link).</p>'
+    +'<label>Calendly — token de acesso pessoal (opcional)</label><input id="calCalendlyToken" type="password" autocomplete="off" placeholder="'+(it.calendar.hasCalendlyToken?'Token configurado — vazio mantém':'Cole o token do Calendly')+'">'
+    +'<label>Calendly — URI do tipo de evento</label><input id="calCalendlyEvent" value="'+esc(it.calendar.calendlyEventType||'')+'" placeholder="https://api.calendly.com/event_types/...">'
     +'<button class="btn" onclick="saveCalendar()">Salvar</button></div>'
 
     +'<div class="card"><div class="row"><div><h2>Google Sheets</h2>'
@@ -5444,7 +5522,7 @@ function saveDest(dest){
   saveIntegration(body,'Pronto! Conexão salva.');
 }
 function saveCalendar(){
-  saveIntegration({calendar:{link:document.getElementById('calLink').value}},'Pronto! Link de agendamento salvo.');
+  saveIntegration({calendar:{link:document.getElementById('calLink').value,icalUrl:document.getElementById('calIcal').value,calendlyToken:document.getElementById('calCalendlyToken').value,calendlyEventType:document.getElementById('calCalendlyEvent').value}},'Pronto! Agenda salva.');
 }
 async function testIntegration(kind){
   try{
@@ -6370,6 +6448,7 @@ const server = http.createServer(async (req, res) => {
 dbReady.then(() => server.listen(PORT, () => {
   runScheduler(); // retoma agendamentos vencidos ao subir
   setInterval(runScheduler, 60 * 1000).unref();
+  setInterval(pruneConversations, 3600 * 1000).unref();
   setInterval(() => { void runBroadcastScheduler(); }, 60 * 1000).unref();
   void runBroadcastScheduler();
   console.log(`Techne Automações ouvindo na porta ${PORT} (dados em ${DATA_DIR})`);
