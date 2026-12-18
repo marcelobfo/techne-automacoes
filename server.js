@@ -643,8 +643,16 @@ function knowledgeChunks(knowledge, query) {
   return use.join('\n\n').slice(0, 6000);
 }
 
-async function aiReply(workspace, userText, extraInstructions = '') {
+function resolveAi(workspace) {
   const ai = getIntegrations(workspace).ai;
+  if (ai.apiKey) return ai;
+  const c = db.settings && db.settings.creativeAi;
+  if (c && c.apiKey) return { ...ai, provider: c.provider || 'gemini', apiKey: c.apiKey, model: ai.model && ai.provider === c.provider ? ai.model : '' };
+  return ai;
+}
+
+async function aiReply(workspace, userText, extraInstructions = '') {
+  const ai = resolveAi(workspace);
   if (!ai.enabled || !ai.apiKey) return null;
   const provider = ai.provider || 'openai';
   let instructions = (ai.instructions || '').trim() ||
@@ -3325,7 +3333,7 @@ async function handleApi(req, res, url) {
       }
     }
     if (req.method === 'POST' && parts[2] === 'ai' && parts[3] === 'test') {
-      const ai = getIntegrations(workspace).ai;
+      const ai = resolveAi(workspace);
       if (!ai.apiKey) return sendJson(res, 400, { ok: false, error: 'Informe a chave/token antes de testar.' });
       const provider = ai.provider || 'openai';
       const names = { openai: 'OpenAI', gemini: 'Gemini', claude: 'Claude' };
