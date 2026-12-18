@@ -3518,9 +3518,9 @@ const PAGE = `<!doctype html>
     color:#fff;border:1px solid var(--accent);border-radius:10px;padding:11px 18px;font-weight:700;cursor:pointer;
     text-decoration:none;font-size:14.5px}
   .btn:hover{background:var(--accent-dark)}
-  .btn.ghost{background:#fff;color:var(--accent-dark);border:1px solid #b9d6de}
+  .btn.ghost{background:#fff;color:#155e75;border:1px solid #b9d6de}
   .btn.ghost:hover{background:#f0f9fb}
-  .btn.danger{background:#fff;color:var(--danger);border:1px solid #f0c4c4}
+  .btn.danger{background:#fff;color:#b91c1c;border:1px solid #f0c4c4}
   .btn.small{padding:7px 12px;font-size:13px;border-radius:8px}
   .badge{display:inline-flex;align-items:center;gap:6px;border-radius:999px;padding:3px 10px;font-size:12px;font-weight:700}
   .badge.on{background:#dcfce7;color:var(--ok)}
@@ -3559,7 +3559,7 @@ const PAGE = `<!doctype html>
   .bar-label{color:var(--muted);font-size:11px;font-weight:700;text-transform:capitalize}
   .bar-value{font-weight:800;font-size:13.5px;color:var(--ink)}
 
-  .chat{max-width:560px;margin:0 auto;background:#fff;border:1px solid var(--line);
+  .chat{max-width:560px;margin:0 auto;background:#fff;color:#14213d;border:1px solid var(--line);
     border-radius:18px;padding:18px;min-height:440px;display:flex;flex-direction:column;box-shadow:var(--shadow)}
   .chat-head{display:flex;align-items:center;gap:11px;padding-bottom:13px;border-bottom:1px solid var(--line);margin-bottom:13px}
   .msgs{flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:8px;padding-bottom:12px;max-height:52vh}
@@ -3568,7 +3568,7 @@ const PAGE = `<!doctype html>
   .msg.bot{background:#eef2f6;color:var(--text);align-self:flex-start;border-bottom-left-radius:5px}
   .msg.user{background:var(--accent);color:#fff;align-self:flex-end;border-bottom-right-radius:5px}
   .quick{display:flex;gap:8px;flex-wrap:wrap;align-self:flex-start}
-  .quick button{background:#fff;border:1px solid var(--accent);color:var(--accent-dark);
+  .quick button{background:#fff;border:1px solid #0e7490;color:#155e75;
     border-radius:999px;padding:7px 13px;cursor:pointer;font-weight:700}
   .quick button:hover{background:#ecfeff}
   .composer{display:flex;gap:9px}.composer input{margin:0}
@@ -3585,7 +3585,7 @@ const PAGE = `<!doctype html>
   .login-point b{display:block;margin-bottom:2px;color:#fff}
   .login-point span{color:#aebdd2;font-size:14px;line-height:1.5}
   .login-side{display:grid;place-items:center;padding:28px}
-  .login-card{width:min(410px,94vw);background:#fff;border:1px solid var(--line);
+  .login-card{width:min(410px,94vw);background:#fff;color:#14213d;border:1px solid var(--line);
     border-radius:18px;padding:32px;box-shadow:var(--shadow)}
   .login-card .btn{width:100%;padding:13px}
   .signature{letter-spacing:.26em;font-size:9.5px;color:var(--muted);font-weight:700;margin-top:24px;text-align:center}
@@ -3684,12 +3684,12 @@ const PAGE = `<!doctype html>
   /* ---------- home / login: demonstração animada ---------- */
   .login-hero{justify-content:flex-start;gap:6px}
   .demo{display:grid;grid-template-columns:300px 1fr;gap:26px;align-items:center;margin:26px 0 8px;max-width:760px}
-  .demo-phone{background:#fff;color:var(--text);border-radius:26px;padding:16px 14px 18px;
+  .demo-phone{background:#fff;color:#14213d;border-radius:26px;padding:16px 14px 18px;
     box-shadow:0 18px 44px rgba(0,0,0,.35);border:1px solid rgba(255,255,255,.2)}
   .demo-head{display:flex;align-items:center;gap:9px;padding-bottom:11px;border-bottom:1px solid var(--line);margin-bottom:12px}
   .demo-head .avatar{width:30px;height:30px;font-size:12px}
-  .demo-head b{font-size:13.5px;color:var(--ink);display:block;line-height:1.2}
-  .demo-head span{font-size:11.5px;color:var(--muted)}
+  .demo-head b{font-size:13.5px;color:#14213d;display:block;line-height:1.2}
+  .demo-head span{font-size:11.5px;color:#5b6b82}
   .demo-msgs{display:flex;flex-direction:column;gap:8px;min-height:252px}
   .demo-step{opacity:0;transform:translateY(8px);animation:demoCycle 16s ease infinite}
   .demo-step:nth-child(1){animation-delay:.4s}
@@ -3707,7 +3707,7 @@ const PAGE = `<!doctype html>
   .demo-comment{align-self:flex-start;background:#fff7ed;border:1px solid #fed7aa;color:#7c2d12;
     border-radius:13px;padding:8px 12px;font-size:13px;line-height:1.45}
   .demo-comment small{display:block;color:#9a3412;font-weight:700;font-size:11px;margin-bottom:2px}
-  .demo-bot{align-self:flex-start;background:#eef2f6;border-radius:15px;border-bottom-left-radius:5px;
+  .demo-bot{align-self:flex-start;background:#eef2f6;color:#14213d;border-radius:15px;border-bottom-left-radius:5px;
     padding:9px 13px;font-size:13.5px;line-height:1.5;max-width:92%}
   .demo-user{align-self:flex-end;background:var(--accent);color:#fff;border-radius:15px;
     border-bottom-right-radius:5px;padding:9px 13px;font-size:13.5px;line-height:1.5;max-width:88%}
@@ -3734,13 +3734,13 @@ const PAGE = `<!doctype html>
   .login-links a{color:var(--accent-dark);font-weight:600;text-decoration:none}
   .login-links a:hover{text-decoration:underline}
   .sch-layout{display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:20px;align-items:start}
-  .ig-preview{background:#fff;border:1px solid var(--line);border-radius:18px;overflow:hidden;
+  .ig-preview{background:#fff;color:#14213d;border:1px solid var(--line);border-radius:18px;overflow:hidden;
     box-shadow:var(--shadow);max-width:400px;margin:0 auto;width:100%}
   .ig-head{display:flex;align-items:center;gap:10px;padding:12px 14px}
   .ig-avatar{width:36px;height:36px;border-radius:50%;background:var(--ink);color:#fff;flex:none;
     display:grid;place-items:center;font-weight:800;font-size:13px;border:2px solid #f0abfc}
   .ig-user{font-weight:800;font-size:14px;color:#111;line-height:1.2;word-break:break-all}
-  .ig-sub{font-size:12px;color:var(--muted)}
+  .ig-sub{font-size:12px;color:#5b6b82}
   .ig-type{margin-left:auto;flex:none}
   .ig-media{background:#0f172a;aspect-ratio:4/5;display:grid;place-items:center;overflow:hidden}
   .ig-media.reel{aspect-ratio:9/16;max-height:560px;width:100%}
@@ -3798,6 +3798,12 @@ const PAGE = `<!doctype html>
     .nav-item:hover{background:rgba(255,255,255,.07);color:#fff}
     .nav-item.active{background:rgba(255,255,255,.13);color:#fff}
     .nav-item .ico{font-size:16px}
+    .shell.collapsed{grid-template-columns:1fr}
+    .shell.collapsed .nav-item{justify-content:flex-start;font-size:15px;padding:12px}
+    .shell.collapsed .nav-item .ico{font-size:16px;margin:0}
+    .shell.collapsed .brand .logo{display:block}
+    .collapse-btn{display:none}
+    #nav .nav-item{min-height:48px}
     .main{padding:18px 16px 40px}
     .topbar{gap:10px}
     .user-chip{padding:5px 7px 5px 12px;font-size:13.5px}
