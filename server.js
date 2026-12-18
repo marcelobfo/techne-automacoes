@@ -176,7 +176,7 @@ function publicIntegrations(workspace) {
       instructions: it.ai.instructions || '', knowledge: it.ai.knowledge || '',
       knowledgeFiles: (Array.isArray(it.ai.knowledgeFiles) ? it.ai.knowledgeFiles : [])
         .map((f) => ({ name: f.name, size: f.size, text: f.text })),
-      hasApiKey: Boolean(it.ai.apiKey),
+      hasApiKey: Boolean(it.ai.apiKey || (db.settings && db.settings.creativeAi && db.settings.creativeAi.apiKey)),
       channels: { instagram: true, comments: false, whatsapp: false, messenger: false, ...(it.ai.channels || {}) },
       configured: Boolean(it.ai.enabled && it.ai.apiKey) },
     calendar: { link: it.calendar.link, configured: Boolean(it.calendar.link) },
