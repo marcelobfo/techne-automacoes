@@ -670,19 +670,25 @@ async function aiReply(workspace, userText, extraInstructions = '') {
   try {
     let text = '';
     if (provider === 'gemini') {
-      const model = ai.model || 'gemini-2.0-flash';
-      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': ai.apiKey },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: instructions }] },
-          contents: [{ role: 'user', parts: [{ text: user }] }],
-          generationConfig: { maxOutputTokens: 300, temperature: 0.7 },
-        }),
-        signal: AbortSignal.timeout(20000),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) { console.log(`[integracoes] IA gemini workspace=${workspace.slug}: HTTP ${res.status}`); return null; }
+      const models = [...new Set([ai.model, 'gemini-2.5-flash', 'gemini-2.0-flash'].filter(Boolean))];
+      let res = null; let data = {};
+      for (const model of models) {
+        res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': ai.apiKey },
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: instructions }] },
+            contents: [{ role: 'user', parts: [{ text: user }] }],
+            generationConfig: { maxOutputTokens: 300, temperature: 0.7 },
+          }),
+          signal: AbortSignal.timeout(20000),
+        });
+        data = await res.json().catch(() => ({}));
+        if (res.ok) break;
+        console.log(`[integracoes] IA gemini ${model} workspace=${workspace.slug}: HTTP ${res.status}`);
+        if (res.status !== 404) return null;
+      }
+      if (!res || !res.ok) return null;
       const parts = data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts;
       text = Array.isArray(parts) ? parts.map((p) => p.text || '').join('').trim() : '';
     } else if (provider === 'claude') {
@@ -3233,7 +3239,7 @@ async function handleApi(req, res, url) {
         it.ai.enabled = Boolean(body.ai.enabled);
         it.ai.provider = ['openai', 'gemini', 'claude'].includes(body.ai.provider) ? body.ai.provider : 'openai';
         it.ai.model = String(body.ai.model || '').trim().slice(0, 80) ||
-          ({ openai: 'gpt-4o-mini', gemini: 'gemini-2.0-flash', claude: 'claude-haiku-4-5-20251001' })[it.ai.provider];
+          ({ openai: 'gpt-4o-mini', gemini: 'gemini-2.5-flash', claude: 'claude-haiku-4-5-20251001' })[it.ai.provider];
         if (body.ai.channels && typeof body.ai.channels === 'object') {
           it.ai.channels = { instagram: Boolean(body.ai.channels.instagram),
             comments: Boolean(body.ai.channels.comments),
