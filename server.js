@@ -651,9 +651,64 @@ function resolveAi(workspace) {
   return ai;
 }
 
+
+/* ===== Uso e custos: tokens de IA, imagens e WhatsApp ===== */
+function usagePrices() {
+  if (!db.settings) db.settings = {};
+  if (!db.settings.usagePrices) db.settings.usagePrices = {
+    geminiInputPer1M: 0.30, geminiOutputPer1M: 2.50,
+    openaiInputPer1M: 0.15, openaiOutputPer1M: 0.60,
+    claudeInputPer1M: 1.00, claudeOutputPer1M: 5.00,
+    imageEach: 0.039, whatsappPerMessage: 0.035, usdBrl: 5.40,
+  };
+  return db.settings.usagePrices;
+}
+function recordUsage(workspace, kind, extra = {}) {
+  if (!Array.isArray(db.usage)) db.usage = [];
+  db.usage.unshift({ id: crypto.randomBytes(8).toString('hex'), workspaceId: workspace.id,
+    kind, provider: extra.provider || '', model: extra.model || '',
+    inputTokens: Number(extra.inputTokens) || 0, outputTokens: Number(extra.outputTokens) || 0,
+    totalTokens: Number(extra.totalTokens) || ((Number(extra.inputTokens) || 0) + (Number(extra.outputTokens) || 0)),
+    count: Number(extra.count) || 1, at: now() });
+  db.usage = db.usage.slice(0, 20000);
+  saveDb();
+}
+function monthKey(d) { return String(d || '').slice(0, 7); }
+function usageSummary(workspaceId, month) {
+  const m = month || monthKey(now());
+  const rows = (db.usage || []).filter((u) => u.workspaceId === workspaceId && monthKey(u.at) === m);
+  const sum = { month: m, aiCalls: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0,
+    images: 0, captions: 0, whatsappSent: 0, whatsappReceived: 0, costUsd: 0 };
+  const prices = usagePrices();
+  for (const u of rows) {
+    if (u.kind === 'ai_text' || u.kind === 'ai_caption') {
+      sum.aiCalls += 1; sum.inputTokens += u.inputTokens; sum.outputTokens += u.outputTokens;
+      sum.totalTokens += u.totalTokens;
+      if (u.kind === 'ai_caption') sum.captions += 1;
+      const inp = prices[(u.provider || 'gemini') + 'InputPer1M'] || 0;
+      const out = prices[(u.provider || 'gemini') + 'OutputPer1M'] || 0;
+      sum.costUsd += (u.inputTokens / 1e6) * inp + (u.outputTokens / 1e6) * out;
+    } else if (u.kind === 'ai_image') { sum.images += u.count; sum.costUsd += u.count * (prices.imageEach || 0); }
+    else if (u.kind === 'whatsapp_sent') { sum.whatsappSent += u.count; sum.costUsd += u.count * (prices.whatsappPerMessage || 0); }
+    else if (u.kind === 'whatsapp_received') { sum.whatsappReceived += u.count; }
+  }
+  sum.costUsd = Math.round(sum.costUsd * 10000) / 10000;
+  sum.costBrl = Math.round(sum.costUsd * (prices.usdBrl || 5.4) * 100) / 100;
+  return sum;
+}
+function usageLimitHit(workspace, kind) {
+  const limits = workspace.usageLimits || {};
+  const sum = usageSummary(workspace.id);
+  if (kind === 'tokens' && limits.monthlyTokens > 0 && sum.totalTokens >= limits.monthlyTokens) return true;
+  if (kind === 'images' && limits.monthlyImages > 0 && sum.images >= limits.monthlyImages) return true;
+  if (kind === 'whatsapp' && limits.monthlyWhatsapp > 0 && sum.whatsappSent >= limits.monthlyWhatsapp) return true;
+  return false;
+}
+
 async function aiReply(workspace, userText, extraInstructions = '') {
   const ai = resolveAi(workspace);
   if (!ai.enabled || !ai.apiKey) return null;
+  if (usageLimitHit(workspace, 'tokens')) { console.log('[uso] limite mensal de tokens atingido workspace=' + workspace.slug); return null; }
   const provider = ai.provider || 'openai';
   let instructions = (ai.instructions || '').trim() ||
     `Você é o atendimento automático da empresa ${workspace.name} no Instagram. ` +
@@ -689,6 +744,9 @@ async function aiReply(workspace, userText, extraInstructions = '') {
         if (res.status !== 404) return null;
       }
       if (!res || !res.ok) return null;
+      const um = data.usageMetadata || {};
+      recordUsage(workspace, 'ai_text', { provider: 'gemini', model: models[0],
+        inputTokens: um.promptTokenCount, outputTokens: um.candidatesTokenCount, totalTokens: um.totalTokenCount });
       const parts = data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts;
       text = Array.isArray(parts) ? parts.map((p) => p.text || '').join('').trim() : '';
     } else if (provider === 'claude') {
@@ -703,6 +761,8 @@ async function aiReply(workspace, userText, extraInstructions = '') {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) { console.log(`[integracoes] IA claude workspace=${workspace.slug}: HTTP ${res.status}`); return null; }
+      recordUsage(workspace, 'ai_text', { provider: 'claude', model: ai.model || 'claude-haiku-4-5-20251001',
+        inputTokens: data.usage && data.usage.input_tokens, outputTokens: data.usage && data.usage.output_tokens });
       text = Array.isArray(data.content)
         ? data.content.filter((b) => b.type === 'text').map((b) => b.text).join('').trim() : '';
     } else {
@@ -721,6 +781,9 @@ async function aiReply(workspace, userText, extraInstructions = '') {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) { console.log(`[integracoes] IA openai workspace=${workspace.slug}: HTTP ${res.status}`); return null; }
+      recordUsage(workspace, 'ai_text', { provider: 'openai', model: ai.model || 'gpt-4o-mini',
+        inputTokens: data.usage && data.usage.prompt_tokens, outputTokens: data.usage && data.usage.completion_tokens,
+        totalTokens: data.usage && data.usage.total_tokens });
       text = data.choices && data.choices[0] && data.choices[0].message &&
         String(data.choices[0].message.content || '').trim();
     }
@@ -732,7 +795,7 @@ async function aiReply(workspace, userText, extraInstructions = '') {
 }
 
 /* Envia texto pelo WhatsApp Cloud API do workspace. Retorna {ok} sem lançar. */
-async function sendWhatsAppFromNumber(number, to, message) {
+async function sendWhatsAppFromNumber(number, to, message, workspace) {
   const res = await fetch(`https://graph.facebook.com/${GRAPH_API_VERSION}/${encodeURIComponent(number.phoneNumberId)}/messages`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + number.token },
@@ -740,6 +803,7 @@ async function sendWhatsAppFromNumber(number, to, message) {
       text: { body: String(message).slice(0, 1000) } }),
     signal: AbortSignal.timeout(15000),
   });
+  if (res.ok && workspace) recordUsage(workspace, 'whatsapp_sent', { provider: 'whatsapp' });
   return res.ok;
 }
 function allWhatsAppNumbers(workspace) {
@@ -758,6 +822,7 @@ async function sendWhatsAppText(workspace, toDigits, message) {
   const wa = getIntegrations(workspace).whatsapp;
   const digits = String(toDigits || '').replace(/\D/g, '');
   if (!wa.phoneNumberId || !wa.token || !digits || !message) return { ok: false, skipped: true };
+  if (usageLimitHit(workspace, 'whatsapp')) return { ok: false, skipped: true, limit: true };
   const to = digits.length <= 11 ? '55' + digits : digits;
   try {
     const { ok, status } = await graphFetch(`/${encodeURIComponent(wa.phoneNumberId)}/messages`, {
@@ -765,6 +830,7 @@ async function sendWhatsAppText(workspace, toDigits, message) {
       body: { messaging_product: 'whatsapp', to, type: 'text', text: { body: String(message).slice(0, 1000) } },
     });
     console.log(`[integracoes] whatsapp workspace=${workspace.slug}: ${ok ? 'ok' : 'HTTP ' + status}`);
+    if (ok) recordUsage(workspace, 'whatsapp_sent', { provider: 'whatsapp' });
     return { ok };
   } catch (err) {
     console.log(`[integracoes] whatsapp workspace=${workspace.slug}: falha (${err.message})`);
@@ -1917,6 +1983,7 @@ function aiPostsAllowed(user, workspace) {
   return Boolean(plan && plan.aiPosts);
 }
 async function generateCreativeImage(workspace, prompt) {
+  if (usageLimitHit(workspace, 'images')) throw new Error('Limite mensal de imagens com IA atingido para este cliente. Fale com a Techne para ampliar.');
   const cfg = resolveCreativeKey(workspace);
   if (!cfg) throw new Error('Token de IA não configurado. O admin precisa cadastrar em Financeiro → Criativos com IA.');
   const fullPrompt = 'Crie um criativo quadrado para post de Instagram, profissional e chamativo, ' +
@@ -1932,6 +1999,7 @@ async function generateCreativeImage(workspace, prompt) {
     if (!res.ok || !data.data || !data.data[0] || !data.data[0].b64_json) {
       throw new Error('A OpenAI não gerou a imagem (HTTP ' + res.status + '). Confira o token/modelo.');
     }
+    recordUsage(workspace, 'ai_image', { provider: 'openai', model: cfg.model || 'gpt-image-1' });
     return Buffer.from(data.data[0].b64_json, 'base64');
   }
   if (cfg.provider === 'gemini') {
@@ -1950,6 +2018,9 @@ async function generateCreativeImage(workspace, prompt) {
     if (!res.ok || !img) {
       throw new Error('O Gemini não gerou a imagem (HTTP ' + res.status + '). Confira o token/modelo.');
     }
+    const um = data.usageMetadata || {};
+    recordUsage(workspace, 'ai_image', { provider: 'gemini', model,
+      inputTokens: um.promptTokenCount, outputTokens: um.candidatesTokenCount, totalTokens: um.totalTokenCount });
     return Buffer.from(img.inlineData.data, 'base64');
   }
   throw new Error('O Claude não gera imagens. Para criativos, use Gemini ou OpenAI no token do admin.');
@@ -1972,7 +2043,10 @@ async function generateCaption(workspace, prompt, dayIndex) {
           const data = await res.json().catch(() => ({}));
           const parts = data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts;
           const text = Array.isArray(parts) ? parts.map((p) => p.text || '').join('').trim() : '';
-          if (text) return text.slice(0, 2200);
+          if (text) { const um = data.usageMetadata || {};
+            recordUsage(workspace, 'ai_caption', { provider: 'gemini', model,
+              inputTokens: um.promptTokenCount, outputTokens: um.candidatesTokenCount, totalTokens: um.totalTokenCount });
+            return text.slice(0, 2200); }
           console.log('[criativo] legenda gemini ' + model + ': HTTP ' + res.status);
         } catch (err) { console.log('[criativo] legenda gemini ' + model + ': ' + err.message); }
       }
@@ -2029,12 +2103,13 @@ async function handleWhatsAppWebhook(payload) {
             if (number) { found = { ws, number }; break; }
           }
           if (!found) { console.log('[whatsapp] numero nao cadastrado: ' + phoneNumberId); continue; }
+          recordUsage(found.ws, 'whatsapp_received', { provider: 'whatsapp' });
           const ai = getIntegrations(found.ws).ai;
           if (!ai.enabled || !(ai.channels && ai.channels.whatsapp)) continue;
           const reply = await aiReply(found.ws, msg.text.body,
             'Você está respondendo no WhatsApp da empresa. Seja breve e acolhedor.');
           if (reply) {
-            const ok = await sendWhatsAppFromNumber(found.number, msg.from, reply);
+            const ok = await sendWhatsAppFromNumber(found.number, msg.from, reply, found.ws);
             console.log('[whatsapp] agente respondeu workspace=' + found.ws.slug + ': ' + (ok ? 'ok' : 'erro'));
           }
         }
@@ -2125,8 +2200,9 @@ async function sendBroadcast(bc) {
                 components: [{ type: 'body', parameters: [{ type: 'text', text: (contact.name || '').split(' ')[0] || 'cliente' }] }] } }),
             signal: AbortSignal.timeout(15000) });
           ok = res.ok;
+          if (ok) recordUsage(workspace, 'whatsapp_sent', { provider: 'whatsapp' });
         } else {
-          ok = await sendWhatsAppFromNumber(number, to, text);
+          ok = await sendWhatsAppFromNumber(number, to, text, workspace);
         }
       } else if (bc.channel === 'instagram') {
         if (!contact.instagramId || !workspace.instagram || !workspace.instagram.accessToken) {
@@ -2606,6 +2682,40 @@ async function handleApi(req, res, url) {
       saveDb();
       return sendJson(res, created.length ? 201 : 502, { ok: created.length > 0, created, errors,
         error: created.length ? undefined : errors[0] });
+    }
+    return sendJson(res, 404, { ok: false, error: 'Rota não encontrada.' });
+  }
+
+
+  if (resource === 'usage') {
+    if (req.method === 'GET' && !parts[2]) {
+      const month = String(url.searchParams.get('month') || monthKey(now())).slice(0, 7);
+      const list = user.role === 'admin' ? db.workspaces : [workspace];
+      return sendJson(res, 200, { month, prices: usagePrices(),
+        workspaces: list.map((w) => ({ id: w.id, name: w.name, limits: w.usageLimits || {},
+          summary: usageSummary(w.id, month) })) });
+    }
+    if (req.method === 'PUT' && !parts[2]) {
+      if (user.role !== 'admin') return sendJson(res, 403, { ok: false, error: 'Apenas o super admin.' });
+      const body = await readBody(req);
+      if (body.prices && typeof body.prices === 'object') {
+        const prices = usagePrices();
+        for (const k of Object.keys(prices)) {
+          if (body.prices[k] != null) prices[k] = Math.max(0, Number(body.prices[k]) || 0);
+        }
+      }
+      if (Array.isArray(body.limits)) {
+        for (const item of body.limits) {
+          const w = db.workspaces.find((x) => x.id === item.workspaceId);
+          if (!w) continue;
+          w.usageLimits = { monthlyTokens: Math.max(0, Number(item.monthlyTokens) || 0),
+            monthlyImages: Math.max(0, Number(item.monthlyImages) || 0),
+            monthlyWhatsapp: Math.max(0, Number(item.monthlyWhatsapp) || 0) };
+        }
+      }
+      audit(user, 'usage.config', 'Preços/limites de uso atualizados.', workspace.id);
+      saveDb();
+      return sendJson(res, 200, { ok: true });
     }
     return sendJson(res, 404, { ok: false, error: 'Rota não encontrada.' });
   }
@@ -4018,7 +4128,7 @@ var SECTIONS=[
   ['simulator','Simulador','◐'],['instagram','Instagram','⬢'],
   ['schedules','Agendamentos','▤'],['broadcasts','Disparos','➤'],['contacts','Contatos','☎'],
   ['integrations','Integrações','⇄',true],
-  ['clients','Clientes','♟',true],['billing','Financeiro','$',true],['audit','Auditoria','☰',true],
+  ['clients','Clientes','♟',true],['billing','Financeiro','$',true],['usage','Uso e custos','◔'],['audit','Auditoria','☰',true],
   ['subscription','Minha assinatura','$'],['settings','Minha conta','⚙']
 ];
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){
@@ -4183,6 +4293,7 @@ async function render(){
     else if(state.section==='integrations')await viewIntegrations(el);
     else if(state.section==='clients')await viewClients(el);
     else if(state.section==='billing')await viewBilling(el);
+    else if(state.section==='usage')await viewUsage(el);
     else if(state.section==='audit')await viewAudit(el);
     else if(state.section==='subscription')await viewSubscription(el);
     else if(state.section==='settings')viewSettings(el);
@@ -5484,6 +5595,71 @@ async function syncBilling(){
   try{var d=await api('/api/admin/billing/sync',{method:'POST',body:'{}'});
     toast('Sincronizado: '+d.updated+' fatura(s) conferida(s).');render()}
   catch(e){toast(e.message)}
+}
+
+
+function fmtNum(n){return Number(n||0).toLocaleString('pt-BR')}
+function fmtUsd(n){return 'US$ '+Number(n||0).toFixed(2).replace('.',',')}
+function fmtBrl(n){return 'R$ '+Number(n||0).toFixed(2).replace('.',',')}
+async function viewUsage(el){
+  var month=new URLSearchParams(location.search).get('month')||'';
+  var d=await api('/api/usage'+(month?'?month='+month:''));
+  var tot={totalTokens:0,images:0,whatsappSent:0,whatsappReceived:0,costUsd:0,costBrl:0,aiCalls:0};
+  d.workspaces.forEach(function(w){var s=w.summary;tot.totalTokens+=s.totalTokens;tot.images+=s.images;
+    tot.whatsappSent+=s.whatsappSent;tot.whatsappReceived+=s.whatsappReceived;tot.costUsd+=s.costUsd;
+    tot.costBrl+=s.costBrl;tot.aiCalls+=s.aiCalls});
+  var html='<h1>Uso e custos</h1><p class="muted">Consumo do mês '+esc(d.month)+' medido pela plataforma: tokens reais que o Gemini/OpenAI/Claude reportam a cada resposta, imagens geradas e mensagens de WhatsApp. Custo é estimativa pelos preços configurados abaixo (a fatura oficial é a do provedor/Meta).</p>'
+    +'<div class="grid">'
+    +metric(fmtNum(tot.totalTokens),'Tokens de IA no mês',fmtNum(tot.aiCalls)+' respostas do agente/legendas')
+    +metric(fmtNum(tot.images),'Imagens geradas com IA','')
+    +metric(fmtNum(tot.whatsappSent),'WhatsApp enviadas',fmtNum(tot.whatsappReceived)+' recebidas')
+    +metric(fmtBrl(tot.costBrl),'Custo estimado no mês',fmtUsd(tot.costUsd))
+    +'</div>';
+  html+='<div class="card"><h2>Por cliente</h2><div class="table-wrap"><table><thead><tr>'
+    +'<th>Cliente</th><th>Tokens (entrada/saída)</th><th>Imagens</th><th>WhatsApp env./rec.</th><th>Custo est.</th>'
+    +(isAdmin()?'<th>Limite tokens/mês</th><th>Limite imagens/mês</th><th>Limite WhatsApp/mês</th>':'')
+    +'</tr></thead><tbody>';
+  d.workspaces.forEach(function(w){var s=w.summary,l=w.limits||{};
+    html+='<tr><td><strong>'+esc(w.name)+'</strong></td>'
+      +'<td>'+fmtNum(s.totalTokens)+' <span class="muted">('+fmtNum(s.inputTokens)+' / '+fmtNum(s.outputTokens)+')</span></td>'
+      +'<td>'+fmtNum(s.images)+'</td><td>'+fmtNum(s.whatsappSent)+' / '+fmtNum(s.whatsappReceived)+'</td>'
+      +'<td>'+fmtBrl(s.costBrl)+'<br><span class="muted">'+fmtUsd(s.costUsd)+'</span></td>';
+    if(isAdmin()){
+      html+='<td><input data-limit="'+esc(w.id)+':monthlyTokens" type="number" min="0" value="'+(l.monthlyTokens||0)+'" style="width:110px"></td>'
+        +'<td><input data-limit="'+esc(w.id)+':monthlyImages" type="number" min="0" value="'+(l.monthlyImages||0)+'" style="width:90px"></td>'
+        +'<td><input data-limit="'+esc(w.id)+':monthlyWhatsapp" type="number" min="0" value="'+(l.monthlyWhatsapp||0)+'" style="width:100px"></td>';
+    }
+    html+='</tr>'});
+  html+='</tbody></table></div>'
+    +(isAdmin()?'<p class="muted">Limite 0 = sem limite. Ao atingir, o agente/imagens/WhatsApp daquele cliente param até o mês seguinte.</p>':'')
+    +'</div>';
+  if(isAdmin()){
+    var p=d.prices;
+    html+='<div class="card"><h2>Preços para estimativa (US$)</h2><div class="grid">'
+      +'<div><label>Gemini entrada / 1M tokens</label><input id="priceGeminiIn" type="number" step="0.01" value="'+p.geminiInputPer1M+'"></div>'
+      +'<div><label>Gemini saída / 1M tokens</label><input id="priceGeminiOut" type="number" step="0.01" value="'+p.geminiOutputPer1M+'"></div>'
+      +'<div><label>Imagem gerada (cada)</label><input id="priceImage" type="number" step="0.001" value="'+p.imageEach+'"></div>'
+      +'<div><label>WhatsApp enviada (cada)</label><input id="priceWa" type="number" step="0.001" value="'+p.whatsappPerMessage+'"></div>'
+      +'<div><label>Dólar (R$)</label><input id="priceUsdBrl" type="number" step="0.01" value="'+p.usdBrl+'"></div>'
+      +'</div><button class="btn" onclick="saveUsage()">Salvar preços e limites</button></div>';
+  }
+  el.innerHTML=html;
+}
+async function saveUsage(){
+  var limits={};
+  document.querySelectorAll('[data-limit]').forEach(function(inp){
+    var parts=inp.getAttribute('data-limit').split(':');
+    if(!limits[parts[0]])limits[parts[0]]={workspaceId:parts[0]};
+    limits[parts[0]][parts[1]]=Number(inp.value)||0;
+  });
+  await api('/api/usage',{method:'PUT',body:JSON.stringify({
+    prices:{geminiInputPer1M:Number(document.getElementById('priceGeminiIn').value)||0,
+      geminiOutputPer1M:Number(document.getElementById('priceGeminiOut').value)||0,
+      imageEach:Number(document.getElementById('priceImage').value)||0,
+      whatsappPerMessage:Number(document.getElementById('priceWa').value)||0,
+      usdBrl:Number(document.getElementById('priceUsdBrl').value)||0},
+    limits:Object.values(limits)})});
+  toast('Preços e limites salvos.');render();
 }
 
 async function viewSubscription(el){
