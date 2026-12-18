@@ -4733,15 +4733,15 @@ async function viewLeads(el){
   html+='<div style="display:flex;gap:14px;overflow-x:auto;padding:6px 2px 18px;align-items:flex-start">';
   LEAD_STAGES.forEach(function(st){
     var cards=d.leads.filter(function(l){return (l.stage||'novo')===st[0]});
-    html+='<div data-stage="'+st[0]+'" ondragover="event.preventDefault();this.style.outline=\'2px dashed '+st[2]+'\'" '
-      +'ondragleave="this.style.outline=\'\'" ondrop="dropLead(event,\''+st[0]+'\')" '
+    html+='<div data-stage="'+st[0]+'" ondragover="event.preventDefault();this.style.outline=\\'2px dashed '+st[2]+'\\'" '
+      +'ondragleave="this.style.outline=\\'\\'" ondrop="dropLead(event,\\''+st[0]+'\\')" '
       +'style="flex:0 0 270px;background:var(--surface-2,#eef1f5);border-radius:14px;padding:12px;min-height:220px">'
       +'<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">'
       +'<strong style="color:'+st[2]+'">'+st[1]+'</strong>'
       +'<span class="badge neutral">'+cards.length+'</span></div>';
     cards.forEach(function(l){
-      html+='<div draggable="true" ondragstart="event.dataTransfer.setData(\'text/plain\',\''+l.id+'\')" '
-        +'onclick="openLead(\''+l.id+'\')" '
+      html+='<div draggable="true" ondragstart="event.dataTransfer.setData(\\'text/plain\\',\\''+l.id+'\\')" '
+        +'onclick="openLead(\\''+l.id+'\\')" '
         +'style="background:var(--surface,#fff);border:1px solid var(--border,#e2e8f0);border-radius:12px;padding:12px;margin-bottom:10px;cursor:grab;box-shadow:0 1px 3px rgba(15,23,42,.08)">'
         +'<div style="font-weight:800;margin-bottom:4px">'+esc(l.nome||l.username||'Sem nome')+'</div>'
         +'<div style="font-size:12.5px;margin-bottom:6px"><span class="tag">'+esc(channelLabel(l.channel))+'</span></div>'
@@ -4783,7 +4783,7 @@ function openLead(id){
     +'<div><h2 style="margin:0 0 4px">'+esc(l.nome||l.username||'Lead')+'</h2>'
     +'<span class="tag">'+esc(channelLabel(l.channel))+'</span></div>'
     +'<button class="btn ghost small" onclick="closeLead()">✕ Fechar</button></div>'
-    +'<div style="margin:16px 0"><label>Etapa no funil</label><select id="leadStage" onchange="moveLead(\''+l.id+'\',this.value)">'
+    +'<div style="margin:16px 0"><label>Etapa no funil</label><select id="leadStage" onchange="moveLead(\\''+l.id+'\\',this.value)">'
     +LEAD_STAGES.map(function(st){return '<option value="'+st[0]+'"'+((l.stage||'novo')===st[0]?' selected':'')+'>'+st[1]+'</option>'}).join('')
     +'</select></div>'
     +'<table>'+rows.filter(function(r){return r[1]}).map(function(r){
@@ -4791,9 +4791,9 @@ function openLead(id){
     +'<label style="margin-top:14px">Anotações do comercial</label>'
     +'<textarea id="leadNotes" rows="3" placeholder="Ex.: pediu retorno na sexta, orçamento enviado...">'+esc(l.notes||'')+'</textarea>'
     +'<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">'
-    +'<button class="btn small" onclick="saveLeadNotes(\''+l.id+'\')">Salvar anotações</button>'
+    +'<button class="btn small" onclick="saveLeadNotes(\\''+l.id+'\\')">Salvar anotações</button>'
     +(l.whatsapp?'<button class="btn ghost small" data-lead-id="'+l.id+'" data-lead-name="'+esc(l.nome||'')+'" onclick="sendLeadWhatsapp(this,'+(state.waConfigured?'true':'false')+')">Enviar WhatsApp</button>':'')
-    +'<button class="btn danger small" onclick="deleteLead(\''+l.id+'\')">Excluir lead</button></div>'
+    +'<button class="btn danger small" onclick="deleteLead(\\''+l.id+'\\')">Excluir lead</button></div>'
     +(msgs.length?'<h3 style="margin:20px 0 8px">Histórico da conversa</h3><div style="display:flex;flex-direction:column;gap:8px;max-height:320px;overflow:auto">'
       +msgs.map(function(m){return '<div style="align-self:'+(m.from==='user'?'flex-start':'flex-end')
         +';max-width:85%;background:'+(m.from==='user'?'var(--surface-2,#eef1f5)':'#dcfce7')
