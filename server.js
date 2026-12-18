@@ -944,7 +944,7 @@ function upsertLead(conv) {
   if (!lead) {
     lead = {
       id: uid('lead'), workspaceId: conv.workspaceId, conversationId: conv.id,
-      username: conv.username || '', channel: conv.channel, createdAt: now(), tags: [],
+      username: conv.username || '', channel: conv.channel, createdAt: now(), tags: [], stage: 'novo', notes: '',
     };
     db.leads.unshift(lead);
   }
@@ -952,6 +952,9 @@ function upsertLead(conv) {
   lead.whatsapp = d.whatsapp || lead.whatsapp || '';
   lead.email = d.email || lead.email || '';
   lead.interesse = d.interesse || lead.interesse || '';
+  lead.data = { ...(lead.data || {}), ...d };
+  lead.channel = conv.channel || lead.channel;
+  if (!lead.stage) lead.stage = 'novo';
   lead.campaignId = conv.state.campaignId || lead.campaignId || '';
   lead.campaignName = campaign ? campaign.name : lead.campaignName || '';
   for (const tag of conv.state.tags || []) if (!lead.tags.includes(tag)) lead.tags.push(tag);
@@ -971,6 +974,16 @@ function upsertLead(conv) {
     }
   }
   return lead;
+}
+
+
+function captureLeadFromConversation(workspace, conv, lastText) {
+  if (!conv.state) conv.state = { campaignId: null, stepIndex: 0, awaiting: null, data: {}, tags: [] };
+  if (!conv.state.data) conv.state.data = {};
+  if (conv.channel === 'whatsapp' && conv.userId) conv.state.data.whatsapp = conv.state.data.whatsapp || conv.userId;
+  if (conv.username && !conv.state.data.nome) conv.state.data.nome = conv.username;
+  if (lastText && !conv.state.data.interesse) conv.state.data.interesse = String(lastText).slice(0, 200);
+  return upsertLead(conv);
 }
 
 async function runFlow(conv) {
@@ -2172,6 +2185,7 @@ async function handleWhatsAppWebhook(payload) {
           const contactName = (value.contacts && value.contacts[0] && value.contacts[0].profile && value.contacts[0].profile.name) || '';
           const conv = getOrCreateConversation(found.ws.id, { userId: msg.from, username: contactName, channel: 'whatsapp' });
           pushMessage(conv, 'user', msg.text.body);
+          captureLeadFromConversation(found.ws, conv, msg.text.body);
           const reply = await aiReply(found.ws, msg.text.body,
             'Você está respondendo no WhatsApp da empresa. Seja breve e acolhedor.', conv);
           if (reply) {
@@ -2200,6 +2214,7 @@ async function handleMessengerWebhook(payload) {
         if (!ws) continue;
         const conv = getOrCreateConversation(ws.id, { userId: senderId, username: '', channel: 'messenger' });
         pushMessage(conv, 'user', text);
+        captureLeadFromConversation(ws, conv, text);
         const reply = await aiReply(ws, text,
           'Você está respondendo no Messenger da empresa. Seja breve e acolhedor.', conv);
         if (reply) { pushMessage(conv, 'bot', reply); saveDb(); }
@@ -3098,7 +3113,26 @@ async function handleApi(req, res, url) {
   /* ---------- leads e conversas ---------- */
   if (resource === 'leads') {
     if (req.method === 'GET') {
-      return sendJson(res, 200, { leads: db.leads.filter((l) => l.workspaceId === workspace.id) });
+      const leads = db.leads.filter((l) => l.workspaceId === workspace.id).map((l) => {
+        const conv = db.conversations.find((c) => c.id === l.conversationId);
+        return { ...l, stage: l.stage || 'novo',
+          channel: l.channel || (conv && conv.channel) || '',
+          conversation: conv ? { channel: conv.channel, username: conv.username,
+            data: (conv.state && conv.state.data) || {},
+            messages: (conv.messages || []).slice(-30) } : null };
+      });
+      return sendJson(res, 200, { leads });
+    }
+    if (req.method === 'PUT' && parts[2]) {
+      const lead = db.leads.find((l) => l.id === parts[2]);
+      if (!inScope(lead, workspace)) return sendJson(res, 404, { ok: false, error: 'Lead não encontrado.' });
+      const body = await readBody(req);
+      const stages = ['novo', 'em_atendimento', 'qualificado', 'agendado', 'ganho', 'perdido'];
+      if (body.stage && stages.includes(body.stage)) lead.stage = body.stage;
+      if (body.notes != null) lead.notes = String(body.notes).slice(0, 2000);
+      lead.updatedAt = now();
+      saveDb();
+      return sendJson(res, 200, { ok: true, lead });
     }
     if (req.method === 'DELETE' && parts[2]) {
       const lead = db.leads.find((l) => l.id === parts[2]);
@@ -4677,26 +4711,106 @@ async function openConversation(id){
     +'</div>';
   document.getElementById('convDetail').scrollIntoView({behavior:'smooth'});
 }
+var LEAD_STAGES=[['novo','Novo','#0e7490'],['em_atendimento','Em atendimento','#7c3aed'],
+  ['qualificado','Qualificado','#b45309'],['agendado','Agendado','#15803d'],
+  ['ganho','Ganho','#166534'],['perdido','Perdido','#b91c1c']];
+function channelLabel(c){
+  return {whatsapp:'🟢 WhatsApp',instagram:'📷 Instagram',direct:'📷 Instagram direct',
+    comment:'📷 Comentário Instagram',messenger:'💬 Messenger Facebook',simulator:'🧪 Simulador'}[c]||('🌐 '+(c||'Site'));
+}
 async function viewLeads(el){
   var d=await api(scoped('/api/leads'));
+  state.leads=d.leads;
   var cap=await api(scoped('/api/capabilities')).catch(function(){return{capabilities:{whatsappConfigured:false}}});
-  var waConfigured=cap.capabilities.whatsappConfigured;
-  el.innerHTML='<h1>Leads <span class="grad">capturados</span></h1>'
-    +'<p class="subtitle">Contatos coletados pelos fluxos deste espaço, prontos para o comercial chamar.</p>'
-    +'<div class="card">'
-    +(d.leads.length
-      ? '<table><tr><th>Nome</th><th>Contato</th><th>Interesse</th><th>Tags</th><th>Campanha</th><th>Data</th><th></th></tr>'
-        +d.leads.map(function(l){
-          return '<tr><td><strong>'+esc(l.nome||l.username||'Sem nome')+'</strong></td>'
-            +'<td>'+esc(l.whatsapp||'')+(l.whatsapp&&l.email?'<br>':'')+esc(l.email||'')+'</td>'
-            +'<td>'+esc(l.interesse||'')+'</td>'
-            +'<td>'+(l.tags||[]).map(function(t){return '<span class="tag">'+esc(t)+'</span>'}).join('')+'</td>'
-            +'<td>'+esc(l.campaignName||'')+'</td><td class="muted">'+fmtDate(l.createdAt)+'</td>'
-            +'<td style="white-space:nowrap">'
-            +(l.whatsapp?'<button class="btn ghost small" data-lead-id="'+l.id+'" data-lead-name="'+esc(l.nome||'')+'" onclick="sendLeadWhatsapp(this,'+(waConfigured?'true':'false')+')">Enviar WhatsApp</button> ':'')
-            +'<button class="btn danger small" onclick="deleteLead(\\''+l.id+'\\')">Excluir</button></td></tr>'}).join('')+'</table>'
-      : '<div class="empty"><div class="big">◎</div><h2>Nenhum lead ainda</h2><p>Quando um fluxo coletar nome, WhatsApp ou e-mail, o lead aparece aqui.</p></div>')
-    +'</div>';
+  state.waConfigured=cap.capabilities.whatsappConfigured;
+  var html='<h1>Leads <span class="grad">capturados</span></h1>'
+    +'<p class="subtitle">Arraste os cards entre as colunas conforme o atendimento avança. Clique num card para ver tudo que o lead deixou e o histórico da conversa.</p>';
+  if(!d.leads.length){
+    html+='<div class="card"><div class="empty"><div class="big">◎</div><h2>Nenhum lead ainda</h2>'
+      +'<p>Quando alguém conversar no WhatsApp, Instagram ou Messenger, ou um fluxo coletar dados, o lead aparece aqui.</p></div></div>';
+    el.innerHTML=html;return;
+  }
+  html+='<div style="display:flex;gap:14px;overflow-x:auto;padding:6px 2px 18px;align-items:flex-start">';
+  LEAD_STAGES.forEach(function(st){
+    var cards=d.leads.filter(function(l){return (l.stage||'novo')===st[0]});
+    html+='<div data-stage="'+st[0]+'" ondragover="event.preventDefault();this.style.outline=\'2px dashed '+st[2]+'\'" '
+      +'ondragleave="this.style.outline=\'\'" ondrop="dropLead(event,\''+st[0]+'\')" '
+      +'style="flex:0 0 270px;background:var(--surface-2,#eef1f5);border-radius:14px;padding:12px;min-height:220px">'
+      +'<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">'
+      +'<strong style="color:'+st[2]+'">'+st[1]+'</strong>'
+      +'<span class="badge neutral">'+cards.length+'</span></div>';
+    cards.forEach(function(l){
+      html+='<div draggable="true" ondragstart="event.dataTransfer.setData(\'text/plain\',\''+l.id+'\')" '
+        +'onclick="openLead(\''+l.id+'\')" '
+        +'style="background:var(--surface,#fff);border:1px solid var(--border,#e2e8f0);border-radius:12px;padding:12px;margin-bottom:10px;cursor:grab;box-shadow:0 1px 3px rgba(15,23,42,.08)">'
+        +'<div style="font-weight:800;margin-bottom:4px">'+esc(l.nome||l.username||'Sem nome')+'</div>'
+        +'<div style="font-size:12.5px;margin-bottom:6px"><span class="tag">'+esc(channelLabel(l.channel))+'</span></div>'
+        +(l.interesse?'<div class="muted" style="font-size:13px;line-height:1.45">'+esc(String(l.interesse).slice(0,90))+'</div>':'')
+        +(l.whatsapp?'<div style="font-size:13px;margin-top:6px">📱 '+esc(l.whatsapp)+'</div>':'')
+        +(l.email?'<div style="font-size:13px">✉ '+esc(l.email)+'</div>':'')
+        +'<div style="margin-top:6px">'+(l.tags||[]).map(function(t){return '<span class="tag">'+esc(t)+'</span>'}).join('')+'</div>'
+        +'<div class="muted" style="font-size:11.5px;margin-top:8px">'+fmtDate(l.createdAt)+'</div>'
+        +'</div>';
+    });
+    if(!cards.length)html+='<div class="muted" style="font-size:13px;text-align:center;padding:18px 0">Solte cards aqui</div>';
+    html+='</div>';
+  });
+  html+='</div><div id="leadModal"></div>';
+  el.innerHTML=html;
+}
+async function dropLead(ev,stage){
+  ev.preventDefault();
+  var id=ev.dataTransfer.getData('text/plain');
+  if(!id)return;
+  try{await api(scoped('/api/leads/'+id),{method:'PUT',body:JSON.stringify({stage:stage})});
+    toast('Lead movido.');render();}catch(e){toast(e.message)}
+}
+function openLead(id){
+  var l=(state.leads||[]).find(function(x){return x.id===id});
+  if(!l)return;
+  var data=Object.assign({},(l.conversation&&l.conversation.data)||{},l.data||{});
+  var rows=[['Nome',l.nome],['Usuário',l.username],['Rede de origem',channelLabel(l.channel)],
+    ['WhatsApp',l.whatsapp],['E-mail',l.email],['Interesse',l.interesse],
+    ['Campanha',l.campaignName],['Tags',(l.tags||[]).join(', ')],
+    ['Chegou em',fmtDate(l.createdAt)],['Atualizado em',fmtDate(l.updatedAt)]];
+  Object.keys(data).forEach(function(k){
+    if(!rows.some(function(r){return r[0].toLowerCase()===k.toLowerCase()}))rows.push([k,data[k]]);
+  });
+  var msgs=(l.conversation&&l.conversation.messages)||[];
+  var html='<div onclick="if(event.target===this)closeLead()" style="position:fixed;inset:0;background:rgba(15,23,42,.55);z-index:60;display:flex;align-items:flex-start;justify-content:center;overflow:auto;padding:24px 12px">'
+    +'<div class="card" style="max-width:640px;width:100%;margin:0">'
+    +'<div style="display:flex;justify-content:space-between;align-items:start;gap:12px">'
+    +'<div><h2 style="margin:0 0 4px">'+esc(l.nome||l.username||'Lead')+'</h2>'
+    +'<span class="tag">'+esc(channelLabel(l.channel))+'</span></div>'
+    +'<button class="btn ghost small" onclick="closeLead()">✕ Fechar</button></div>'
+    +'<div style="margin:16px 0"><label>Etapa no funil</label><select id="leadStage" onchange="moveLead(\''+l.id+'\',this.value)">'
+    +LEAD_STAGES.map(function(st){return '<option value="'+st[0]+'"'+((l.stage||'novo')===st[0]?' selected':'')+'>'+st[1]+'</option>'}).join('')
+    +'</select></div>'
+    +'<table>'+rows.filter(function(r){return r[1]}).map(function(r){
+      return '<tr><th style="text-align:left;width:170px;vertical-align:top">'+esc(r[0])+'</th><td>'+esc(r[1])+'</td></tr>'}).join('')+'</table>'
+    +'<label style="margin-top:14px">Anotações do comercial</label>'
+    +'<textarea id="leadNotes" rows="3" placeholder="Ex.: pediu retorno na sexta, orçamento enviado...">'+esc(l.notes||'')+'</textarea>'
+    +'<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">'
+    +'<button class="btn small" onclick="saveLeadNotes(\''+l.id+'\')">Salvar anotações</button>'
+    +(l.whatsapp?'<button class="btn ghost small" data-lead-id="'+l.id+'" data-lead-name="'+esc(l.nome||'')+'" onclick="sendLeadWhatsapp(this,'+(state.waConfigured?'true':'false')+')">Enviar WhatsApp</button>':'')
+    +'<button class="btn danger small" onclick="deleteLead(\''+l.id+'\')">Excluir lead</button></div>'
+    +(msgs.length?'<h3 style="margin:20px 0 8px">Histórico da conversa</h3><div style="display:flex;flex-direction:column;gap:8px;max-height:320px;overflow:auto">'
+      +msgs.map(function(m){return '<div style="align-self:'+(m.from==='user'?'flex-start':'flex-end')
+        +';max-width:85%;background:'+(m.from==='user'?'var(--surface-2,#eef1f5)':'#dcfce7')
+        +';color:#14213d;border-radius:12px;padding:9px 12px;font-size:13.5px;line-height:1.45">'
+        +esc(m.text)+'<div style="font-size:11px;opacity:.65;margin-top:4px">'+fmtDate(m.at)+'</div></div>'}).join('')
+      +'</div>':'')
+    +'</div></div>';
+  document.getElementById('leadModal').innerHTML=html;
+}
+function closeLead(){var m=document.getElementById('leadModal');if(m)m.innerHTML=''}
+async function moveLead(id,stage){
+  try{await api(scoped('/api/leads/'+id),{method:'PUT',body:JSON.stringify({stage:stage})});
+    toast('Etapa atualizada.');closeLead();render();}catch(e){toast(e.message)}
+}
+async function saveLeadNotes(id){
+  try{await api(scoped('/api/leads/'+id),{method:'PUT',body:JSON.stringify({notes:document.getElementById('leadNotes').value})});
+    toast('Anotações salvas.');}catch(e){toast(e.message)}
 }
 async function deleteLead(id){if(confirm('Excluir este lead?')){await api(scoped('/api/leads/'+id),{method:'DELETE'});render()}}
 async function sendLeadWhatsapp(btn,configured){
@@ -5686,14 +5800,14 @@ async function viewUsage(el){
   d.workspaces.forEach(function(w){var s=w.summary;tot.totalTokens+=s.totalTokens;tot.images+=s.images;
     tot.whatsappSent+=s.whatsappSent;tot.whatsappReceived+=s.whatsappReceived;tot.costUsd+=s.costUsd;
     tot.costBrl+=s.costBrl;tot.aiCalls+=s.aiCalls});
-  var html='<h1>Uso e custos</h1><p class="muted">Consumo do mês '+esc(d.month)+' medido pela plataforma: tokens reais que o Gemini/OpenAI/Claude reportam a cada resposta, imagens geradas e mensagens de WhatsApp. Custo é estimativa pelos preços configurados abaixo (a fatura oficial é a do provedor/Meta).</p>'
-    +'<div class="grid">'
+  var html='<h1 style="margin-bottom:8px">Uso e custos</h1><p class="muted" style="line-height:1.65;margin:0 0 6px;max-width:860px">Consumo do mês '+esc(d.month)+' medido pela plataforma: tokens reais que o Gemini/OpenAI/Claude reportam a cada resposta, imagens geradas e mensagens de WhatsApp. Custo é estimativa pelos preços configurados abaixo (a fatura oficial é a do provedor/Meta).</p>'
+    +'<div class="grid" style="margin:18px 0 22px">'
     +metric(fmtNum(tot.totalTokens),'Tokens de IA no mês',fmtNum(tot.aiCalls)+' respostas do agente/legendas')
     +metric(fmtNum(tot.images),'Imagens geradas com IA','')
     +metric(fmtNum(tot.whatsappSent),'WhatsApp enviadas',fmtNum(tot.whatsappReceived)+' recebidas')
     +metric(fmtBrl(tot.costBrl),'Custo estimado no mês',fmtUsd(tot.costUsd))
     +'</div>';
-  html+='<div class="card"><h2>Por cliente</h2><div class="table-wrap"><table><thead><tr>'
+  html+='<div class="card" style="margin-top:6px;padding:22px"><h2 style="margin:0 0 16px">Por cliente</h2><div class="table-wrap"><table><thead><tr>'
     +'<th>Cliente</th><th>Tokens (entrada/saída)</th><th>Imagens</th><th>WhatsApp env./rec.</th><th>Custo est.</th>'
     +(isAdmin()?'<th>Limite tokens/mês</th><th>Limite imagens/mês</th><th>Limite WhatsApp/mês</th>':'')
     +'</tr></thead><tbody>';
@@ -5713,7 +5827,7 @@ async function viewUsage(el){
     +'</div>';
   if(isAdmin()){
     var p=d.prices;
-    html+='<div class="card"><h2>Preços para estimativa (US$)</h2><div class="grid">'
+    html+='<div class="card" style="margin-top:22px;padding:22px"><h2 style="margin:0 0 16px">Preços para estimativa (US$)</h2><div class="grid" style="margin-bottom:16px">'
       +'<div><label>Gemini entrada / 1M tokens</label><input id="priceGeminiIn" type="number" step="0.01" value="'+p.geminiInputPer1M+'"></div>'
       +'<div><label>Gemini saída / 1M tokens</label><input id="priceGeminiOut" type="number" step="0.01" value="'+p.geminiOutputPer1M+'"></div>'
       +'<div><label>Imagem gerada (cada)</label><input id="priceImage" type="number" step="0.001" value="'+p.imageEach+'"></div>'
