@@ -4421,7 +4421,7 @@ function renderChrome(){
   document.getElementById('crumb').textContent=isAdmin?'Painel do super admin (Techne)':'Sua conta';
   var cur=state.me.workspaces?state.me.workspaces.find(function(w){return w.id===state.workspaceId}):ws;
   function wsAvatar(w,size){var pic=w.instagram&&w.instagram.profilePictureUrl;
-    return pic?'<img src="'+esc(pic)+'" alt="" style="width:'+size+'px;height:'+size+'px;border-radius:50%;object-fit:cover;flex:none" onerror="this.outerHTML=\'<span class=&quot;avatar&quot; style=&quot;width:'+size+'px;height:'+size+'px&quot;>'+esc(initials(w.name))+'</span>\'">'
+    return pic?'<img src="'+esc(pic)+'" alt="" style="width:'+size+'px;height:'+size+'px;border-radius:50%;object-fit:cover;flex:none"">'
       :'<span class="avatar" style="width:'+size+'px;height:'+size+'px">'+esc(initials(w.name))+'</span>'}
   document.getElementById('workspacePicker').innerHTML=isAdmin
     ? '<div style="position:relative;margin-top:8px">'
