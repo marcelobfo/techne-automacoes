@@ -178,7 +178,7 @@ function publicIntegrations(workspace) {
         .map((f) => ({ name: f.name, size: f.size, text: f.text })),
       hasApiKey: Boolean(it.ai.apiKey || (db.settings && db.settings.creativeAi && db.settings.creativeAi.apiKey)),
       channels: { instagram: true, comments: false, whatsapp: false, messenger: false, ...(it.ai.channels || {}) },
-      configured: Boolean(it.ai.enabled && it.ai.apiKey) },
+      configured: Boolean(it.ai.enabled && (it.ai.apiKey || (db.settings && db.settings.creativeAi && db.settings.creativeAi.apiKey))) },
     calendar: { link: it.calendar.link, icalUrl: it.calendar.icalUrl || '', hasCalendlyToken: Boolean(it.calendar.calendlyToken), calendlyEventType: it.calendar.calendlyEventType || '', configured: Boolean(it.calendar.link || it.calendar.icalUrl || it.calendar.calendlyToken) },
     sheets: { url: it.sheets.url, configured: Boolean(it.sheets.url) },
     zapier: { url: it.zapier.url, configured: Boolean(it.zapier.url) },
@@ -2574,7 +2574,7 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { capabilities: {
       whatsappConfigured: Boolean(it.whatsapp.phoneNumberId && it.whatsapp.token),
       calendarConfigured: Boolean(it.calendar.link),
-      aiConfigured: Boolean(it.ai.enabled && it.ai.apiKey),
+      aiConfigured: Boolean(it.ai.enabled && (it.ai.apiKey || (db.settings && db.settings.creativeAi && db.settings.creativeAi.apiKey))),
     } });
   }
 
@@ -5457,16 +5457,6 @@ async function viewIntegrations(el){
     +'<div style="display:flex;gap:9px;flex-wrap:wrap;margin-top:10px">'
     +'<button class="btn" onclick="saveDest(\\'zapier\\')">Salvar</button>'
     +'<button class="btn ghost" onclick="testIntegration(\\'zapier\\')">Enviar teste</button></div></div>'
-
-    +'<div class="card"><div class="row"><div><h2>CRM e e-mail marketing</h2>'
-    +'<p class="muted" style="line-height:1.6;margin:0">RD Station, HubSpot, Pipedrive, Mailchimp e afins, sem digitar lead na mão.</p></div>'
-    +'<div style="flex:0 0 auto">'+intStatus(it.crm.configured)+'</div></div>'
-    +'<p class="muted" style="line-height:1.6">Como conectar: use a URL de webhook/entrada do seu CRM (ou a de um Zap/Make apontando para ele). Cada lead novo chega com nome, WhatsApp, e-mail, campanha e origem.</p>'
-    +'<label>Ferramenta</label><input id="crmProvider" value="'+esc(it.crm.provider||'')+'" placeholder="ex.: RD Station, HubSpot, Mailchimp">'
-    +'<label>URL de entrada do CRM</label><input id="crmUrl" value="'+esc(it.crm.url)+'" placeholder="https://...">'
-    +'<div style="display:flex;gap:9px;flex-wrap:wrap;margin-top:10px">'
-    +'<button class="btn" onclick="saveDest(\\'crm\\')">Salvar</button>'
-    +'<button class="btn ghost" onclick="testIntegration(\\'crm\\')">Enviar teste</button></div></div>'
 
     +'<div class="card"><div class="row"><div><h2>RD Station</h2>'
     +'<p class="muted" style="line-height:1.6;margin:0">Lead novo vira conversão na Base de Leads e pode disparar automações no RD.</p></div>'
