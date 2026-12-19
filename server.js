@@ -229,6 +229,7 @@ function seedDb() {
     campaigns: starterCampaigns(TECHNE_WORKSPACE_ID, 'Techne Digital'),
     leads: [],
     conversations: [],
+    events: [],
     schedules: [],
     media: [],
     audit: [],
@@ -285,6 +286,7 @@ async function initPostgres() {
   if (!Array.isArray(db.broadcasts)) db.broadcasts = [];
   if (!Array.isArray(db.products)) db.products = [];
   if (!Array.isArray(db.orders)) db.orders = [];
+  if (!Array.isArray(db.events)) db.events = [];
   if (!db.settings.social) db.settings.social = { googleClientId: '', googleClientSecret: '' };
   if (!db.settings.creativeAi) db.settings.creativeAi = { provider: 'gemini', apiKey: '', model: '', useAgentToken: true };
       ensureAdminUser();
@@ -331,6 +333,7 @@ function loadDb() {
   if (!Array.isArray(db.broadcasts)) db.broadcasts = [];
   if (!Array.isArray(db.products)) db.products = [];
   if (!Array.isArray(db.orders)) db.orders = [];
+  if (!Array.isArray(db.events)) db.events = [];
   if (!db.settings.social) db.settings.social = { googleClientId: '', googleClientSecret: '' };
   if (!db.settings.creativeAi) db.settings.creativeAi = { provider: 'gemini', apiKey: '', model: '', useAgentToken: true };
   ensureAdminUser();
@@ -445,6 +448,31 @@ function audit(user, action, detail, workspaceId) {
     action, detail: String(detail || '').slice(0, 300),
   });
   db.audit = db.audit.slice(0, 500);
+}
+
+/* Alertas em tempo real: eventos por workspace para o sino/cartões do painel. */
+const EVENT_CHANNEL_LABEL = { whatsapp: 'WhatsApp', instagram: 'Instagram', comment: 'Comentário no Instagram',
+  messenger: 'Messenger', direct: 'Instagram direct' };
+function recordEvent(workspaceId, type, title, detail, channel, ref = {}) {
+  if (!workspaceId || channel === 'simulador') return null;
+  if (!Array.isArray(db.events)) db.events = [];
+  const ev = {
+    id: uid('ev'), workspaceId, type,
+    title: String(title || '').slice(0, 120),
+    detail: String(detail || '').slice(0, 220),
+    channel: channel || '',
+    conversationId: ref.conversationId || '', leadId: ref.leadId || '', orderId: ref.orderId || '',
+    section: ref.section || 'inbox',
+    at: now(), readBy: [],
+  };
+  db.events.unshift(ev);
+  db.events = db.events.slice(0, 500);
+  return ev;
+}
+function publicEvent(ev, userId) {
+  return { id: ev.id, type: ev.type, title: ev.title, detail: ev.detail, channel: ev.channel,
+    conversationId: ev.conversationId || '', leadId: ev.leadId || '', orderId: ev.orderId || '',
+    section: ev.section || 'inbox', at: ev.at, read: (ev.readBy || []).includes(userId) };
 }
 
 function publicWorkspace(ws) {
@@ -865,6 +893,9 @@ async function createPixOrder(workspace, conv, product) {
   const qr = await workspaceAsaasFetch(workspace, `/payments/${encodeURIComponent(pay.data.id)}/pixQrCode`);
   order.pixPayload = (qr.data && qr.data.payload) || '';
   db.orders.unshift(order);
+  recordEvent(workspace.id, 'order_created', '🧾 Novo pedido aguardando Pix',
+    order.productName + ' — R$ ' + order.amount.toFixed(2).replace('.', ',') + ' (' + name + ')',
+    order.channel, { conversationId: order.conversationId, orderId: order.id, section: 'sales' });
   saveDb();
   return { ok: true, order };
 }
@@ -891,7 +922,15 @@ async function markOrderPaid(order, payment) {
   const conv = db.conversations.find((c) => c.id === order.conversationId);
   const lead = db.leads.find((l) => l.conversationId === order.conversationId && l.workspaceId === order.workspaceId);
   if (lead) { lead.stage = 'ganho'; lead.updatedAt = now(); }
+  const goalWasNew = Boolean(conv && !conv.goalReached);
   if (conv) conv.goalReached = conv.goalReached || now();
+  recordEvent(order.workspaceId, 'sale_paid', '💰 Venda Pix paga!',
+    order.productName + ' — R$ ' + Number(order.amount).toFixed(2).replace('.', ',') +
+    (order.customerName ? ' (' + order.customerName + ')' : ''),
+    order.channel, { conversationId: order.conversationId, orderId: order.id, section: 'sales' });
+  if (goalWasNew) recordEvent(order.workspaceId, 'goal', '🎯 Meta da IA atingida',
+    (conv.username || order.customerName || 'Cliente') + ' comprou pelo chat.', conv.channel,
+    { conversationId: conv.id, section: 'inbox' });
   audit(null, 'sales.paid', `Pedido pago: ${order.productName} R$ ${order.amount} em "${workspace ? workspace.name : '?'}".`, order.workspaceId);
   saveDb();
   if (workspace && conv && conv.channel !== 'simulador') {
@@ -1150,7 +1189,18 @@ function upsertLead(conv) {
   lead.campaignName = campaign ? campaign.name : lead.campaignName || '';
   for (const tag of conv.state.tags || []) if (!lead.tags.includes(tag)) lead.tags.push(tag);
   lead.updatedAt = now();
-  if ((lead.whatsapp || lead.email) && !conv.goalReached) conv.goalReached = now();
+  const goalNew = Boolean((lead.whatsapp || lead.email) && !conv.goalReached);
+  if (goalNew) conv.goalReached = now();
+  if (isNew && conv.channel !== 'simulador') {
+    recordEvent(conv.workspaceId, 'lead', '◎ Novo lead',
+      (lead.nome || lead.username || 'Sem nome') + (lead.interesse ? ' — ' + String(lead.interesse).slice(0, 90) : ''),
+      conv.channel, { conversationId: conv.id, leadId: lead.id, section: 'leads' });
+  }
+  if (goalNew && conv.channel !== 'simulador') {
+    recordEvent(conv.workspaceId, 'goal', '🎯 Meta da IA atingida',
+      (lead.nome || lead.username || 'Cliente') + ' deixou ' + (lead.whatsapp ? 'o WhatsApp' : 'o e-mail') + '.',
+      conv.channel, { conversationId: conv.id, leadId: lead.id, section: 'leads' });
+  }
   const after = JSON.stringify([lead.nome, lead.whatsapp, lead.email, lead.interesse, lead.tags]);
   if (isNew || after !== before) {
     const workspace = db.workspaces.find((w) => w.id === conv.workspaceId);
@@ -1339,6 +1389,13 @@ async function startCampaignIfMatches(workspace, conv, triggerType, text) {
 async function handleUserMessage(workspace, { userId, username, channel, triggerType, text }) {
   const conv = getOrCreateConversation(workspace.id, { userId, username, channel });
   pushMessage(conv, 'user', text);
+  if (channel !== 'simulador') {
+    recordEvent(workspace.id, triggerType === 'comment' ? 'comment' : 'message',
+      triggerType === 'comment' ? '💬 Novo comentário no Instagram' : '✉ Nova mensagem no Instagram',
+      (username ? '@' + username + ': ' : '') + String(text).slice(0, 140),
+      triggerType === 'comment' ? 'comment' : channel,
+      { conversationId: conv.id, section: 'inbox' });
+  }
   if (conv.humanTakeover) { saveDb(); return { conversation: conv, replies: [] }; }
   const off = channel === 'simulador' ? null : offHoursReply(workspace, conv);
   if (off) { pushMessage(conv, 'bot', off); saveDb(); return { conversation: conv, replies: [{ text: off, buttons: [] }] }; }
@@ -2252,6 +2309,7 @@ function upsertPaymentRecord(workspaceId, payment, event) {
   if (!Array.isArray(db.broadcasts)) db.broadcasts = [];
   if (!Array.isArray(db.products)) db.products = [];
   if (!Array.isArray(db.orders)) db.orders = [];
+  if (!Array.isArray(db.events)) db.events = [];
   if (!db.settings.social) db.settings.social = { googleClientId: '', googleClientSecret: '' };
   if (!db.settings.creativeAi) db.settings.creativeAi = { provider: 'gemini', apiKey: '', model: '', useAgentToken: true };
   let rec = db.payments.find((p) => p.id === payment.id);
@@ -2441,13 +2499,16 @@ async function handleWhatsAppWebhook(payload) {
           }
           if (!found) { console.log('[whatsapp] numero nao cadastrado: ' + phoneNumberId); continue; }
           recordUsage(found.ws, 'whatsapp_received', { provider: 'whatsapp' });
-          const ai = getIntegrations(found.ws).ai;
-          if (!ai.enabled || !(ai.channels && ai.channels.whatsapp)) continue;
           pruneConversations();
           const contactName = (value.contacts && value.contacts[0] && value.contacts[0].profile && value.contacts[0].profile.name) || '';
           const conv = getOrCreateConversation(found.ws.id, { userId: msg.from, username: contactName, channel: 'whatsapp' });
           pushMessage(conv, 'user', msg.text.body);
+          recordEvent(found.ws.id, 'message', '✉ Nova mensagem no WhatsApp',
+            (contactName ? contactName + ': ' : '') + String(msg.text.body).slice(0, 140),
+            'whatsapp', { conversationId: conv.id, section: 'inbox' });
           captureLeadFromConversation(found.ws, conv, msg.text.body);
+          const ai = getIntegrations(found.ws).ai;
+          if (!ai.enabled || !(ai.channels && ai.channels.whatsapp)) { saveDb(); continue; }
           if (conv.humanTakeover) { saveDb(); continue; }
           const offWa = offHoursReply(found.ws, conv);
           if (offWa) {
@@ -2484,6 +2545,8 @@ async function handleMessengerWebhook(payload) {
         if (!ws) continue;
         const conv = getOrCreateConversation(ws.id, { userId: senderId, username: '', channel: 'messenger' });
         pushMessage(conv, 'user', text);
+        recordEvent(ws.id, 'message', '✉ Nova mensagem no Messenger',
+          String(text).slice(0, 140), 'messenger', { conversationId: conv.id, section: 'inbox' });
         captureLeadFromConversation(ws, conv, text);
         if (conv.humanTakeover) { saveDb(); continue; }
         const offMs = offHoursReply(ws, conv);
@@ -2708,6 +2771,7 @@ async function handleApi(req, res, url) {
   if (!Array.isArray(db.broadcasts)) db.broadcasts = [];
   if (!Array.isArray(db.products)) db.products = [];
   if (!Array.isArray(db.orders)) db.orders = [];
+  if (!Array.isArray(db.events)) db.events = [];
   if (!db.settings.social) db.settings.social = { googleClientId: '', googleClientSecret: '' };
   if (!db.settings.creativeAi) db.settings.creativeAi = { provider: 'gemini', apiKey: '', model: '', useAgentToken: true };
       db.passwordResets = db.passwordResets.filter((r) => r.userId !== target.id);
@@ -2795,6 +2859,31 @@ async function handleApi(req, res, url) {
       }
     }
     return sendJson(res, 404, { ok: false, error: 'Rota não encontrada.' });
+  }
+
+  if (resource === 'events' && req.method === 'GET') {
+    if (!Array.isArray(db.events)) db.events = [];
+    const since = url.searchParams.get('since') || '';
+    const list = db.events.filter((e) => e.workspaceId === workspace.id && (!since || e.at > since));
+    return sendJson(res, 200, {
+      events: list.slice(0, 60).map((e) => publicEvent(e, user.id)),
+      unread: db.events.filter((e) => e.workspaceId === workspace.id && !(e.readBy || []).includes(user.id)).length,
+      serverTime: now(),
+    });
+  }
+  if (resource === 'events' && parts[2] === 'read' && req.method === 'POST') {
+    if (!Array.isArray(db.events)) db.events = [];
+    const body = await readBody(req);
+    const ids = Array.isArray(body.ids) ? body.ids : null; // null = todos do workspace
+    for (const e of db.events) {
+      if (e.workspaceId !== workspace.id) continue;
+      if (ids && !ids.includes(e.id)) continue;
+      if (!Array.isArray(e.readBy)) e.readBy = [];
+      if (!e.readBy.includes(user.id)) e.readBy.push(user.id);
+    }
+    saveDb();
+    return sendJson(res, 200, { ok: true,
+      unread: db.events.filter((e) => e.workspaceId === workspace.id && !(e.readBy || []).includes(user.id)).length });
   }
 
   if (resource === 'capabilities' && req.method === 'GET') {
@@ -2937,6 +3026,7 @@ async function handleApi(req, res, url) {
     if (!Array.isArray(db.broadcasts)) db.broadcasts = [];
   if (!Array.isArray(db.products)) db.products = [];
   if (!Array.isArray(db.orders)) db.orders = [];
+  if (!Array.isArray(db.events)) db.events = [];
     if (req.method === 'GET' && !parts[2]) {
       const contacts = (db.contacts || []).filter((c) => c.workspaceId === workspace.id);
       return sendJson(res, 200, {
@@ -3536,7 +3626,13 @@ async function handleApi(req, res, url) {
     const conv = db.conversations.find((c) => c.id === parts[2]);
     if (!inScope(conv, workspace)) return sendJson(res, 404, { ok: false, error: 'Conversa não encontrada.' });
     const body = await readBody(req);
-    if (body.humanTakeover != null) conv.humanTakeover = Boolean(body.humanTakeover);
+    if (body.humanTakeover != null && Boolean(body.humanTakeover) !== Boolean(conv.humanTakeover)) {
+      conv.humanTakeover = Boolean(body.humanTakeover);
+      recordEvent(workspace.id, conv.humanTakeover ? 'takeover' : 'handback',
+        conv.humanTakeover ? '🙋 Conversa assumida por humano' : '🤖 Conversa devolvida à automação',
+        (conv.username ? '@' + conv.username : 'Conversa') + ' · ' + (EVENT_CHANNEL_LABEL[conv.channel] || conv.channel),
+        conv.channel, { conversationId: conv.id, section: 'inbox' });
+    }
     audit(user, 'conversation.takeover',
       `Conversa ${conv.humanTakeover ? 'assumida por humano' : 'devolvida à automação'} em "${workspace.name}".`, workspace.id);
     saveDb();
@@ -4193,6 +4289,39 @@ const PAGE = `<!doctype html>
     color:#fff;font-weight:700;border-radius:12px;padding:13px 17px;box-shadow:0 10px 30px rgba(16,24,40,.25);
     opacity:0;transform:translateY(10px);pointer-events:none;transition:all .25s ease;max-width:min(420px,90vw)}
   #toast.show{opacity:1;transform:none}
+  .bell-wrap{position:relative;flex:none}
+  .bell-btn{position:relative;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.2);color:#fff;
+    border-radius:999px;width:42px;height:42px;font-size:18px;cursor:pointer;display:grid;place-items:center}
+  .bell-btn:hover{background:rgba(255,255,255,.16)}
+  .bell-badge{position:absolute;top:-5px;right:-5px;background:#dc2626;color:#fff;font-size:11px;font-weight:800;
+    min-width:20px;height:20px;border-radius:999px;display:grid;place-items:center;padding:0 5px;border:2px solid #14213d}
+  .bell-panel{display:none;position:absolute;top:calc(100% + 10px);right:0;width:min(380px,92vw);z-index:120;
+    background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:14px;
+    box-shadow:0 22px 50px rgba(0,0,0,.35);overflow:hidden}
+  .bell-panel.open{display:block}
+  .bell-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:13px 15px;
+    border-bottom:1px solid var(--line);font-weight:850;color:var(--ink)}
+  .bell-list{max-height:380px;overflow-y:auto}
+  .bell-item{display:block;width:100%;text-align:left;background:transparent;border:0;border-bottom:1px solid var(--line);
+    padding:11px 15px;cursor:pointer;color:var(--text)}
+  .bell-item:hover{background:rgba(14,116,144,.07)}
+  .bell-item.unread{background:rgba(14,116,144,.10)}
+  .bell-item b{display:block;font-size:13.5px;color:var(--ink)}
+  .bell-item span{display:block;font-size:12.5px;color:var(--muted);margin-top:2px;line-height:1.45;word-break:break-word}
+  .bell-foot{padding:11px 15px;border-top:1px solid var(--line);display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+  .bell-foot label{font-size:12.5px;color:var(--muted);display:flex;gap:5px;align-items:center;cursor:pointer}
+  #alertStack{position:fixed;right:18px;bottom:18px;z-index:130;display:flex;flex-direction:column;gap:10px;
+    width:min(360px,calc(100vw - 32px))}
+  .alert-card{background:var(--panel);color:var(--text);border:1px solid var(--line);border-left:5px solid var(--accent);
+    border-radius:14px;padding:14px 15px;box-shadow:0 18px 44px rgba(0,0,0,.30);animation:alertIn .25s ease}
+  .alert-card.important{border-left-color:#dc2626}
+  @keyframes alertIn{from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:none}}
+  .alert-card b{display:block;font-size:14.5px;color:var(--ink);padding-right:22px}
+  .alert-card p{margin:5px 0 0;font-size:13px;color:var(--muted);line-height:1.5;word-break:break-word}
+  .alert-card .alert-actions{display:flex;gap:8px;margin-top:11px}
+  .alert-close{float:right;background:transparent;border:0;color:var(--muted);font-size:16px;cursor:pointer;
+    padding:2px 4px;line-height:1}
+  .alert-close:hover{color:var(--ink)}
 
   .chart{display:flex;align-items:flex-end;gap:10px;height:160px;padding-top:14px}
   .bar-wrap{flex:1;display:flex;flex-direction:column;align-items:center;gap:8px;height:100%;justify-content:flex-end;min-width:0}
@@ -4627,18 +4756,25 @@ const PAGE = `<!doctype html>
         <div class="crumb" id="crumb">Techne Automações</div>
         <div id="workspacePicker"></div>
       </div>
-      <div class="user-chip" id="userChip"></div>
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <div class="bell-wrap">
+          <button class="bell-btn" id="bellBtn" onclick="toggleBell()" title="Alertas em tempo real" aria-label="Alertas">🔔<span class="bell-badge hidden" id="bellBadge">0</span></button>
+          <div class="bell-panel" id="bellPanel"></div>
+        </div>
+        <div class="user-chip" id="userChip"></div>
+      </div>
     </div>
     <div id="banner"></div>
     <main id="app">Carregando…</main>
   </div>
 </div>
 <div id="toast"></div>
+<div id="alertStack"></div>
 
 <script>
 var state={section:'dashboard',me:null,workspaceId:null,campaigns:[],editing:null,editingSchedule:null,schedules:[],
   simSession:null,simChannel:'direct',simMessages:[],clients:[],previewId:null,igUsername:'',
-  uploadingMedia:false};
+  uploadingMedia:false,events:[],unreadEvents:0,eventsSince:null,eventsTimer:null,alertCards:[]};
 var SECTIONS=[
   ['dashboard','Dashboard','▦'],['campaigns','Campanhas e fluxos','⚡'],
   ['inbox','Caixa de entrada','✉'],['leads','Leads','◎'],['sales','Vendas','🛒'],
@@ -4722,6 +4858,7 @@ async function boot(){
   if(ig)history.replaceState(null,'','/');
   renderChrome();
   render();
+  startEventPolling();
 }
 function openLogin(){
   document.getElementById('loginModal').classList.add('open');
@@ -4768,6 +4905,149 @@ function toggleTheme(){
   try{localStorage.setItem('techne-theme',dark?'dark':'light')}catch(e){}
 }
 applyTheme();
+
+/* ===== Alertas em tempo real: sino, cartões persistentes, som e notificação ===== */
+function alertPref(k,def){try{var v=localStorage.getItem('techne-alert-'+k);return v===null?def:v==='1'}catch(e){return def}}
+function setAlertPref(k,on){try{localStorage.setItem('techne-alert-'+k,on?'1':'0')}catch(e){}}
+function eventIcon(t){return {message:'✉',comment:'💬',lead:'◎',goal:'🎯',sale_paid:'💰',order_created:'🧾',takeover:'🙋',handback:'🤖'}[t]||'🔔'}
+function isImportantEvent(ev){return ev.type==='lead'||ev.type==='sale_paid'||ev.type==='goal'||ev.type==='message'||ev.type==='comment'}
+function startEventPolling(){
+  if(state.eventsTimer)return;
+  pollEvents(true);
+  state.eventsTimer=setInterval(function(){pollEvents(false)},15000);
+}
+async function pollEvents(first){
+  if(!state.me)return;
+  try{
+    var path='/api/events'+(state.eventsSince?'?since='+encodeURIComponent(state.eventsSince):'');
+    var d=await api(scoped(path));
+    var fresh=(d.events||[]).filter(function(ev){return !state.events.some(function(x){return x.id===ev.id})});
+    if(first||!state.eventsSince){
+      state.events=d.events||[];
+    }else if(fresh.length){
+      state.events=fresh.concat(state.events).slice(0,60);
+      fresh.slice().reverse().forEach(function(ev){announceEvent(ev)});
+    }
+    state.unreadEvents=d.unread||0;
+    if(d.serverTime)state.eventsSince=d.serverTime;
+    renderBell();
+  }catch(e){/* silencioso: tenta de novo no próximo ciclo */}
+}
+function announceEvent(ev){
+  showAlertCard(ev);
+  if(alertPref('sound',true))playAlertSound(isImportantEvent(ev));
+  if(alertPref('notify',true)&&document.hidden&&('Notification' in window)&&Notification.permission==='granted'){
+    try{var n=new Notification(ev.title,{body:ev.detail||'',tag:ev.id});
+      n.onclick=function(){window.focus();openEvent(ev.id)};}catch(e){}
+  }
+}
+function playAlertSound(important){
+  try{
+    var Ctx=window.AudioContext||window.webkitAudioContext;if(!Ctx)return;
+    var ctx=playAlertSound.ctx||(playAlertSound.ctx=new Ctx());
+    if(ctx.state==='suspended')ctx.resume();
+    var notes=important?[880,1174.66]:[784];
+    notes.forEach(function(freq,i){
+      var o=ctx.createOscillator(),g=ctx.createGain(),t=ctx.currentTime+i*0.16;
+      o.type='sine';o.frequency.value=freq;
+      g.gain.setValueAtTime(0.0001,t);
+      g.gain.exponentialRampToValueAtTime(0.12,t+0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001,t+0.35);
+      o.connect(g);g.connect(ctx.destination);o.start(t);o.stop(t+0.4);
+    });
+  }catch(e){}
+}
+function showAlertCard(ev){
+  var stack=document.getElementById('alertStack');if(!stack)return;
+  state.alertCards=state.alertCards.filter(function(id){return document.getElementById('alert-'+id)});
+  while(state.alertCards.length>=3){
+    var old=state.alertCards.shift();var el=document.getElementById('alert-'+old);if(el)el.remove();
+  }
+  var card=document.createElement('div');
+  card.className='alert-card'+(isImportantEvent(ev)?' important':'');
+  card.id='alert-'+ev.id;
+  var openLabel=ev.section==='leads'?'Abrir lead':(ev.section==='sales'?'Abrir vendas':'Abrir conversa');
+  card.innerHTML='<button class="alert-close" title="Fechar" onclick="dismissAlertCard(\\''+ev.id+'\\')">✕</button>'
+    +'<b>'+esc(ev.title)+'</b>'
+    +(ev.detail?'<p>'+esc(ev.detail)+'</p>':'')
+    +'<p style="font-size:11.5px">'+esc(channelLabel(ev.channel))+' · '+fmtDate(ev.at)+'</p>'
+    +'<div class="alert-actions"><button class="btn small" onclick="openEvent(\\''+ev.id+'\\')">'+openLabel+'</button>'
+    +'<button class="btn ghost small" onclick="dismissAlertCard(\\''+ev.id+'\\')">Depois</button></div>';
+  stack.appendChild(card);
+  state.alertCards.push(ev.id);
+}
+function dismissAlertCard(id){
+  var el=document.getElementById('alert-'+id);if(el)el.remove();
+  state.alertCards=state.alertCards.filter(function(x){return x!==id});
+}
+async function markEventsRead(ids){
+  try{
+    var d=await api(scoped('/api/events/read'),{method:'POST',body:JSON.stringify(ids?{ids:ids}:{})});
+    state.unreadEvents=d.unread||0;
+    state.events.forEach(function(ev){if(!ids||ids.indexOf(ev.id)>=0)ev.read=true});
+    renderBell();
+  }catch(e){}
+}
+function openEvent(id){
+  var ev=state.events.find(function(x){return x.id===id});
+  dismissAlertCard(id);
+  var panel=document.getElementById('bellPanel');if(panel)panel.classList.remove('open');
+  markEventsRead([id]);
+  if(!ev)return;
+  go(ev.section||'inbox');
+  if(ev.section==='inbox'&&ev.conversationId){
+    setTimeout(function(){openConversation(ev.conversationId).catch(function(){})},450);
+  }else if(ev.section==='leads'&&ev.leadId){
+    setTimeout(function(){try{openLead(ev.leadId)}catch(e){}},650);
+  }
+}
+function toggleBell(){
+  var panel=document.getElementById('bellPanel');
+  var open=!panel.classList.contains('open');
+  panel.classList.toggle('open',open);
+  if(open){renderBellPanel();pollEvents(false)}
+}
+document.addEventListener('click',function(e){
+  var panel=document.getElementById('bellPanel');
+  if(panel&&panel.classList.contains('open')&&!e.target.closest('.bell-wrap'))panel.classList.remove('open');
+});
+function renderBell(){
+  var badge=document.getElementById('bellBadge');if(!badge)return;
+  badge.textContent=state.unreadEvents>99?'99+':String(state.unreadEvents);
+  badge.classList.toggle('hidden',!state.unreadEvents);
+  var panel=document.getElementById('bellPanel');
+  if(panel&&panel.classList.contains('open'))renderBellPanel();
+}
+function renderBellPanel(){
+  var panel=document.getElementById('bellPanel');if(!panel)return;
+  var notifState=('Notification' in window)?Notification.permission:'unsupported';
+  panel.innerHTML='<div class="bell-head"><span>🔔 Alertas</span>'
+    +(state.unreadEvents?'<button class="btn ghost small" onclick="markEventsRead(null)">Marcar todos como lidos</button>':'')
+    +'</div><div class="bell-list">'
+    +(state.events.length?state.events.map(function(ev){
+        return '<button class="bell-item'+(ev.read?'':' unread')+'" onclick="openEvent(\\''+ev.id+'\\')">'
+          +'<b>'+esc(ev.title)+'</b>'
+          +(ev.detail?'<span>'+esc(ev.detail)+'</span>':'')
+          +'<span>'+esc(channelLabel(ev.channel))+' · '+fmtDate(ev.at)+'</span></button>';
+      }).join('')
+      :'<div style="padding:20px 15px;color:var(--muted);font-size:13.5px">Nenhum alerta ainda. Quando chegar mensagem, lead novo ou venda, aparece aqui na hora.</div>')
+    +'</div><div class="bell-foot">'
+    +'<label><input type="checkbox" '+(alertPref('sound',true)?'checked':'')+' onchange="setAlertPref(\\'sound\\',this.checked)"> Som</label>'
+    +'<label><input type="checkbox" '+(alertPref('notify',true)?'checked':'')+' onchange="setAlertPref(\\'notify\\',this.checked)"> Notificação do navegador</label>'
+    +(notifState==='default'?'<button class="btn small" onclick="enableBrowserNotifications()">Ativar notificações</button>'
+      :notifState==='denied'?'<span style="font-size:12px;color:var(--muted)">Notificações bloqueadas no navegador</span>'
+      :notifState==='granted'?'<span style="font-size:12px;color:var(--ok)">Notificações ativas ✓</span>':'')
+    +'</div>';
+}
+async function enableBrowserNotifications(){
+  if(!('Notification' in window)){toast('Este navegador não suporta notificações.');return}
+  try{
+    var perm=await Notification.requestPermission();
+    if(perm==='granted'){setAlertPref('notify',true);toast('Notificações ativadas. Você será avisado mesmo com a aba em segundo plano.');}
+    else toast('Permissão não concedida. Você pode liberar nas configurações do navegador.');
+  }catch(e){toast('Não foi possível ativar as notificações.')}
+  renderBellPanel();
+}
 function renderChrome(){
   var isAdmin=state.me.user.role==='admin';
   document.getElementById('nav').innerHTML=SECTIONS
@@ -4805,7 +5085,7 @@ function renderChrome(){
     +'<button class="btn ghost small" onclick="toggleTheme()" title="Modo escuro/claro">◐</button>'
     +'<button class="btn ghost small" onclick="logout()">Sair</button>';
 }
-function switchWorkspace(id){state.workspaceId=id;state.editing=null;state.editingSchedule=null;state.previewId=null;state.simSession=null;state.simMessages=[];render()}
+function switchWorkspace(id){state.workspaceId=id;state.events=[];state.unreadEvents=0;state.eventsSince=null;state.alertCards.slice().forEach(dismissAlertCard);pollEvents(true);state.editing=null;state.editingSchedule=null;state.previewId=null;state.simSession=null;state.simMessages=[];render()}
 function toggleMenu(open){document.body.classList.toggle('menu-open',open===undefined?!document.body.classList.contains('menu-open'):open)}
 function go(section){toggleMenu(false);state.section=section;state.editing=null;state.editingSchedule=null;state.previewId=null;render()}
 async function render(){
