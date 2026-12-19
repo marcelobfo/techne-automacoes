@@ -5806,6 +5806,7 @@ function asaasCard(it){
     +'<label>Token do webhook (opcional, recomendado)</label><input id="asaasWhToken" type="password" autocomplete="off" placeholder="'
     +(a.hasWebhookToken?'Token configurado — vazio mantém':'Crie um token e use o mesmo no Asaas')+'">'
     +'<p class="muted" style="line-height:1.6">No Asaas, em <strong>Integrações → Webhooks</strong>, cadastre esta URL (eventos de pagamento) com o mesmo token:<br><code>'+esc(a.webhookUrl||'')+'</code></p>'
+    +'<p style="margin:12px 0"><a class="btn ghost small" style="text-decoration:none" target="_blank" rel="noopener" href="https://www.asaas.com/r/4806ce7a-01f0-4095-a72d-fbe8b633810b">Ainda não tem conta no Asaas? Abra com bônus de R$ 50 ↗</a></p>'
     +'<div style="display:flex;gap:9px;flex-wrap:wrap"><button class="btn" onclick="saveAsaas()">Salvar</button>'
     +'<button class="btn ghost" onclick="testAsaas()">Testar conexão</button></div></div>';
 }
