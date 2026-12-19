@@ -3752,8 +3752,7 @@ const PAGE = `<!doctype html>
     background:var(--ink);color:#fff;border:0;border-radius:999px;padding:10px 18px;font-weight:850;cursor:pointer;
     box-shadow:0 8px 24px rgba(0,0,0,.35)}
   .sidebar{position:sticky;top:0;height:100vh;padding:22px 14px;display:flex;flex-direction:column;gap:2px;
-    overflow-y:auto;overflow-x:hidden;scrollbar-width:thin}
-    background:var(--ink);color:#dbe4f0}
+    overflow-y:auto;overflow-x:hidden;scrollbar-width:thin;background:#14213d;color:#dbe4f0}
   .brand{padding:2px 10px 22px}
   .brand .logo{font-weight:800;letter-spacing:.08em;font-size:16px;line-height:1.25;color:#fff}
   .brand .logo span{color:#67e8f9}
@@ -3765,7 +3764,11 @@ const PAGE = `<!doctype html>
   .nav-item .ico{width:18px;text-align:center;font-size:15px;flex:none}
   .side-foot{margin-top:auto;padding:14px 10px 0;border-top:1px solid rgba(255,255,255,.14);color:#8fa3bd;font-size:12px;line-height:1.6}
   .main{padding:26px 32px 64px;max-width:1180px;width:100%;margin:0 auto;min-width:0}
-  .topbar{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;margin-bottom:10px}
+  .topbar{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;margin:-26px -32px 22px;
+    background:#14213d;color:#e6edf7;padding:16px 32px;border-bottom:3px solid var(--accent)}
+  .topbar .crumb{color:#9fb3cc}
+  .topbar .user-chip{background:rgba(255,255,255,.08);border-color:rgba(255,255,255,.18);color:#fff;box-shadow:none}
+  .topbar select{background:#1d2c4a;color:#fff;border-color:rgba(255,255,255,.25)}
   .crumb{color:var(--muted);font-weight:700;letter-spacing:.12em;font-size:11px;text-transform:uppercase}
   .user-chip{display:flex;align-items:center;gap:11px;background:var(--panel);border:1px solid var(--line);
     border-radius:999px;padding:6px 8px 6px 14px;box-shadow:var(--shadow)}
@@ -4078,7 +4081,7 @@ const PAGE = `<!doctype html>
     .collapse-btn{display:none}
     #nav .nav-item{min-height:48px}
     .main{padding:18px 16px 40px}
-    .topbar{gap:10px}
+    .topbar{gap:10px;margin:-18px -16px 18px;padding:14px 16px}
     .user-chip{padding:5px 7px 5px 12px;font-size:13.5px}
     .grid{grid-template-columns:1fr 1fr;gap:11px}
     .card{padding:16px}
