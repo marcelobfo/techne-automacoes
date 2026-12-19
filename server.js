@@ -3880,7 +3880,7 @@ const PAGE = `<!doctype html>
   /* home escura total */
   #login{display:block;background:#0b1220;overflow-y:auto}
   .login-hero{max-width:1180px;margin:0 auto;padding:26px 28px 70px;background:transparent;min-height:100%}
-  .topbar{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:6px 0 34px;flex-wrap:wrap}
+  .main .topbar{padding:18px 40px 18px 56px}
   .topbar-actions{display:flex;gap:10px;flex-wrap:wrap}
   .btn-cta{background:#0e7490;color:#fff;border:0;border-radius:11px;padding:13px 22px;font-weight:850;cursor:pointer;font-size:15px}
   .btn-cta:hover{background:#155e75}
