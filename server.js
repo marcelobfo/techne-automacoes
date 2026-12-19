@@ -121,7 +121,7 @@ function emptyIntegrations() {
     webhook: { url: '', events: ['lead.criado', 'conversa.iniciada'] },
     whatsapp: { phoneNumberId: '', token: '', wabaId: '' },
     whatsappNumbers: [],
-    ai: { enabled: false, provider: 'openai', apiKey: '', model: 'gpt-4o-mini', instructions: '', goal: '', knowledge: '', knowledgeFiles: [],
+    ai: { enabled: false, provider: 'openai', apiKey: '', model: '', instructions: '', goal: '', knowledge: '', knowledgeFiles: [],
       channels: { instagram: true, comments: false, whatsapp: false, messenger: false } },
     calendar: { link: '', icalUrl: '', calendlyToken: '', calendlyEventType: '' },
     sheets: { url: '' },
@@ -139,6 +139,22 @@ function emptyIntegrations() {
       leadlovers: { token: '', machineCode: '', sequenceCode: '' },
     },
   };
+}
+/* Modelo do agente: '' = automático (recomendado). gemini-2.0-* foi aposentado
+ * pela Google (404) e o uso real caía no fallback 2.5 — normaliza para automático. */
+const AI_DEFAULT_MODEL = { openai: 'gpt-4o-mini', gemini: 'gemini-2.5-flash', claude: 'claude-haiku-4-5-20251001' };
+const AI_FALLBACK_MODELS = {
+  openai: ['gpt-4o-mini', 'gpt-4o', 'gpt-4.1-mini', 'gpt-4.1'],
+  gemini: ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.5-pro'],
+  claude: ['claude-haiku-4-5-20251001', 'claude-sonnet-4-5', 'claude-opus-4-5'],
+};
+function normalizeAiModel(provider, model) {
+  const m = String(model || '').trim().slice(0, 80);
+  if (provider === 'gemini' && /^gemini-2\.0/.test(m)) return '';
+  return m;
+}
+function effectiveAiModel(provider, model) {
+  return normalizeAiModel(provider, model) || AI_DEFAULT_MODEL[provider] || AI_DEFAULT_MODEL.openai;
 }
 function normalizeIntegrations(raw) {
   const base = emptyIntegrations();
@@ -169,6 +185,8 @@ function normalizeIntegrations(raw) {
 }
 function getIntegrations(workspace) {
   workspace.integrations = normalizeIntegrations(workspace.integrations);
+  const ai = workspace.integrations.ai;
+  ai.model = normalizeAiModel(ai.provider, ai.model);
   return workspace.integrations;
 }
 /* Visão pública das integrações: segredos NUNCA saem daqui, só o status. */
@@ -182,7 +200,9 @@ function publicIntegrations(workspace) {
       phoneNumberId: n.phoneNumberId || '', wabaId: n.wabaId || '', hasToken: Boolean(n.token),
       configured: Boolean(n.phoneNumberId && n.token) })),
     ai: { enabled: Boolean(it.ai.enabled), provider: it.ai.provider || 'openai',
-      model: it.ai.model || 'gpt-4o-mini',
+      model: it.ai.model || '',
+      effectiveProvider: resolveAi(workspace).provider || 'openai',
+      effectiveModel: effectiveAiModel(resolveAi(workspace).provider, resolveAi(workspace).model),
       instructions: it.ai.instructions || '', goal: it.ai.goal || '', knowledge: it.ai.knowledge || '',
       goalReachedCount: db.conversations.filter((c) => c.workspaceId === workspace.id && c.goalReached).length,
       knowledgeFiles: (Array.isArray(it.ai.knowledgeFiles) ? it.ai.knowledgeFiles : [])
@@ -1017,9 +1037,10 @@ async function aiReply(workspace, userText, extraInstructions = '', conv = null)
   try {
     let text = '';
     if (provider === 'gemini') {
-      const models = [...new Set([ai.model, 'gemini-2.5-flash', 'gemini-2.0-flash'].filter(Boolean))];
-      let res = null; let data = {};
+      const models = [...new Set([effectiveAiModel('gemini', ai.model), 'gemini-2.5-flash', 'gemini-2.0-flash'])];
+      let res = null; let data = {}; let usedModel = models[0];
       for (const model of models) {
+        usedModel = model;
         res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'x-goog-api-key': ai.apiKey },
@@ -1037,7 +1058,7 @@ async function aiReply(workspace, userText, extraInstructions = '', conv = null)
       }
       if (!res || !res.ok) return null;
       const um = data.usageMetadata || {};
-      recordUsage(workspace, 'ai_text', { provider: 'gemini', model: models[0],
+      recordUsage(workspace, 'ai_text', { provider: 'gemini', model: usedModel,
         inputTokens: um.promptTokenCount, outputTokens: um.candidatesTokenCount, totalTokens: um.totalTokenCount });
       const parts = data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts;
       text = Array.isArray(parts) ? parts.map((p) => p.text || '').join('').trim() : '';
@@ -1046,14 +1067,14 @@ async function aiReply(workspace, userText, extraInstructions = '', conv = null)
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-api-key': ai.apiKey, 'anthropic-version': '2023-06-01' },
         body: JSON.stringify({
-          model: ai.model || 'claude-haiku-4-5-20251001', max_tokens: 300, temperature: 0.7,
+          model: effectiveAiModel('claude', ai.model), max_tokens: 300, temperature: 0.7,
           system: instructions, messages: [{ role: 'user', content: user }],
         }),
         signal: AbortSignal.timeout(20000),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) { console.log(`[integracoes] IA claude workspace=${workspace.slug}: HTTP ${res.status}`); return null; }
-      recordUsage(workspace, 'ai_text', { provider: 'claude', model: ai.model || 'claude-haiku-4-5-20251001',
+      recordUsage(workspace, 'ai_text', { provider: 'claude', model: effectiveAiModel('claude', ai.model),
         inputTokens: data.usage && data.usage.input_tokens, outputTokens: data.usage && data.usage.output_tokens });
       text = Array.isArray(data.content)
         ? data.content.filter((b) => b.type === 'text').map((b) => b.text).join('').trim() : '';
@@ -1062,7 +1083,7 @@ async function aiReply(workspace, userText, extraInstructions = '', conv = null)
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ai.apiKey}` },
         body: JSON.stringify({
-          model: ai.model || 'gpt-4o-mini',
+          model: effectiveAiModel('openai', ai.model),
           messages: [
             { role: 'system', content: instructions },
             { role: 'user', content: user },
@@ -1073,7 +1094,7 @@ async function aiReply(workspace, userText, extraInstructions = '', conv = null)
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) { console.log(`[integracoes] IA openai workspace=${workspace.slug}: HTTP ${res.status}`); return null; }
-      recordUsage(workspace, 'ai_text', { provider: 'openai', model: ai.model || 'gpt-4o-mini',
+      recordUsage(workspace, 'ai_text', { provider: 'openai', model: effectiveAiModel('openai', ai.model),
         inputTokens: data.usage && data.usage.prompt_tokens, outputTokens: data.usage && data.usage.completion_tokens,
         totalTokens: data.usage && data.usage.total_tokens });
       text = data.choices && data.choices[0] && data.choices[0].message &&
@@ -2350,6 +2371,48 @@ function applyPaymentStatus(workspace, payment, event) {
   }
 }
 
+/* Modelos de imagem (criativos): '' = automático = melhor disponível na API
+ * do provedor (família Nano Banana no Gemini), com fallback para o padrão
+ * conhecido. Só entram nomes que a API listar ou o padrão atual. */
+const IMAGE_DEFAULT_MODEL = { gemini: 'gemini-2.5-flash-image', openai: 'gpt-image-1' };
+const imageModelsCache = new Map();
+function rankImageModel(m) {
+  const v = /gemini-(\d+(?:\.\d+)?)/.exec(m);
+  const version = v ? parseFloat(v[1]) : 0;
+  return version * 10 + (/pro/.test(m) ? 2 : /flash/.test(m) ? 1 : 0);
+}
+async function listImageModels(provider, apiKey) {
+  if (!apiKey || !IMAGE_DEFAULT_MODEL[provider]) return { models: [], source: 'fallback', error: '' };
+  const cacheKey = provider + ':' + crypto.createHash('sha256').update(apiKey).digest('hex').slice(0, 16);
+  const cached = imageModelsCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < 3600 * 1000) return cached.result;
+  let models = []; let error = '';
+  try {
+    if (provider === 'gemini') {
+      const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200', {
+        headers: { 'x-goog-api-key': apiKey }, signal: AbortSignal.timeout(15000) });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      models = (d.models || [])
+        .filter((m) => (m.supportedGenerationMethods || []).includes('generateContent'))
+        .map((m) => String(m.name || '').replace(/^models\//, ''))
+        .filter((m) => /image/.test(m) && !/embedding/.test(m));
+    } else {
+      const r = await fetch(`${OPENAI_API_BASE}/v1/models`, {
+        headers: { Authorization: `Bearer ${apiKey}` }, signal: AbortSignal.timeout(15000) });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      models = (d.data || []).map((m) => m.id).filter((m) => /image/.test(m || ''));
+    }
+  } catch (err) {
+    error = 'Não consegui buscar a lista no provedor (' + err.message + '); usando o padrão conhecido.';
+    console.log('[criativo] lista de modelos de imagem ' + provider + ': ' + err.message);
+  }
+  models = [...new Set(models)].sort((a, b) => rankImageModel(b) - rankImageModel(a) || a.localeCompare(b)).slice(0, 30);
+  const result = { models, source: models.length ? 'api' : 'fallback', error };
+  imageModelsCache.set(cacheKey, { at: Date.now(), result });
+  return result;
+}
 function creativeAiSettings() {
   if (!db.settings.creativeAi) db.settings.creativeAi = { provider: 'gemini', apiKey: '', model: '', useAgentToken: true };
   return db.settings.creativeAi;
@@ -2387,36 +2450,43 @@ async function generateCreativeImage(workspace, prompt) {
     const res = await fetch('https://api.openai.com/v1/images/generations', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + cfg.apiKey },
-      body: JSON.stringify({ model: cfg.model || 'gpt-image-1', prompt: fullPrompt, size: '1024x1024' }),
+      body: JSON.stringify({ model: cfg.model || IMAGE_DEFAULT_MODEL.openai, prompt: fullPrompt, size: '1024x1024' }),
       signal: AbortSignal.timeout(120000),
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data.data || !data.data[0] || !data.data[0].b64_json) {
       throw new Error('A OpenAI não gerou a imagem (HTTP ' + res.status + '). Confira o token/modelo.');
     }
-    recordUsage(workspace, 'ai_image', { provider: 'openai', model: cfg.model || 'gpt-image-1' });
+    recordUsage(workspace, 'ai_image', { provider: 'openai', model: cfg.model || IMAGE_DEFAULT_MODEL.openai });
     return Buffer.from(data.data[0].b64_json, 'base64');
   }
   if (cfg.provider === 'gemini') {
-    const model = cfg.model || 'gemini-2.5-flash-image';
-    const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' +
-      encodeURIComponent(model) + ':generateContent', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cfg.apiKey },
-      body: JSON.stringify({ contents: [{ parts: [{ text: fullPrompt }] }] }),
-      signal: AbortSignal.timeout(120000),
-    });
-    const data = await res.json().catch(() => ({}));
-    const parts = data.candidates && data.candidates[0] && data.candidates[0].content &&
-      data.candidates[0].content.parts;
-    const img = Array.isArray(parts) ? parts.find((p) => p.inlineData && p.inlineData.data) : null;
-    if (!res.ok || !img) {
-      throw new Error('O Gemini não gerou a imagem (HTTP ' + res.status + '). Confira o token/modelo.');
+    const discovered = cfg.model ? [] : (await listImageModels('gemini', cfg.apiKey)).models;
+    const chain = [...new Set([cfg.model, ...discovered, IMAGE_DEFAULT_MODEL.gemini].filter(Boolean))];
+    let lastStatus = 0;
+    for (const model of chain) {
+      const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' +
+        encodeURIComponent(model) + ':generateContent', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cfg.apiKey },
+        body: JSON.stringify({ contents: [{ parts: [{ text: fullPrompt }] }] }),
+        signal: AbortSignal.timeout(120000),
+      });
+      const data = await res.json().catch(() => ({}));
+      const parts = data.candidates && data.candidates[0] && data.candidates[0].content &&
+        data.candidates[0].content.parts;
+      const img = Array.isArray(parts) ? parts.find((p) => p.inlineData && p.inlineData.data) : null;
+      if (res.ok && img) {
+        const um = data.usageMetadata || {};
+        recordUsage(workspace, 'ai_image', { provider: 'gemini', model,
+          inputTokens: um.promptTokenCount, outputTokens: um.candidatesTokenCount, totalTokens: um.totalTokenCount });
+        return Buffer.from(img.inlineData.data, 'base64');
+      }
+      lastStatus = res.status;
+      console.log('[criativo] imagem gemini ' + model + ': HTTP ' + res.status);
+      if (res.status !== 404 && res.status !== 400) break;
     }
-    const um = data.usageMetadata || {};
-    recordUsage(workspace, 'ai_image', { provider: 'gemini', model,
-      inputTokens: um.promptTokenCount, outputTokens: um.candidatesTokenCount, totalTokens: um.totalTokenCount });
-    return Buffer.from(img.inlineData.data, 'base64');
+    throw new Error('O Gemini não gerou a imagem (HTTP ' + lastStatus + '). Confira o token/modelo.');
   }
   throw new Error('O Claude não gera imagens. Para criativos, use Gemini ou OpenAI no token do admin.');
 }
@@ -2886,6 +2956,82 @@ async function handleApi(req, res, url) {
       unread: db.events.filter((e) => e.workspaceId === workspace.id && !(e.readBy || []).includes(user.id)).length });
   }
 
+  if (resource === 'ai' && parts[2] === 'models' && req.method === 'GET') {
+    const provider = ['openai', 'gemini', 'claude'].includes(url.searchParams.get('provider'))
+      ? url.searchParams.get('provider') : (getIntegrations(workspace).ai.provider || 'openai');
+    const it = getIntegrations(workspace);
+    const resolved = resolveAi(workspace);
+    let apiKey = '';
+    if (resolved.provider === provider && resolved.apiKey) apiKey = resolved.apiKey;
+    else if (it.ai.provider === provider && it.ai.apiKey) apiKey = it.ai.apiKey;
+    else if (db.settings && db.settings.creativeAi && db.settings.creativeAi.provider === provider) {
+      apiKey = db.settings.creativeAi.apiKey || '';
+    }
+    let models = []; let source = 'fallback'; let error = '';
+    if (apiKey) {
+      try {
+        if (provider === 'gemini') {
+          const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200', {
+            headers: { 'x-goog-api-key': apiKey }, signal: AbortSignal.timeout(15000) });
+          const d = await r.json().catch(() => ({}));
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          models = (d.models || [])
+            .filter((m) => (m.supportedGenerationMethods || []).includes('generateContent'))
+            .map((m) => String(m.name || '').replace(/^models\//, ''))
+            .filter((m) => m && !/image|tts|audio|embedding|aqa|vision|robotics|computer-use/i.test(m));
+        } else if (provider === 'claude') {
+          const r = await fetch('https://api.anthropic.com/v1/models?limit=100', {
+            headers: { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' },
+            signal: AbortSignal.timeout(15000) });
+          const d = await r.json().catch(() => ({}));
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          models = (d.data || []).map((m) => m.id).filter(Boolean);
+        } else {
+          const r = await fetch(`${OPENAI_API_BASE}/v1/models`, {
+            headers: { Authorization: `Bearer ${apiKey}` }, signal: AbortSignal.timeout(15000) });
+          const d = await r.json().catch(() => ({}));
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          models = (d.data || []).map((m) => m.id)
+            .filter((m) => /^(gpt-|o\d|chatgpt-)/.test(m) &&
+              !/audio|realtime|image|tts|whisper|embedding|moderation|transcribe|search/i.test(m));
+        }
+        models = [...new Set(models)].sort((a, b) => {
+          const rank = (m) => (m === AI_DEFAULT_MODEL[provider] ? 0 : /flash|mini|haiku/.test(m) ? 1 : 2);
+          return rank(a) - rank(b) || a.localeCompare(b);
+        }).slice(0, 60);
+        if (models.length) source = 'api';
+      } catch (err) {
+        error = 'Não consegui buscar a lista no provedor (' + err.message + '); mostrando modelos conhecidos.';
+        console.log('[ia] lista de modelos ' + provider + ' workspace=' + workspace.slug + ': ' + err.message);
+      }
+    } else {
+      error = 'Sem chave deste provedor salva; mostrando modelos conhecidos. Salve a chave e atualize a lista.';
+    }
+    if (!models.length) models = AI_FALLBACK_MODELS[provider].slice();
+    return sendJson(res, 200, { provider, models, source, error,
+      currentModel: it.ai.provider === provider ? (it.ai.model || '') : '',
+      effectiveProvider: resolved.provider || 'openai',
+      effectiveModel: effectiveAiModel(resolved.provider, resolved.model),
+      defaultModel: AI_DEFAULT_MODEL[provider] });
+  }
+
+  if (resource === 'ai' && parts[2] === 'image-models' && req.method === 'GET') {
+    const c = creativeAiSettings();
+    const provider = ['gemini', 'openai'].includes(url.searchParams.get('provider'))
+      ? url.searchParams.get('provider') : (c.provider || 'gemini');
+    const resolved = resolveCreativeKey(workspace);
+    let apiKey = '';
+    if (resolved && resolved.provider === provider) apiKey = resolved.apiKey;
+    else if (c.provider === provider && c.apiKey) apiKey = c.apiKey;
+    const listed = await listImageModels(provider, apiKey);
+    const models = listed.models.length ? listed.models : [IMAGE_DEFAULT_MODEL[provider]];
+    const currentModel = c.provider === provider ? (c.model || '') : '';
+    return sendJson(res, 200, { provider, models, source: listed.source,
+      error: listed.error || (apiKey ? '' : 'Sem chave deste provedor salva; mostrando o padrão conhecido.'),
+      currentModel, defaultModel: IMAGE_DEFAULT_MODEL[provider],
+      effectiveModel: currentModel || models[0] });
+  }
+
   if (resource === 'capabilities' && req.method === 'GET') {
     const it = getIntegrations(workspace);
     return sendJson(res, 200, { capabilities: {
@@ -3233,6 +3379,8 @@ async function handleApi(req, res, url) {
           webhookUrl: (process.env.APP_URL || 'https://automacoes.technedigital.com.br') + '/webhook/asaas',
           plans: Array.isArray(b.plans) ? b.plans : [],
           creativeAi: { provider: creativeAiSettings().provider, model: creativeAiSettings().model,
+            effectiveModel: creativeAiSettings().model ||
+              IMAGE_DEFAULT_MODEL[creativeAiSettings().provider] || IMAGE_DEFAULT_MODEL.gemini,
             hasApiKey: Boolean(creativeAiSettings().apiKey), useAgentToken: Boolean(creativeAiSettings().useAgentToken) },
           baseAiPosts: Boolean(b.baseAiPosts),
           social: { googleClientId: (db.settings.social || {}).googleClientId || '',
@@ -3926,8 +4074,7 @@ async function handleApi(req, res, url) {
       if (body.ai && typeof body.ai === 'object') {
         it.ai.enabled = Boolean(body.ai.enabled);
         it.ai.provider = ['openai', 'gemini', 'claude'].includes(body.ai.provider) ? body.ai.provider : 'openai';
-        it.ai.model = String(body.ai.model || '').trim().slice(0, 80) ||
-          ({ openai: 'gpt-4o-mini', gemini: 'gemini-2.5-flash', claude: 'claude-haiku-4-5-20251001' })[it.ai.provider];
+        it.ai.model = normalizeAiModel(it.ai.provider, body.ai.model); // '' = automático
         if (body.ai.channels && typeof body.ai.channels === 'object') {
           it.ai.channels = { instagram: Boolean(body.ai.channels.instagram),
             comments: Boolean(body.ai.channels.comments),
@@ -5947,6 +6094,7 @@ async function viewSchedules(el){
     +'<h2>Criar criativo com IA</h2>'
     +'<p class="muted" style="line-height:1.6">Descreva o post do seu negócio e a IA cria a imagem e a legenda. '
     +'Você pode gerar um post para revisar ou programar uma sequência diária no mesmo modelo.</p>'
+    +'<p class="muted" id="aiImageModelInfo" style="margin:0 0 8px"></p>'
     +'<label>Descreva o criativo</label><textarea id="aiPrompt" rows="3" placeholder="Ex.: promoção de pizza de sexta, foto apetitosa, cores quentes, clima de fim de semana"></textarea>'
     +'<div class="row"><div><label>Sequência: quantos dias</label><input id="aiDays" type="number" min="1" max="14" value="7"></div>'
     +'<div><label>Horário diário</label><input id="aiTime" type="time" value="12:00"></div></div>'
@@ -5963,7 +6111,15 @@ async function viewSchedules(el){
       : '<div class="card empty"><div class="big">▤</div><h2>Nenhum agendamento ainda</h2><p>Crie o primeiro e deixe a publicação por nossa conta.</p></div>');
 }
 function toggleAiCreative(){
-  document.getElementById('aiCreativePanel').classList.toggle('hidden');
+  var panel=document.getElementById('aiCreativePanel');
+  panel.classList.toggle('hidden');
+  if(!panel.classList.contains('hidden')){
+    api(scoped('/api/ai/image-models')).then(function(d){
+      var el=document.getElementById('aiImageModelInfo');
+      if(el)el.innerHTML='Modelo de imagem em uso: <strong>'+esc(d.effectiveModel)+'</strong>'
+        +(d.currentModel?'':' (automático)');
+    }).catch(function(){});
+  }
 }
 async function generateAiCreative(){
   var prompt=document.getElementById('aiPrompt').value.trim();
@@ -6172,7 +6328,14 @@ async function viewIntegrations(el){
       .map(function(o){return '<option value="'+o[0]+'"'+(it.ai.provider===o[0]?' selected':'')+'>'+o[1]+'</option>'}).join('')+'</select>'
     +'<label>Chave / token do provedor</label><input id="aiKey" type="password" autocomplete="off" placeholder="'
     +(it.ai.hasApiKey?'Token configurado — deixe vazio para manter':'Cole a chave da API')+'">'
-    +'<label>Modelo preferencial</label><input id="aiModel" value="'+esc(it.ai.model)+'" placeholder="gpt-4o-mini">'
+    +'<label>Modelo do agente</label>'
+    +'<div style="display:flex;gap:8px;flex-wrap:wrap"><select id="aiModel" style="flex:1;min-width:220px">'
+    +'<option value="">Automático (recomendado)</option></select>'
+    +'<button class="btn ghost small" type="button" onclick="loadAiModels()">↻ Atualizar lista</button></div>'
+    +'<input type="hidden" id="aiModelSaved" value="'+esc(it.ai.model||'')+'">'
+    +'<p class="muted" id="aiModelInfo" style="line-height:1.6;margin:4px 0 0">'
+    +'Em uso agora: <strong>'+esc(it.ai.effectiveModel||'')+'</strong>'
+    +(it.ai.model?'':' (automático)')+'</p>'
     +'<p class="muted" id="aiHint" style="line-height:1.6;margin:4px 0 0"></p>'
     +'<label>Meta do agente (objetivo da conversa)</label><input id="aiGoal" value="'+esc(it.ai.goal||'')+'" placeholder="ex.: agendar uma avaliação / capturar o WhatsApp / enviar o link da loja">'
     +'<p class="muted" style="margin:4px 0 0">Metas atingidas (WhatsApp/e-mail capturado): <strong>'+(it.ai.goalReachedCount||0)+'</strong></p>'
@@ -6397,10 +6560,37 @@ wabaId:document.getElementById('waWabaId').value,
 }
 function aiProviderHint(){
   var p=document.getElementById('aiProvider').value;
-  var hints={openai:'OpenAI: chave em platform.openai.com. Modelos: gpt-4o-mini (econômico), gpt-4o.',
-    gemini:'Gemini: chave gratuita em aistudio.google.com. Modelos: gemini-2.0-flash (econômico), gemini-2.5-flash.',
-    claude:'Claude: chave em console.anthropic.com. Modelos: claude-haiku-4-5-20251001 (econômico), claude-sonnet-4-5.'};
+  var hints={openai:'OpenAI: chave em platform.openai.com.',
+    gemini:'Gemini: chave gratuita em aistudio.google.com.',
+    claude:'Claude: chave em console.anthropic.com.'};
   var el=document.getElementById('aiHint');if(el)el.textContent=hints[p]||'';
+  loadAiModels();
+}
+async function loadAiModels(){
+  var sel=document.getElementById('aiModel');if(!sel)return;
+  var provider=document.getElementById('aiProvider').value;
+  var saved=(document.getElementById('aiModelSaved')||{}).value||'';
+  var info=document.getElementById('aiModelInfo');
+  try{
+    var d=await api(scoped('/api/ai/models?provider='+encodeURIComponent(provider)));
+    var current=d.currentModel||'';
+    var opts='<option value="">Automático (recomendado) — usa '+esc(d.defaultModel)+'</option>';
+    var list=(d.models||[]).slice();
+    if(current&&list.indexOf(current)<0)list.unshift(current);
+    opts+=list.map(function(m){
+      return '<option value="'+esc(m)+'"'+(m===current?' selected':'')+'>'+esc(m)+'</option>';
+    }).join('');
+    sel.innerHTML=opts;
+    sel.value=current;
+    if(info)info.innerHTML='Em uso agora: <strong>'+esc(d.effectiveModel)+'</strong> ('+esc(d.effectiveProvider)+')'
+      +(current?'':' · automático')
+      +(d.source==='api'?' · lista buscada na API do provedor':'')
+      +(d.error?'<br>'+esc(d.error):'');
+  }catch(e){
+    sel.innerHTML='<option value="">Automático (recomendado)</option>'
+      +(saved?'<option value="'+esc(saved)+'" selected>'+esc(saved)+'</option>':'');
+    if(info)info.textContent='Não consegui buscar a lista de modelos agora; o automático continua funcionando.';
+  }
 }
 var kbState=[];
 function renderKbList(){
@@ -6541,11 +6731,17 @@ async function viewBilling(el){
     +'<h3 style="margin:20px 0 6px">Criativos com IA (token do admin)</h3>'
     +'<p class="muted" style="line-height:1.6">Token usado para gerar os posts com IA dos clientes. '
     +'Sem token aqui, a plataforma usa o token já cadastrado no agente de IA. Gemini e OpenAI geram imagem; Claude só legenda.</p>'
-    +'<div class="row"><div><label>Provedor</label><select id="creativeProvider">'
+    +'<div class="row"><div><label>Provedor</label><select id="creativeProvider" onchange="loadCreativeModels()">'
     +'<option value="gemini"'+(b.creativeAi.provider==='gemini'?' selected':'')+'>Google Gemini</option>'
     +'<option value="openai"'+(b.creativeAi.provider==='openai'?' selected':'')+'>OpenAI (ChatGPT)</option>'
-    +'<option value="claude"'+(b.creativeAi.provider==='claude'?' selected':'')+'>Anthropic Claude</option></select></div>'
-    +'<div><label>Modelo (opcional)</label><input id="creativeModel" value="'+esc(b.creativeAi.model||'')+'" placeholder="Padrão do provedor"></div></div>'
+    +'<option value="claude"'+(b.creativeAi.provider==='claude'?' selected':'')+'>Anthropic Claude (só legenda)</option></select></div>'
+    +'<div><label>Modelo de imagem</label>'
+    +'<div style="display:flex;gap:8px;flex-wrap:wrap"><select id="creativeModel" style="flex:1;min-width:200px">'
+    +'<option value="">Automático (recomendado)</option></select>'
+    +'<button class="btn ghost small" type="button" onclick="loadCreativeModels()">↻ Atualizar lista</button></div>'
+    +'<input type="hidden" id="creativeModelSaved" value="'+esc(b.creativeAi.model||'')+'">'
+    +'<p class="muted" id="creativeModelInfo" style="line-height:1.6;margin:4px 0 0">Em uso agora: <strong>'
+    +esc(b.creativeAi.effectiveModel||'')+'</strong>'+(b.creativeAi.model?'':' (automático)')+'</p></div></div>'
     +'<label>Token/chave de API</label><input id="creativeApiKey" type="password" autocomplete="off" placeholder="'
     +(b.creativeAi.hasApiKey?'Token configurado — deixe vazio para manter':'Cole o token do provedor')+'">'
     +'<label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin:10px 0">'
@@ -6583,6 +6779,32 @@ async function viewBilling(el){
       }).join('')+'</table>'
       :'<p class="muted">Nenhuma fatura ainda.</p>')
     +'</div>';
+  loadCreativeModels();
+}
+async function loadCreativeModels(){
+  var sel=document.getElementById('creativeModel');if(!sel)return;
+  var provider=document.getElementById('creativeProvider').value;
+  var info=document.getElementById('creativeModelInfo');
+  if(provider==='claude'){
+    sel.innerHTML='<option value="">Claude não gera imagem (só legenda)</option>';
+    if(info)info.textContent='Para gerar imagem, escolha Gemini ou OpenAI.';
+    return;
+  }
+  try{
+    var d=await api(scoped('/api/ai/image-models?provider='+encodeURIComponent(provider)));
+    var current=d.currentModel||'';
+    var list=(d.models||[]).slice();
+    if(current&&list.indexOf(current)<0)list.unshift(current);
+    sel.innerHTML='<option value="">Automático (recomendado) — melhor disponível</option>'
+      +list.map(function(m){return '<option value="'+esc(m)+'"'+(m===current?' selected':'')+'>'+esc(m)+'</option>'}).join('');
+    sel.value=current;
+    if(info)info.innerHTML='Em uso agora: <strong>'+esc(d.effectiveModel)+'</strong>'
+      +(current?'':' · automático (melhor disponível, com fallback)')
+      +(d.source==='api'?' · lista buscada na API do provedor':'')
+      +(d.error?'<br>'+esc(d.error):'');
+  }catch(e){
+    if(info)info.textContent='Não consegui buscar a lista agora; o automático continua funcionando.';
+  }
 }
 function addExtraPlan(){
   var wrap=document.getElementById('extraPlans');var i=wrap.children.length;
