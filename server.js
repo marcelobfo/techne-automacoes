@@ -4421,7 +4421,7 @@ function renderChrome(){
   document.getElementById('crumb').textContent=isAdmin?'Painel do super admin (Techne)':'Sua conta';
   var cur=state.me.workspaces?state.me.workspaces.find(function(w){return w.id===state.workspaceId}):ws;
   function wsAvatar(w,size){var pic=w.instagram&&w.instagram.profilePictureUrl;
-    return pic?'<img src="'+esc(pic)+'" alt="" style="width:'+size+'px;height:'+size+'px;border-radius:50%;object-fit:cover;flex:none"">'
+    return pic?'<img src="'+esc(pic)+'" alt="" style="width:'+size+'px;height:'+size+'px;border-radius:50%;object-fit:cover;flex:none">'
       :'<span class="avatar" style="width:'+size+'px;height:'+size+'px">'+esc(initials(w.name))+'</span>'}
   document.getElementById('workspacePicker').innerHTML=isAdmin
     ? '<div style="position:relative;margin-top:8px">'
@@ -4431,7 +4431,7 @@ function renderChrome(){
       +'<small style="color:#9fb3cc">'+(cur.instagram&&cur.instagram.username?'@'+esc(cur.instagram.username):'sem Instagram conectado')+'</small></span><span>▾</span></button>'
       +'<div id="wsMenu" style="display:none;position:absolute;top:calc(100% + 6px);left:0;right:0;z-index:80;background:#1d2c4a;border:1px solid rgba(255,255,255,.18);border-radius:12px;padding:6px;box-shadow:0 18px 40px rgba(0,0,0,.4)">'
       +state.me.workspaces.map(function(w){
-        return '<button onclick="switchWorkspace(\''+w.id+'\')" style="display:flex;align-items:center;gap:10px;width:100%;background:'+(w.id===state.workspaceId?'rgba(255,255,255,.13)':'transparent')+';border:0;color:#fff;border-radius:9px;padding:8px;cursor:pointer;text-align:left">'
+        return '<button onclick="switchWorkspace(\\''+w.id+'\\')" style="display:flex;align-items:center;gap:10px;width:100%;background:'+(w.id===state.workspaceId?'rgba(255,255,255,.13)':'transparent')+';border:0;color:#fff;border-radius:9px;padding:8px;cursor:pointer;text-align:left">'
           +wsAvatar(w,32)+'<span style="flex:1;min-width:0"><b style="display:block;font-size:13.5px">'+esc(w.name)+(w.active?'':' (desativado)')+'</b>'
           +'<small style="color:#9fb3cc">'+(w.instagram&&w.instagram.username?'@'+esc(w.instagram.username):'sem Instagram')+'</small></span>'
           +(w.id===state.workspaceId?'<span style="color:#67e8f9">✓</span>':'')+'</button>'}).join('')
