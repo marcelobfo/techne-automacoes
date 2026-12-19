@@ -127,6 +127,7 @@ function emptyIntegrations() {
     sheets: { url: '' },
     zapier: { url: '' },
     crm: { url: '', provider: '' },
+    asaas: { apiKey: '', environment: 'sandbox', webhookToken: '' },
     quickReplies: ['Olá! Como posso ajudar?', 'Obrigado pelo contato! Já te respondo.', 'Pode me passar seu WhatsApp com DDD?'],
     followUp: { enabled: false, hours: 4, message: 'Oi {nome}! Passando para saber se ainda posso te ajudar. 😊' },
     businessHours: { enabled: false, start: '08:00', end: '18:00', days: [1, 2, 3, 4, 5],
@@ -150,6 +151,7 @@ function normalizeIntegrations(raw) {
     ai: { ...base.ai, ...(raw.ai || {}),
       channels: { ...base.ai.channels, ...((raw.ai && raw.ai.channels) || {}) } },
     calendar: { ...base.calendar, ...(raw.calendar || {}) },
+    asaas: { ...base.asaas, ...(raw.asaas || {}) },
     quickReplies: Array.isArray(raw.quickReplies) ? raw.quickReplies.map((q) => String(q).slice(0, 500)).slice(0, 20) : base.quickReplies,
     followUp: { ...base.followUp, ...(raw.followUp || {}) },
     businessHours: { ...base.businessHours, ...(raw.businessHours || {}),
@@ -189,6 +191,9 @@ function publicIntegrations(workspace) {
       channels: { instagram: true, comments: false, whatsapp: false, messenger: false, ...(it.ai.channels || {}) },
       configured: Boolean(it.ai.enabled && (it.ai.apiKey || (db.settings && db.settings.creativeAi && db.settings.creativeAi.apiKey))) },
     quickReplies: it.quickReplies || [], followUp: it.followUp, businessHours: it.businessHours,
+    asaas: { environment: it.asaas.environment || 'sandbox', hasApiKey: Boolean(it.asaas.apiKey),
+      hasWebhookToken: Boolean(it.asaas.webhookToken), configured: Boolean(it.asaas.apiKey),
+      webhookUrl: (process.env.APP_URL || 'https://automacoes.technedigital.com.br') + '/webhook/asaas-vendas?workspaceId=' + workspace.id },
     calendar: { link: it.calendar.link, icalUrl: it.calendar.icalUrl || '', hasCalendlyToken: Boolean(it.calendar.calendlyToken), calendlyEventType: it.calendar.calendlyEventType || '', configured: Boolean(it.calendar.link || it.calendar.icalUrl || it.calendar.calendlyToken) },
     sheets: { url: it.sheets.url, configured: Boolean(it.sheets.url) },
     zapier: { url: it.zapier.url, configured: Boolean(it.zapier.url) },
@@ -278,6 +283,8 @@ async function initPostgres() {
   if (!Array.isArray(db.payments)) db.payments = [];
   if (!Array.isArray(db.contacts)) db.contacts = [];
   if (!Array.isArray(db.broadcasts)) db.broadcasts = [];
+  if (!Array.isArray(db.products)) db.products = [];
+  if (!Array.isArray(db.orders)) db.orders = [];
   if (!db.settings.social) db.settings.social = { googleClientId: '', googleClientSecret: '' };
   if (!db.settings.creativeAi) db.settings.creativeAi = { provider: 'gemini', apiKey: '', model: '', useAgentToken: true };
       ensureAdminUser();
@@ -322,6 +329,8 @@ function loadDb() {
   if (!Array.isArray(db.payments)) db.payments = [];
   if (!Array.isArray(db.contacts)) db.contacts = [];
   if (!Array.isArray(db.broadcasts)) db.broadcasts = [];
+  if (!Array.isArray(db.products)) db.products = [];
+  if (!Array.isArray(db.orders)) db.orders = [];
   if (!db.settings.social) db.settings.social = { googleClientId: '', googleClientSecret: '' };
   if (!db.settings.creativeAi) db.settings.creativeAi = { provider: 'gemini', apiKey: '', model: '', useAgentToken: true };
   ensureAdminUser();
@@ -814,6 +823,85 @@ async function sendChannelMessage(workspace, conv, text) {
     return { ok: !(data && data.error), error: data && data.error ? 'A Meta recusou o envio no Instagram.' : '' };
   } catch (err) { return { ok: false, error: 'Falha de rede ao enviar: ' + err.message }; }
 }
+
+/* ===== Vendas: catálogo + Pix Asaas do workspace ===== */
+async function workspaceAsaasFetch(workspace, path, { method = 'GET', body } = {}) {
+  const cfg = getIntegrations(workspace).asaas || {};
+  if (!cfg.apiKey) return { ok: false, status: 0, data: {}, error: 'Asaas não configurado neste espaço.' };
+  const base = cfg.environment === 'production' ? 'https://api.asaas.com/v3' : 'https://api-sandbox.asaas.com/v3';
+  const res = await fetch(base + path, {
+    method,
+    headers: { 'Content-Type': 'application/json', access_token: cfg.apiKey, 'User-Agent': 'TechneAutomacoes/1.0' },
+    body: body ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(20000),
+  });
+  const data = await res.json().catch(() => ({}));
+  return { ok: res.ok, status: res.status, data };
+}
+async function createPixOrder(workspace, conv, product) {
+  if (!Array.isArray(db.orders)) db.orders = [];
+  const cfg = getIntegrations(workspace).asaas || {};
+  if (!cfg.apiKey) return { ok: false, error: 'Configure a chave do Asaas em Integrações para vender pelo chat.' };
+  const d = (conv && conv.state && conv.state.data) || {};
+  const name = d.nome || (conv && conv.username) || 'Cliente';
+  const cust = await workspaceAsaasFetch(workspace, '/customers', { method: 'POST', body: {
+    name, email: d.email || undefined,
+    mobilePhone: d.whatsapp || (conv && conv.channel === 'whatsapp' ? conv.userId : undefined),
+    externalReference: conv ? conv.id : '',
+  } });
+  if (!cust.ok || !cust.data.id) return { ok: false, error: 'Asaas recusou o cadastro do cliente: ' + asaasError(cust.data, cust.status) };
+  const order = { id: uid('order'), workspaceId: workspace.id, conversationId: conv ? conv.id : '',
+    productId: product.id, productName: product.name, amount: Number(product.price),
+    customerName: name, channel: conv ? conv.channel : '', status: 'aguardando_pagamento',
+    createdAt: now(), updatedAt: now() };
+  const due = new Date(Date.now() + 24 * 3600 * 1000).toISOString().slice(0, 10);
+  const pay = await workspaceAsaasFetch(workspace, '/payments', { method: 'POST', body: {
+    customer: cust.data.id, billingType: 'PIX', value: order.amount, dueDate: due,
+    description: product.name + ' — ' + workspace.name, externalReference: order.id,
+  } });
+  if (!pay.ok || !pay.data.id) return { ok: false, error: 'Asaas recusou a cobrança: ' + asaasError(pay.data, pay.status) };
+  order.paymentId = pay.data.id;
+  order.invoiceUrl = pay.data.invoiceUrl || '';
+  const qr = await workspaceAsaasFetch(workspace, `/payments/${encodeURIComponent(pay.data.id)}/pixQrCode`);
+  order.pixPayload = (qr.data && qr.data.payload) || '';
+  db.orders.unshift(order);
+  saveDb();
+  return { ok: true, order };
+}
+async function processAiSale(workspace, conv, replyText) {
+  const m = /\[PEDIDO:\s*([^\]]+)\]/i.exec(String(replyText || ''));
+  if (!m) return replyText;
+  const clean = String(replyText).replace(m[0], '').trim();
+  const product = (db.products || []).find((pr) => pr.workspaceId === workspace.id && pr.active &&
+    normalize(pr.name) === normalize(m[1].trim()));
+  if (!product) return clean;
+  const created = await createPixOrder(workspace, conv, product);
+  if (!created.ok) return clean + '\n\nTive um problema para gerar o Pix agora (' + created.error + ') Nossa equipe já foi avisada.';
+  const o = created.order;
+  return clean + '\n\n🧾 Pedido: ' + o.productName + ' — R$ ' + o.amount.toFixed(2).replace('.', ',') +
+    '\nPague com Pix copia e cola:\n' + (o.pixPayload || o.invoiceUrl) +
+    '\nAssim que o pagamento confirmar, te aviso por aqui. ✅';
+}
+async function markOrderPaid(order, payment) {
+  if (order.status === 'pago') return;
+  order.status = 'pago';
+  order.paidAt = now();
+  order.updatedAt = now();
+  const workspace = db.workspaces.find((w) => w.id === order.workspaceId);
+  const conv = db.conversations.find((c) => c.id === order.conversationId);
+  const lead = db.leads.find((l) => l.conversationId === order.conversationId && l.workspaceId === order.workspaceId);
+  if (lead) { lead.stage = 'ganho'; lead.updatedAt = now(); }
+  if (conv) conv.goalReached = conv.goalReached || now();
+  audit(null, 'sales.paid', `Pedido pago: ${order.productName} R$ ${order.amount} em "${workspace ? workspace.name : '?'}".`, order.workspaceId);
+  saveDb();
+  if (workspace && conv && conv.channel !== 'simulador') {
+    const text = '✅ Pagamento confirmado! Seu pedido de ' + order.productName + ' está garantido. Obrigado pela compra! 🙏';
+    pushMessage(conv, 'bot', text);
+    saveDb();
+    await sendChannelMessage(workspace, conv, text);
+  }
+}
+
 let followUpRunning = false;
 async function runFollowUps() {
   if (followUpRunning) return;
@@ -866,6 +954,13 @@ async function aiReply(workspace, userText, extraInstructions = '', conv = null)
   instructions += '\n\nData/hora atual: ' + new Date().toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' }) + ' (America/Sao_Paulo).';
   instructions += '\nREGRAS DE ATENDIMENTO: você TEM memória desta conversa (histórico abaixo). Nunca recomece do zero, nunca se reapresente se já se apresentou, nunca peça de novo o que a pessoa já informou (nome, interesse, dia, horário). Avance sempre para o próximo passo. Se a pessoa quer agendar: colete nome, interesse e dia/horário; confira a agenda informada; se o horário estiver livre, RESUMA o agendamento (nome, interesse, dia e hora) e peça confirmação; quando ela confirmar, finalize dizendo que está agendado/registrado e que a equipe enviará a confirmação, e pergunte se precisa de algo mais. Se já finalizou, só responda dúvidas novas. Não prometa horário ocupado.';
   if (calLink) instructions += '\nLink oficial de agendamento (envie quando for agendar/confirmar): ' + calLink;
+  const catalog = (db.products || []).filter((pr) => pr.workspaceId === workspace.id && pr.active);
+  if (catalog.length) {
+    instructions += '\nCATÁLOGO (apresente quando fizer sentido; preços em R$):\n' +
+      catalog.map((pr) => '- ' + pr.name + ': R$ ' + Number(pr.price).toFixed(2).replace('.', ',') +
+        (pr.description ? ' — ' + pr.description : '')).join('\n') +
+      '\nQuando a pessoa CONFIRMAR que quer comprar um item, termine sua resposta com o marcador exato [PEDIDO: nome do item] (o sistema gera o Pix automaticamente). Não invente itens fora do catálogo.';
+  }
   if (ai.goal) instructions += '\nMETA DESTA CONVERSA: conduza naturalmente a pessoa até: ' + ai.goal + '. Avance um passo por mensagem, sem pressionar.';
   const agenda = await calendarContext(workspace);
   if (agenda) instructions += '\n' + agenda;
@@ -1225,7 +1320,7 @@ async function startCampaignIfMatches(workspace, conv, triggerType, text) {
     }
     if (channels.instagram === false) return [];
     const aiText = await aiReply(workspace, text, '', conv);
-    if (aiText) return [{ text: aiText, buttons: [] }];
+    if (aiText) return [{ text: await processAiSale(workspace, conv, aiText), buttons: [] }];
     const fallback = db.campaigns.find((c) => c.workspaceId === workspace.id && c.active && c.trigger.type === 'direct');
     const keyword = fallback ? fallback.trigger.keyword : 'AGENTE';
     return [{
@@ -2155,6 +2250,8 @@ function upsertPaymentRecord(workspaceId, payment, event) {
   if (!Array.isArray(db.payments)) db.payments = [];
   if (!Array.isArray(db.contacts)) db.contacts = [];
   if (!Array.isArray(db.broadcasts)) db.broadcasts = [];
+  if (!Array.isArray(db.products)) db.products = [];
+  if (!Array.isArray(db.orders)) db.orders = [];
   if (!db.settings.social) db.settings.social = { googleClientId: '', googleClientSecret: '' };
   if (!db.settings.creativeAi) db.settings.creativeAi = { provider: 'gemini', apiKey: '', model: '', useAgentToken: true };
   let rec = db.payments.find((p) => p.id === payment.id);
@@ -2358,8 +2455,9 @@ async function handleWhatsAppWebhook(payload) {
             await sendWhatsAppFromNumber(found.number, msg.from, offWa, found.ws);
             continue;
           }
-          const reply = await aiReply(found.ws, msg.text.body,
+          let reply = await aiReply(found.ws, msg.text.body,
             'Você está respondendo no WhatsApp da empresa. Seja breve e acolhedor.', conv);
+          if (reply) reply = await processAiSale(found.ws, conv, reply);
           if (reply) {
             pushMessage(conv, 'bot', reply);
             saveDb();
@@ -2389,8 +2487,9 @@ async function handleMessengerWebhook(payload) {
         captureLeadFromConversation(ws, conv, text);
         if (conv.humanTakeover) { saveDb(); continue; }
         const offMs = offHoursReply(ws, conv);
-        const reply = offMs || await aiReply(ws, text,
+        let reply = offMs || await aiReply(ws, text,
           'Você está respondendo no Messenger da empresa. Seja breve e acolhedor.', conv);
+        if (reply && !offMs) reply = await processAiSale(ws, conv, reply);
         if (reply) { pushMessage(conv, 'bot', reply); saveDb(); }
         if (!reply) continue;
         const res = await fetch(`https://graph.facebook.com/${GRAPH_API_VERSION}/me/messages`, {
@@ -2607,6 +2706,8 @@ async function handleApi(req, res, url) {
   if (!Array.isArray(db.payments)) db.payments = [];
   if (!Array.isArray(db.contacts)) db.contacts = [];
   if (!Array.isArray(db.broadcasts)) db.broadcasts = [];
+  if (!Array.isArray(db.products)) db.products = [];
+  if (!Array.isArray(db.orders)) db.orders = [];
   if (!db.settings.social) db.settings.social = { googleClientId: '', googleClientSecret: '' };
   if (!db.settings.creativeAi) db.settings.creativeAi = { provider: 'gemini', apiKey: '', model: '', useAgentToken: true };
       db.passwordResets = db.passwordResets.filter((r) => r.userId !== target.id);
@@ -2834,6 +2935,8 @@ async function handleApi(req, res, url) {
 
   if (resource === 'broadcasts') {
     if (!Array.isArray(db.broadcasts)) db.broadcasts = [];
+  if (!Array.isArray(db.products)) db.products = [];
+  if (!Array.isArray(db.orders)) db.orders = [];
     if (req.method === 'GET' && !parts[2]) {
       const contacts = (db.contacts || []).filter((c) => c.workspaceId === workspace.id);
       return sendJson(res, 200, {
@@ -3348,6 +3451,74 @@ async function handleApi(req, res, url) {
       }
     }
   }
+  if (resource === 'products') {
+    if (!Array.isArray(db.products)) db.products = [];
+    if (req.method === 'GET') {
+      return sendJson(res, 200, { products: db.products.filter((pr) => pr.workspaceId === workspace.id),
+        asaasConfigured: Boolean(getIntegrations(workspace).asaas.apiKey) });
+    }
+    if (req.method === 'POST' && !parts[2]) {
+      const body = await readBody(req);
+      const name = String(body.name || '').trim().slice(0, 120);
+      const price = Number(body.price);
+      if (!name || !(price > 0)) return sendJson(res, 400, { ok: false, error: 'Informe nome e preço válido do produto/serviço.' });
+      const product = { id: uid('prod'), workspaceId: workspace.id, name, price: Math.round(price * 100) / 100,
+        description: String(body.description || '').slice(0, 300), active: body.active !== false,
+        createdAt: now(), updatedAt: now() };
+      db.products.unshift(product);
+      audit(user, 'sales.product_created', `Produto "${name}" criado em "${workspace.name}".`, workspace.id);
+      saveDb();
+      return sendJson(res, 200, { ok: true, product });
+    }
+    const product = db.products.find((pr) => pr.id === parts[2] && pr.workspaceId === workspace.id);
+    if (!product) return sendJson(res, 404, { ok: false, error: 'Produto não encontrado.' });
+    if (req.method === 'PUT') {
+      const body = await readBody(req);
+      if (body.name != null) product.name = String(body.name).trim().slice(0, 120) || product.name;
+      if (body.price != null && Number(body.price) > 0) product.price = Math.round(Number(body.price) * 100) / 100;
+      if (body.description != null) product.description = String(body.description).slice(0, 300);
+      if (body.active != null) product.active = Boolean(body.active);
+      product.updatedAt = now();
+      saveDb();
+      return sendJson(res, 200, { ok: true, product });
+    }
+    if (req.method === 'DELETE') {
+      db.products = db.products.filter((pr) => pr.id !== product.id);
+      saveDb();
+      return sendJson(res, 200, { ok: true });
+    }
+  }
+  if (resource === 'orders') {
+    if (!Array.isArray(db.orders)) db.orders = [];
+    if (req.method === 'GET') {
+      return sendJson(res, 200, { orders: db.orders.filter((o) => o.workspaceId === workspace.id) });
+    }
+    if (req.method === 'POST' && !parts[2]) {
+      const body = await readBody(req);
+      const product = db.products.find((pr) => pr.id === body.productId && pr.workspaceId === workspace.id && pr.active);
+      if (!product) return sendJson(res, 404, { ok: false, error: 'Produto não encontrado ou inativo.' });
+      const conv = body.conversationId
+        ? db.conversations.find((c) => c.id === body.conversationId && c.workspaceId === workspace.id) : null;
+      const created = await createPixOrder(workspace, conv, product);
+      if (!created.ok) return sendJson(res, 502, { ok: false, error: created.error });
+      if (conv && conv.channel !== 'simulador') {
+        const text = '🧾 Pedido: ' + product.name + ' — R$ ' + created.order.amount.toFixed(2).replace('.', ',') +
+          '\nPague com Pix copia e cola:\n' + (created.order.pixPayload || created.order.invoiceUrl);
+        pushMessage(conv, 'bot', text);
+        saveDb();
+        await sendChannelMessage(workspace, conv, text);
+      }
+      return sendJson(res, 200, { ok: true, order: created.order });
+    }
+    if (req.method === 'POST' && parts[2] && parts[3] === 'check') {
+      const order = db.orders.find((o) => o.id === parts[2] && o.workspaceId === workspace.id);
+      if (!order) return sendJson(res, 404, { ok: false, error: 'Pedido não encontrado.' });
+      const r = await workspaceAsaasFetch(workspace, `/payments/${encodeURIComponent(order.paymentId)}`);
+      if (!r.ok) return sendJson(res, 502, { ok: false, error: r.error || asaasError(r.data, r.status) });
+      if (['CONFIRMED', 'RECEIVED', 'RECEIVED_IN_CASH'].includes(r.data.status)) await markOrderPaid(order, r.data);
+      return sendJson(res, 200, { ok: true, order });
+    }
+  }
   if (resource === 'conversations' && parts[2] && parts[3] === 'reply' && req.method === 'POST') {
     const conv = db.conversations.find((c) => c.id === parts[2]);
     if (!inScope(conv, workspace)) return sendJson(res, 404, { ok: false, error: 'Conversa não encontrada.' });
@@ -3582,14 +3753,23 @@ async function handleApi(req, res, url) {
 
   /* ---------- integrações do workspace ---------- */
   if (resource === 'integrations') {
-    if (user.role !== 'admin') {
+    const isAdminUser = user.role === 'admin';
+    if (req.method === 'GET' && !parts[2]) {
+      const pub = publicIntegrations(workspace);
+      return sendJson(res, 200, { integrations: isAdminUser ? pub : { asaas: pub.asaas, quickReplies: pub.quickReplies } });
+    }
+    if (!isAdminUser && !(req.method === 'PUT' && !parts[2]) &&
+        !(req.method === 'POST' && parts[2] === 'asaas' && parts[3] === 'test')) {
       return sendJson(res, 403, { ok: false, error: 'Integrações são configuradas pela Techne. Fale com a gente para conectar uma ferramenta.' });
     }
-    if (req.method === 'GET' && !parts[2]) {
-      return sendJson(res, 200, { integrations: publicIntegrations(workspace) });
+    if (req.method === 'POST' && parts[2] === 'asaas' && parts[3] === 'test') {
+      const r = await workspaceAsaasFetch(workspace, '/customers?limit=1');
+      if (!r.ok) return sendJson(res, 502, { ok: false, error: r.error || asaasError(r.data, r.status) });
+      return sendJson(res, 200, { ok: true, environment: getIntegrations(workspace).asaas.environment });
     }
     if (req.method === 'PUT' && !parts[2]) {
-      const body = await readBody(req);
+      const rawBody = await readBody(req);
+      const body = isAdminUser ? rawBody : { asaas: rawBody.asaas, quickReplies: rawBody.quickReplies };
       const it = getIntegrations(workspace);
       const changed = [];
       const validUrl = (v) => {
@@ -3692,6 +3872,15 @@ async function handleApi(req, res, url) {
           if (dest === 'crm') it.crm.provider = String(body.crm.provider || '').trim().slice(0, 60);
           changed.push(dest);
         }
+      }
+      if (body.asaas && typeof body.asaas === 'object') {
+        if (String(body.asaas.apiKey || '').trim()) it.asaas.apiKey = String(body.asaas.apiKey).trim();
+        if (body.asaas.clearApiKey) it.asaas.apiKey = '';
+        it.asaas.environment = body.asaas.environment === 'production' ? 'production' : 'sandbox';
+        if (body.asaas.webhookToken != null && String(body.asaas.webhookToken).trim()) {
+          it.asaas.webhookToken = String(body.asaas.webhookToken).trim();
+        }
+        changed.push('Asaas (vendas)');
       }
       if (Array.isArray(body.quickReplies)) {
         it.quickReplies = body.quickReplies.map((q) => String(q).trim().slice(0, 500)).filter(Boolean).slice(0, 20);
@@ -4452,10 +4641,10 @@ var state={section:'dashboard',me:null,workspaceId:null,campaigns:[],editing:nul
   uploadingMedia:false};
 var SECTIONS=[
   ['dashboard','Dashboard','▦'],['campaigns','Campanhas e fluxos','⚡'],
-  ['inbox','Caixa de entrada','✉'],['leads','Leads','◎'],
+  ['inbox','Caixa de entrada','✉'],['leads','Leads','◎'],['sales','Vendas','🛒'],
   ['simulator','Simulador','◐'],['instagram','Instagram','⬢'],
   ['schedules','Agendamentos','▤'],['broadcasts','Disparos','➤'],['contacts','Contatos','☎'],
-  ['integrations','Integrações','⇄',true],
+  ['integrations','Integrações','⇄'],
   ['clients','Clientes','♟',true],['billing','Financeiro','$',true],['usage','Uso e custos','◔'],['audit','Auditoria','☰',true],
   ['subscription','Minha assinatura','$'],['settings','Minha conta','⚙']
 ];
@@ -4627,6 +4816,7 @@ async function render(){
     else if(state.section==='campaigns')await viewCampaigns(el);
     else if(state.section==='inbox')await viewInbox(el);
     else if(state.section==='leads')await viewLeads(el);
+    else if(state.section==='sales')await viewSales(el);
     else if(state.section==='simulator')viewSimulator(el);
     else if(state.section==='instagram')await viewInstagram(el);
     else if(state.section==='schedules')await viewSchedules(el);
@@ -4922,6 +5112,61 @@ async function saveCampaign(){
     else await api(scoped('/api/campaigns'),{method:'POST',body:JSON.stringify(c)});
     state.editing=null;state.visualEditor=false;toast('Campanha salva.');render();
   }catch(e){toast(e.message)}
+}
+
+function money(v){return 'R$ '+Number(v||0).toFixed(2).replace('.',',')}
+async function viewSales(el){
+  var d=await api(scoped('/api/products'));var o=await api(scoped('/api/orders'));
+  var paid=o.orders.filter(function(x){return x.status==='pago'});
+  var total=paid.reduce(function(a,x){return a+Number(x.amount||0)},0);
+  el.innerHTML='<h1>Vendas <span class="grad">pelo chat</span></h1>'
+    +'<p class="subtitle">Catálogo que o agente apresenta na conversa. Ao fechar o pedido, ele gera o Pix do seu Asaas e avisa quando pagar.</p>'
+    +(!d.asaasConfigured?'<div class="card" style="border-color:#f59e0b;margin-bottom:14px"><strong>⚠️ Configure sua chave do Asaas</strong>'
+      +'<p class="muted" style="margin:6px 0 10px">Sem a chave, o agente apresenta o catálogo mas não gera Pix. Cole sua chave em Integrações → Asaas (vendas pelo chat).</p>'
+      +'<button class="btn small" onclick="go(\\'integrations\\')">Ir para Integrações</button></div>':'')
+    +'<div class="grid" style="margin-bottom:14px">'
+    +'<div class="card"><div class="metric">'+money(total)+'</div><div class="metric-label">Vendido pelo chat</div></div>'
+    +'<div class="card"><div class="metric">'+paid.length+'</div><div class="metric-label">Pedidos pagos</div></div>'
+    +'<div class="card"><div class="metric">'+o.orders.filter(function(x){return x.status!=='pago'}).length+'</div><div class="metric-label">Aguardando pagamento</div></div></div>'
+    +'<div class="card" style="margin-bottom:14px"><h2>Catálogo</h2>'
+    +'<div class="row"><div><label>Produto/serviço</label><input id="prodName" placeholder="ex.: Corte + barba"></div>'
+    +'<div><label>Preço (R$)</label><input id="prodPrice" type="number" min="0" step="0.01" placeholder="49,90"></div>'
+    +'<div><label>Descrição (opcional)</label><input id="prodDesc" placeholder="ex.: válido de seg a qui"></div></div>'
+    +'<button class="btn" onclick="addProduct()">Adicionar ao catálogo</button>'
+    +(d.products.length?'<table style="margin-top:14px"><tr><th>Item</th><th>Preço</th><th>Status</th><th></th></tr>'
+      +d.products.map(function(pr){return '<tr><td><strong>'+esc(pr.name)+'</strong>'+(pr.description?'<div class="muted">'+esc(pr.description)+'</div>':'')+'</td>'
+        +'<td>'+money(pr.price)+'</td><td>'+(pr.active?'<span class="badge ok">ativo</span>':'<span class="badge neutral">pausado</span>')+'</td>'
+        +'<td style="white-space:nowrap"><button class="btn ghost small" onclick="toggleProduct(\\''+pr.id+'\\','+(pr.active?'false':'true')+')">'+(pr.active?'Pausar':'Ativar')+'</button> '
+        +'<button class="btn ghost small" onclick="deleteProduct(\\''+pr.id+'\\')">Excluir</button></td></tr>'}).join('')+'</table>'
+      :'<p class="muted" style="margin-top:12px">Nenhum item ainda. Adicione o primeiro acima.</p>')
+    +'</div>'
+    +'<div class="card"><h2>Pedidos</h2>'
+    +(o.orders.length?'<table><tr><th>Pedido</th><th>Cliente</th><th>Valor</th><th>Status</th><th>Data</th><th></th></tr>'
+      +o.orders.map(function(x){return '<tr><td><strong>'+esc(x.productName)+'</strong><div class="muted">'+esc(channelLabel(x.channel))+'</div></td>'
+        +'<td>'+esc(x.customerName||'')+'</td><td>'+money(x.amount)+'</td>'
+        +'<td>'+(x.status==='pago'?'<span class="badge ok">pago ✓</span>':'<span class="badge warn">aguardando</span>')+'</td>'
+        +'<td class="muted">'+fmtDate(x.createdAt)+'</td>'
+        +'<td>'+(x.status!=='pago'?'<button class="btn ghost small" onclick="checkOrder(\\''+x.id+'\\')">Verificar pagamento</button>':'')+'</td></tr>'}).join('')+'</table>'
+      :'<p class="muted">Nenhum pedido ainda. Quando o agente fechar uma venda, ela aparece aqui.</p>')
+    +'</div>';
+}
+async function addProduct(){
+  try{await api(scoped('/api/products'),{method:'POST',body:JSON.stringify({
+    name:document.getElementById('prodName').value,
+    price:Number(String(document.getElementById('prodPrice').value).replace(',','.')),
+    description:document.getElementById('prodDesc').value})});
+    toast('Item adicionado ao catálogo.');render();}catch(e){toast(e.message)}
+}
+async function toggleProduct(id,active){
+  try{await api(scoped('/api/products/'+id),{method:'PUT',body:JSON.stringify({active:active})});render();}catch(e){toast(e.message)}
+}
+async function deleteProduct(id){
+  if(!confirm('Excluir este item do catálogo?'))return;
+  try{await api(scoped('/api/products/'+id),{method:'DELETE'});toast('Item excluído.');render();}catch(e){toast(e.message)}
+}
+async function checkOrder(id){
+  try{var d=await api(scoped('/api/orders/'+id+'/check'),{method:'POST',body:'{}'});
+    toast(d.order.status==='pago'?'Pagamento confirmado! 🎉':'Ainda aguardando pagamento.');render();}catch(e){toast(e.message)}
 }
 async function viewInbox(el){
   var d=await api(scoped('/api/conversations'));
@@ -5549,8 +5794,37 @@ async function deleteSchedule(id){
   catch(e){toast(e.message)}
   render();
 }
+function asaasCard(it){
+  var a=it.asaas||{};
+  return '<div class="card"><div class="row"><div><h2>Asaas (vendas pelo chat)</h2>'
+    +'<p class="muted" style="line-height:1.6;margin:0">Sua chave do Asaas para gerar Pix na conversa e receber direto na sua conta. Cada empresa usa a sua chave.</p></div>'
+    +'<div style="flex:0 0 auto">'+intStatus(a.configured)+'</div></div>'
+    +'<label>Ambiente</label><select id="asaasEnv"><option value="sandbox"'+(a.environment!=='production'?' selected':'')+'>Sandbox (teste)</option>'
+    +'<option value="production"'+(a.environment==='production'?' selected':'')+'>Produção</option></select>'
+    +'<label>Chave de API do Asaas</label><input id="asaasKey" type="password" autocomplete="off" placeholder="'
+    +(a.hasApiKey?'Chave configurada — deixe vazio para manter':'$aact_... (Asaas → Integrações → API)')+'">'
+    +'<label>Token do webhook (opcional, recomendado)</label><input id="asaasWhToken" type="password" autocomplete="off" placeholder="'
+    +(a.hasWebhookToken?'Token configurado — vazio mantém':'Crie um token e use o mesmo no Asaas')+'">'
+    +'<p class="muted" style="line-height:1.6">No Asaas, em <strong>Integrações → Webhooks</strong>, cadastre esta URL (eventos de pagamento) com o mesmo token:<br><code>'+esc(a.webhookUrl||'')+'</code></p>'
+    +'<div style="display:flex;gap:9px;flex-wrap:wrap"><button class="btn" onclick="saveAsaas()">Salvar</button>'
+    +'<button class="btn ghost" onclick="testAsaas()">Testar conexão</button></div></div>';
+}
+function saveAsaas(){
+  saveIntegration({asaas:{environment:document.getElementById('asaasEnv').value,
+    apiKey:document.getElementById('asaasKey').value,
+    webhookToken:document.getElementById('asaasWhToken').value}},'Pronto! Asaas salvo.');
+}
+async function testAsaas(){
+  try{var d=await api(scoped('/api/integrations/asaas/test'),{method:'POST',body:'{}'});
+    toast('Asaas conectado ('+(d.environment==='production'?'produção':'sandbox')+').');}catch(e){toast(e.message)}
+}
 async function viewIntegrations(el){
   var d=await api(scoped('/api/integrations'));var it=d.integrations;
+  if(!isAdmin()){
+    el.innerHTML='<h1>Integrações</h1><p class="subtitle">Configure aqui o recebimento das suas vendas pelo chat.</p>'
+      +'<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr))">'+asaasCard(it)+'</div>';
+    return;
+  }
   var ev=function(name,label){
     return '<label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin:6px 0">'
       +'<input type="checkbox" class="whEvent" value="'+name+'" style="width:auto;margin:0"'
@@ -5634,6 +5908,7 @@ async function viewIntegrations(el){
     +'<button class="btn" onclick="saveAi()">Salvar</button>'
     +'<button class="btn ghost" onclick="testIntegration(\\'ai\\')">Testar chave</button></div></div>'
 
+    +asaasCard(it)
     +'<div class="card"><div class="row"><div><h2>Atendimento: follow-up, horário e respostas rápidas</h2>'
     +'<p class="muted" style="line-height:1.6;margin:0">Recupere quem parou de responder, avise fora do horário e responda rápido na Caixa de entrada.</p></div>'
     +'<div style="flex:0 0 auto">'+intStatus(it.followUp.enabled||it.businessHours.enabled)+'</div></div>'
@@ -6733,6 +7008,29 @@ const server = http.createServer(async (req, res) => {
         else void handleMessengerWebhook(payload);
         return;
       }
+    }
+    if (url.pathname === '/webhook/asaas-vendas' && req.method === 'POST') {
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
+      let payload = {};
+      try { payload = JSON.parse(raw || '{}'); } catch { /* inválido */ }
+      const wsId = url.searchParams.get('workspaceId') || '';
+      const ws = db.workspaces.find((w) => w.id === wsId);
+      const cfg = ws ? getIntegrations(ws).asaas : null;
+      const token = req.headers['asaas-access-token'] || '';
+      if (!ws || (cfg.webhookToken && token !== cfg.webhookToken)) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ ok: false }));
+      }
+      const payment = payload.payment || {};
+      const order = (db.orders || []).find((o) => o.workspaceId === ws.id &&
+        (o.id === payment.externalReference || o.paymentId === payment.id));
+      if (order && ['PAYMENT_CONFIRMED', 'PAYMENT_RECEIVED'].includes(payload.event || '')) {
+        await markOrderPaid(order, payment);
+      }
+      console.log('[vendas] webhook evento=' + (payload.event || '') + ' workspace=' + ws.slug);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ ok: true }));
     }
     if (url.pathname === '/webhook/asaas' && req.method === 'POST') {
       const b = billingSettings();
