@@ -4425,7 +4425,7 @@ function renderChrome(){
       :'<span class="avatar" style="width:'+size+'px;height:'+size+'px">'+esc(initials(w.name))+'</span>'}
   document.getElementById('workspacePicker').innerHTML=isAdmin
     ? '<div style="position:relative;margin-top:8px">'
-      +'<button onclick="document.getElementById(\'wsMenu\').style.display=document.getElementById(\'wsMenu\').style.display===\'block\'?\'none\':\'block\'" '
+      +'<button onclick="document.getElementById(\\'wsMenu\\').style.display=document.getElementById(\\'wsMenu\\').style.display===\\'block\\'?\\'none\\':\\'block\\'" '
       +'style="display:flex;align-items:center;gap:10px;width:100%;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.2);color:#fff;border-radius:12px;padding:8px 12px;cursor:pointer;text-align:left">'
       +wsAvatar(cur,34)+'<span style="flex:1;min-width:0"><b style="display:block;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">'+esc(cur.name)+'</b>'
       +'<small style="color:#9fb3cc">'+(cur.instagram&&cur.instagram.username?'@'+esc(cur.instagram.username):'sem Instagram conectado')+'</small></span><span>▾</span></button>'
