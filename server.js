@@ -4747,6 +4747,100 @@ const PAGE = `<!doctype html>
   @media (max-width:420px){
     .grid{grid-template-columns:1fr}
   }
+
+  /* ===== Sistema de design Techne (repaginada elegante) ===== */
+  :root{
+    --bg:#f4f6f8;--panel:#ffffff;--ink:#12233f;--text:#22303f;--muted:#64748a;
+    --line:#e2e8f0;--accent:#0e7490;--accent-dark:#155e75;--accent-soft:#ecf6f8;
+    --ok:#15803d;--warn:#b45309;--danger:#b91c1c;--radius:16px;
+    --shadow:0 1px 2px rgba(18,35,63,.05),0 8px 24px -12px rgba(18,35,63,.14);
+    --btn-h:42px;--btn-h-small:34px;--btn-radius:10px;
+  }
+  body.dark{
+    --bg:#0d131c;--panel:#16202e;--ink:#e9eff7;--text:#d7e1ec;--muted:#93a5ba;
+    --line:#263448;--accent:#1f9dc0;--accent-dark:#17809f;--accent-soft:#12303c;
+    --shadow:0 1px 2px rgba(0,0,0,.35),0 10px 28px -12px rgba(0,0,0,.55);
+  }
+  body{font-size:15px;line-height:1.55;letter-spacing:-.003em}
+  h1{font-weight:800} h2{font-weight:750;letter-spacing:-.01em}
+  .subtitle{font-size:14.5px}
+  /* botoes: um padrao so, em todo o app */
+  .btn,.btn-cta,.btn-ghost-dark{
+    display:inline-flex;align-items:center;justify-content:center;gap:8px;
+    min-height:var(--btn-h);padding:0 18px;border-radius:var(--btn-radius);
+    font-size:14px;font-weight:700;line-height:1;letter-spacing:.005em;
+    border:1px solid transparent;cursor:pointer;text-decoration:none;white-space:nowrap;
+    transition:background .15s ease,border-color .15s ease,color .15s ease,box-shadow .15s ease,transform .1s ease;
+  }
+  .btn{background:var(--accent);color:#fff;border-color:var(--accent);box-shadow:0 1px 2px rgba(14,116,144,.25)}
+  .btn:hover{background:var(--accent-dark);border-color:var(--accent-dark)}
+  .btn:active{transform:translateY(1px);box-shadow:none}
+  .btn.ghost{background:var(--panel);color:var(--accent-dark);border-color:#c4d8df;box-shadow:none}
+  .btn.ghost:hover{background:var(--accent-soft);border-color:#9fc3cd;color:var(--accent-dark)}
+  body.dark .btn.ghost{color:#7dd3e8;border-color:#2c4a56}
+  body.dark .btn.ghost:hover{background:#12303c;border-color:#3a6575;color:#a5e3f2}
+  .btn.danger{background:var(--panel);color:var(--danger);border-color:#efc7c7;box-shadow:none}
+  .btn.danger:hover{background:#fdf2f2;border-color:#e2a3a3;color:var(--danger)}
+  body.dark .btn.danger{border-color:#5b2b2b}
+  body.dark .btn.danger:hover{background:#2c1717;border-color:#7a3a3a}
+  .btn.success{background:var(--ok);border-color:var(--ok);color:#fff}
+  .btn.success:hover{background:#166534;border-color:#166534}
+  .btn.small{min-height:var(--btn-h-small);padding:0 13px;font-size:13px;border-radius:9px}
+  .btn[disabled],.btn:disabled{opacity:.55;cursor:not-allowed;transform:none}
+  .btn:focus-visible,.btn-cta:focus-visible,.btn-ghost-dark:focus-visible,
+  button:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+  .btn-cta{background:var(--accent);color:#fff;min-height:48px;padding:0 24px;font-size:15px}
+  .btn-cta:hover{background:var(--accent-dark);transform:translateY(-1px);box-shadow:0 10px 22px -8px rgba(14,116,144,.55)}
+  .btn-ghost-dark{background:transparent;color:#e6edf7;border-color:rgba(255,255,255,.35);min-height:48px;padding:0 22px;font-size:15px}
+  .btn-ghost-dark:hover{border-color:#67e8f9;color:#67e8f9;transform:translateY(-1px)}
+  .login-card .btn{min-height:48px;font-size:15px}
+  .flow-palette button,.quick button{
+    display:inline-flex;align-items:center;min-height:var(--btn-h-small);padding:0 14px;
+    border-radius:999px;border:1px solid #c4d8df;background:var(--panel);color:var(--accent-dark);
+    font-size:13px;font-weight:700;cursor:pointer;transition:all .15s ease}
+  .flow-palette button:hover,.quick button:hover{background:var(--accent-soft);border-color:#9fc3cd}
+  body.dark .flow-palette button,body.dark .quick button{color:#7dd3e8;border-color:#2c4a56}
+  .collapse-btn{border-radius:var(--btn-radius);min-height:38px;font-size:13px}
+  .flow-canvas.expanded .flow-close{border-radius:var(--btn-radius);min-height:var(--btn-h);padding:0 18px;font-weight:700}
+  .bell-btn{width:42px;height:42px}
+  /* cards, tabelas, formularios */
+  .card{border-radius:var(--radius);padding:22px}
+  .card.hover:hover{border-color:#c9d6e2;box-shadow:0 4px 10px rgba(18,35,63,.06),0 16px 34px -16px rgba(18,35,63,.22)}
+  body.dark .card.hover:hover{border-color:#33465e}
+  .hero{border-radius:18px}
+  table{font-size:14px}
+  th{padding:10px 10px;font-weight:700}
+  td{padding:13px 10px}
+  .conv:hover td{background:var(--accent-soft)}
+  input,select,textarea{border-radius:var(--btn-radius);padding:11px 13px;border-color:#ccd6e0;transition:border-color .15s ease,box-shadow .15s ease}
+  input:hover,select:hover,textarea:hover{border-color:#aebfd0}
+  input:focus,select:focus,textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(14,116,144,.16)}
+  label{font-size:13px;font-weight:650;color:var(--text)}
+  .badge{padding:4px 11px;font-size:12px;font-weight:650}
+  .badge.on{background:#e7f6ec;color:#166534}
+  .badge.off{background:#fdecec;color:#b91c1c}
+  .badge.neutral{background:#eef2f6;color:#5b6b82}
+  body.dark .badge.on{background:#123324;color:#4ade80}
+  body.dark .badge.off{background:#331818;color:#f87171}
+  body.dark .badge.neutral{background:#1d2a3c;color:#a9bccd}
+  .tag{background:var(--accent-soft);border:1px solid #c8e2e9;color:var(--accent-dark);font-weight:600;padding:3px 11px}
+  body.dark .tag{border-color:#2c4a56;color:#7dd3e8}
+  .step{border-radius:14px;background:var(--panel)}
+  .banner{border-radius:14px}
+  .nav-item{border-radius:10px;font-weight:600;min-height:42px}
+  .nav-item.active{background:rgba(255,255,255,.14);box-shadow:inset 2px 0 0 #22a7c9}
+  .sidebar{background:#101f38}
+  .topbar{background:#101f38;border-bottom:2px solid var(--accent)}
+  .metric{font-weight:800}
+  #toast{border-radius:12px;background:#101f38}
+  .alert-card{border-radius:14px}
+  @media (max-width:900px){
+    .card{padding:18px}
+    .btn{min-height:44px}
+    .btn.small{min-height:38px}
+    .btn-cta,.btn-ghost-dark{width:100%}
+    .cta-row{flex-direction:column;align-items:stretch}
+  }
 </style>
 </head>
 <body>
