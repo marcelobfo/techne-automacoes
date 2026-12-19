@@ -2022,6 +2022,8 @@ function sanitizeSchedule(input, workspaceId, existing) {
       scheduledAt: when.toISOString(),
       status: 'agendado',
       containerId: null, mediaId: null, error: '',
+      metrics: existing ? (existing.metrics || null) : null,
+      metricsError: existing ? (existing.metricsError || '') : '',
       publishedAt: null,
       createdAt: existing ? existing.createdAt : now(),
       updatedAt: now(),
@@ -2156,6 +2158,109 @@ async function publishSchedule(schedule, actor) {
   } catch (err) {
     return fail('Falha de rede ao falar com a Meta. Tente de novo em instantes.');
   }
+}
+
+
+/* ---- Métricas das publicações (views, curtidas, destaque) ---- */
+const METRICS_STALE_MS = 60 * 60 * 1000; // 1h ao abrir a tela
+function emptyMetrics() {
+  return { views: null, likes: null, comments: null, shares: null, saves: null,
+    reach: null, permalink: '', updatedAt: null };
+}
+function metricNumber(v) {
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
+}
+async function fetchScheduleMetrics(workspace, schedule) {
+  const ig = normalizeInstagram(workspace.instagram);
+  if (!schedule.mediaId) return { ok: false, error: 'Publicação sem ID de mídia.' };
+  if (!ig.accessToken) return { ok: false, error: 'Instagram não conectado neste espaço.' };
+  const metrics = { ...emptyMetrics(), ...(schedule.metrics || {}) };
+  let gotSomething = false;
+  let lastError = '';
+  try {
+    const basic = await graphFetch(
+      `/${encodeURIComponent(schedule.mediaId)}?fields=id,permalink,media_type,media_product_type,like_count,comments_count`,
+      { token: ig.accessToken });
+    if (basic.ok) {
+      gotSomething = true;
+      metrics.likes = metricNumber(basic.data.like_count);
+      metrics.comments = metricNumber(basic.data.comments_count);
+      if (basic.data.permalink) metrics.permalink = String(basic.data.permalink).slice(0, 500);
+    } else lastError = graphErrorDetail(basic.data, basic.status);
+    // Insights: "views" é a métrica atual; conjuntos antigos como reserva.
+    const isReel = schedule.type === 'reel';
+    const metricSets = [
+      'views,reach,saved,shares',
+      isReel ? 'plays,reach,saved,shares' : 'impressions,reach,saved',
+      'reach,saved',
+    ];
+    for (const set of metricSets) {
+      const ins = await graphFetch(
+        `/${encodeURIComponent(schedule.mediaId)}/insights?metric=${set}`,
+        { token: ig.accessToken });
+      if (!ins.ok) { lastError = graphErrorDetail(ins.data, ins.status); continue; }
+      const byName = {};
+      for (const item of (ins.data && ins.data.data) || []) {
+        const v = item.values && item.values[0] ? item.values[0].value : null;
+        byName[item.name] = metricNumber(v);
+      }
+      if (byName.views != null) metrics.views = byName.views;
+      else if (byName.plays != null) metrics.views = byName.plays;
+      else if (byName.impressions != null) metrics.views = byName.impressions;
+      if (byName.reach != null) metrics.reach = byName.reach;
+      if (byName.saved != null) metrics.saves = byName.saved;
+      if (byName.shares != null) metrics.shares = byName.shares;
+      gotSomething = true;
+      break;
+    }
+  } catch (err) {
+    lastError = err.message;
+  }
+  if (!gotSomething) {
+    schedule.metricsError = ('Não consegui buscar as métricas agora (' + lastError + ').').slice(0, 400);
+    schedule.updatedAt = now();
+    return { ok: false, error: schedule.metricsError };
+  }
+  metrics.updatedAt = now();
+  schedule.metrics = metrics;
+  schedule.metricsError = '';
+  schedule.updatedAt = now();
+  return { ok: true };
+}
+async function refreshWorkspaceMetrics(workspace, { force = false, maxAgeMs = METRICS_STALE_MS, sinceDays = null } = {}) {
+  const cutoff = sinceDays ? Date.now() - sinceDays * 24 * 3600 * 1000 : null;
+  const targets = db.schedules.filter((sch) => {
+    if (sch.workspaceId !== workspace.id || sch.status !== 'publicado' || !sch.mediaId) return false;
+    if (cutoff) {
+      const when = new Date(sch.publishedAt || sch.scheduledAt).getTime();
+      if (!Number.isFinite(when) || when < cutoff) return false;
+    }
+    if (!force && sch.metrics && sch.metrics.updatedAt &&
+        Date.now() - new Date(sch.metrics.updatedAt).getTime() < maxAgeMs) return false;
+    return true;
+  });
+  let refreshed = 0; let failed = 0;
+  for (const sch of targets) {
+    const r = await fetchScheduleMetrics(workspace, sch);
+    if (r.ok) refreshed += 1; else failed += 1;
+  }
+  if (targets.length) saveDb();
+  return { total: targets.length, refreshed, failed };
+}
+let metricsRefreshRunning = false;
+async function runMetricsRefresh() {
+  if (metricsRefreshRunning) return;
+  metricsRefreshRunning = true;
+  try {
+    for (const ws of db.workspaces) {
+      if (!ws.active) continue;
+      const r = await refreshWorkspaceMetrics(ws, { maxAgeMs: 6 * 3600 * 1000, sinceDays: 30 });
+      if (r.total) console.log(`[metricas] workspace=${ws.slug} atualizadas=${r.refreshed} falhas=${r.failed}`);
+    }
+  } catch (err) {
+    console.error('[metricas] erro na atualização periódica:', err.message);
+  } finally { metricsRefreshRunning = false; }
 }
 
 /* Scheduler: a cada 60s publica os vencidos; roda também na subida. */
@@ -3950,6 +4055,15 @@ async function handleApi(req, res, url) {
       saveDb();
       return sendJson(res, 201, { schedule: publicSchedule(schedule) });
     }
+    if (req.method === 'POST' && parts[2] === 'metrics' && parts[3] === 'refresh') {
+      const force = url.searchParams.get('force') !== '0';
+      const result = await refreshWorkspaceMetrics(workspace, { force });
+      const list = db.schedules
+        .filter((sch) => sch.workspaceId === workspace.id)
+        .sort((a, b) => a.scheduledAt.localeCompare(b.scheduledAt))
+        .map(publicSchedule);
+      return sendJson(res, 200, { ok: true, ...result, schedules: list });
+    }
     const schedule = db.schedules.find((sch) => sch.id === parts[2]);
     if (!inScope(schedule, workspace)) return sendJson(res, 404, { ok: false, error: 'Agendamento não encontrado.' });
     if (req.method === 'GET' && !parts[3]) return sendJson(res, 200, { schedule: publicSchedule(schedule) });
@@ -4834,6 +4948,19 @@ const PAGE = `<!doctype html>
   .metric{font-weight:800}
   #toast{border-radius:12px;background:#101f38}
   .alert-card{border-radius:14px}
+
+  /* metricas das publicacoes */
+  .post-metrics{display:flex;gap:14px;flex-wrap:wrap;margin-top:8px;font-size:13px;color:var(--text)}
+  .post-metrics span{white-space:nowrap}
+  .post-metrics b{font-weight:800}
+  .badge.star{background:#fef3c7;color:#92400e}
+  body.dark .badge.star{background:#3a2c10;color:#fbbf24}
+  tr.top-post td{background:#fffbeb}
+  body.dark tr.top-post td{background:#2a2110}
+  .metrics-summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:14px;margin:0 0 18px}
+  .metrics-summary .card{padding:16px 18px}
+  .metrics-summary .metric{font-size:26px;line-height:1.15}
+  .metrics-summary .metric-label{color:var(--muted);font-size:13px;margin-top:2px}
   @media (max-width:900px){
     .card{padding:18px}
     .btn{min-height:44px}
@@ -5015,7 +5142,7 @@ const PAGE = `<!doctype html>
 <script>
 var state={section:'dashboard',me:null,workspaceId:null,campaigns:[],editing:null,editingSchedule:null,schedules:[],
   simSession:null,simChannel:'direct',simMessages:[],clients:[],previewId:null,igUsername:'',
-  uploadingMedia:false,events:[],unreadEvents:0,eventsSince:null,eventsTimer:null,alertCards:[]};
+  uploadingMedia:false,events:[],unreadEvents:0,eventsSince:null,eventsTimer:null,alertCards:[],scheduleSort:'data'};
 var SECTIONS=[
   ['dashboard','Dashboard','▦'],['campaigns','Campanhas e fluxos','⚡'],
   ['inbox','Caixa de entrada','✉'],['leads','Leads','◎'],['sales','Vendas','🛒'],
@@ -6147,10 +6274,75 @@ function updateSchedulePreview(){
   });
 }
 function togglePreview(id){state.previewId=state.previewId===id?null:id;render()}
+
+function fmtNum(n){if(n==null||isNaN(n))return '—';return Number(n).toLocaleString('pt-BR')}
+function scheduleViews(sch){return sch.metrics&&sch.metrics.views!=null?Number(sch.metrics.views):null}
+function topScheduleId(list){
+  var best=null,bestViews=-1;
+  list.forEach(function(sch){
+    var v=scheduleViews(sch);
+    if(sch.status==='publicado'&&v!=null&&v>bestViews){bestViews=v;best=sch.id}
+  });
+  return best;
+}
+function postMetricsHtml(sch,isTop){
+  if(sch.status!=='publicado')return '';
+  var m=sch.metrics;
+  if(!m||!m.updatedAt){
+    return '<div class="muted" style="font-size:12.5px;margin-top:8px">Métricas ainda não buscadas — clique em Atualizar métricas.</div>'
+      +(sch.metricsError?'<div class="warn" style="font-size:12.5px;margin-top:4px;max-width:340px">'+esc(friendly(sch.metricsError))+'</div>':'');
+  }
+  var parts=['<span>👁 <b>'+fmtNum(m.views)+'</b> views</span>',
+    '<span>❤ <b>'+fmtNum(m.likes)+'</b></span>',
+    '<span>💬 <b>'+fmtNum(m.comments)+'</b></span>'];
+  if(m.shares!=null)parts.push('<span>↗ <b>'+fmtNum(m.shares)+'</b> compartilhamentos</span>');
+  if(m.saves!=null)parts.push('<span>🔖 <b>'+fmtNum(m.saves)+'</b> salvos</span>');
+  if(m.reach!=null)parts.push('<span>Alcance <b>'+fmtNum(m.reach)+'</b></span>');
+  return '<div class="post-metrics">'+parts.join('')+'</div>'
+    +'<div class="muted" style="font-size:12px;margin-top:4px">métricas atualizadas em '+esc(fmtDate(m.updatedAt))
+    +(m.permalink?' · <a href="'+esc(m.permalink)+'" target="_blank" rel="noopener">ver no Instagram</a>':'')+'</div>'
+    +(sch.metricsError?'<div class="warn" style="font-size:12.5px;margin-top:4px;max-width:340px">'+esc(friendly(sch.metricsError))+'</div>':'');
+}
+function metricsSummaryHtml(list){
+  var published=list.filter(function(sch){return sch.status==='publicado'});
+  if(!published.length)return '';
+  var withViews=published.filter(function(sch){return scheduleViews(sch)!=null});
+  var total=withViews.reduce(function(acc,sch){return acc+scheduleViews(sch)},0);
+  var avg=withViews.length?Math.round(total/withViews.length):null;
+  var topId=topScheduleId(list);
+  var top=published.filter(function(sch){return sch.id===topId})[0];
+  return '<div class="metrics-summary">'
+    +'<div class="card"><div class="metric">'+fmtNum(withViews.length?total:null)+'</div><div class="metric-label">👁 Views no total ('+published.length+' publicação(ões))</div></div>'
+    +'<div class="card"><div class="metric">'+fmtNum(avg)+'</div><div class="metric-label">Média de views por post</div></div>'
+    +'<div class="card"><div class="metric">'+(top?fmtNum(scheduleViews(top)):'—')+'</div><div class="metric-label">⭐ Mais destaque'
+    +(top?': '+esc((top.caption||SCHEDULE_LABELS[top.type]||'').slice(0,60)):'')+'</div></div>'
+    +'</div>';
+}
+async function refreshScheduleMetrics(force){
+  var btn=document.getElementById('metricsBtn');
+  if(btn){btn.disabled=true;btn.textContent='Atualizando métricas…'}
+  try{
+    var d=await api(scoped('/api/schedules/metrics/refresh'+(force?'':'?force=0')),{method:'POST',body:'{}'});
+    if(force)toast(d.total?(d.refreshed+' publicação(ões) atualizadas'+(d.failed?', '+d.failed+' sem métricas':'')+'.'):'Nenhuma publicação para atualizar ainda.');
+  }catch(e){if(force)toast(e.message)}
+  render();
+}
+function sortSchedules(mode){state.scheduleSort=mode;render()}
 async function viewSchedules(el){
   var d=await api(scoped('/api/schedules'));state.schedules=d.schedules;state.igUsername=d.instagramUsername||'';
   if(state.editingSchedule!==null)return viewScheduleEditor(el);
-  var rows=d.schedules.map(function(sch){
+  var stale=d.schedules.some(function(sch){
+    return sch.status==='publicado'&&sch.mediaId&&
+      (!sch.metrics||!sch.metrics.updatedAt||Date.now()-new Date(sch.metrics.updatedAt).getTime()>3600e3);
+  });
+  if(stale&&!state.metricsAutoTried){state.metricsAutoTried=true;refreshScheduleMetrics(false)}
+  var topId=topScheduleId(d.schedules);
+  var ordered=d.schedules.slice();
+  if(state.scheduleSort==='views')ordered.sort(function(a,b){
+    var va=scheduleViews(a),vb=scheduleViews(b);
+    return (vb==null?-1:vb)-(va==null?-1:va);
+  });
+  var rows=ordered.map(function(sch){
     var st=SCHEDULE_STATUS[sch.status]||[sch.status,'neutral'];
     var actions='<button class="btn ghost small" onclick="togglePreview(\\''+sch.id+'\\')">'
       +(state.previewId===sch.id?'Fechar prévia':'Prévia')+'</button> ';
@@ -6162,8 +6354,11 @@ async function viewSchedules(el){
       actions+='<button class="btn ghost small" onclick="cancelSchedule(\\''+sch.id+'\\')">Cancelar</button> ';
     if(sch.status!=='publicando')
       actions+='<button class="btn danger small" onclick="deleteSchedule(\\''+sch.id+'\\')">Excluir</button>';
-    return '<tr><td><strong>'+esc(SCHEDULE_LABELS[sch.type]||sch.type)+'</strong>'
+    var isTop=sch.id===topId;
+    return '<tr'+(isTop?' class="top-post"':'')+'><td><strong>'+esc(SCHEDULE_LABELS[sch.type]||sch.type)+'</strong>'
+      +(isTop?' <span class="badge star">⭐ Mais destaque</span>':'')
       +'<div class="muted" style="font-size:13px;max-width:340px">'+esc((sch.caption||'').slice(0,110))+'</div>'
+      +postMetricsHtml(sch,isTop)
       +'<div style="font-size:12px"><a href="'+esc(sch.mediaUrl)+'" target="_blank" rel="noopener">ver mídia</a></div></td>'
       +'<td>'+esc(fmtDate(sch.scheduledAt))
       +(sch.publishedAt?'<div class="muted" style="font-size:12.5px">publicado em '+esc(fmtDate(sch.publishedAt))+'</div>':'')+'</td>'
@@ -6182,8 +6377,15 @@ async function viewSchedules(el){
     +(d.instagramConnected
       ? '<p class="muted">Conta conectada: <strong>@'+esc(d.instagramUsername||'')+'</strong></p>'
       : '<div class="banner err">Seu Instagram ainda não está conectado. Conecte na tela Instagram para os posts saírem.</div>')
-    +'<p style="display:flex;gap:9px;flex-wrap:wrap"><button class="btn" onclick="newSchedule()">+ Novo agendamento</button>'
-    +'<button class="btn ghost" onclick="toggleAiCreative()">✦ Criar post com IA</button></p>'
+    +metricsSummaryHtml(d.schedules)
+    +'<p style="display:flex;gap:9px;flex-wrap:wrap;align-items:center"><button class="btn" onclick="newSchedule()">+ Novo agendamento</button>'
+    +'<button class="btn ghost" onclick="toggleAiCreative()">✦ Criar post com IA</button>'
+    +'<button class="btn ghost" id="metricsBtn" onclick="refreshScheduleMetrics(true)">↻ Atualizar métricas</button>'
+    +'<label style="display:flex;gap:7px;align-items:center;margin:0">Ordenar por '
+    +'<select style="width:auto;margin:0" onchange="sortSchedules(this.value)">'
+    +'<option value="data"'+(state.scheduleSort!=='views'?' selected':'')+'>Data</option>'
+    +'<option value="views"'+(state.scheduleSort==='views'?' selected':'')+'>Mais views</option>'
+    +'</select></label></p>'
     +'<div id="aiCreativePanel" class="card hidden" style="margin-bottom:18px">'
     +'<h2>Criar criativo com IA</h2>'
     +'<p class="muted" style="line-height:1.6">Descreva o post do seu negócio e a IA cria a imagem e a legenda. '
@@ -7751,6 +7953,8 @@ dbReady.then(() => server.listen(PORT, () => {
   setInterval(pruneConversations, 3600 * 1000).unref();
   setInterval(() => { void runFollowUps(); }, 5 * 60 * 1000).unref();
   setInterval(() => { void runBroadcastScheduler(); }, 60 * 1000).unref();
+  setInterval(() => { void runMetricsRefresh(); }, 6 * 3600 * 1000).unref();
+  setTimeout(() => { void runMetricsRefresh(); }, 90 * 1000).unref();
   void runBroadcastScheduler();
   console.log(`Techne Automações ouvindo na porta ${PORT} (dados em ${DATA_DIR})`);
   if (!ADMIN_EMAIL || !ADMIN_PASSWORD) {
