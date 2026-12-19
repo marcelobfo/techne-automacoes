@@ -1723,6 +1723,7 @@ function sanitizeSchedule(input, workspaceId, existing) {
       id: existing ? existing.id : uid('post'),
       workspaceId, type, mediaUrl,
       caption: String(input.caption || '').slice(0, 2200),
+        crossPostFacebook: input.crossPostFacebook !== false,
       scheduledAt: when.toISOString(),
       status: 'agendado',
       containerId: null, mediaId: null, error: '',
@@ -1756,6 +1757,38 @@ function publishErrorMessage(data, status) {
  * pronto (polling com limite) e publica. Marca "publicando" ANTES para o
  * scheduler nunca duplicar. Erro fica guardado no próprio agendamento.
  */
+
+/* Publicação cruzada na Página do Facebook vinculada ao Instagram. */
+async function publishToFacebookPage(workspace, schedule) {
+  const ig = normalizeInstagram(workspace.instagram);
+  const pages = await graphFetch('/me/accounts?fields=id,name,access_token,instagram_business_account{id,username}', { token: ig.accessToken });
+  const list = (pages.data && pages.data.data) || [];
+  const page = list.find((pg) => pg.instagram_business_account &&
+    String(pg.instagram_business_account.id) === String(ig.accountId)) || list[0];
+  if (!page) return { ok: false, error: 'Nenhuma Página do Facebook vinculada encontrada.' };
+  const token = page.access_token || ig.accessToken;
+  if (schedule.type === 'reel') {
+    const start = await graphFetch(`/${encodeURIComponent(page.id)}/video_reels`, {
+      method: 'POST', token, form: { upload_phase: 'start' } });
+    const videoId = start.data && start.data.video_id;
+    if (!start.ok || !videoId) return { ok: false, error: publishErrorMessage(start.data, start.status) };
+    const up = await fetch(`https://rupload.facebook.com/video-upload/${GRAPH_API_VERSION}/${videoId}`, {
+      method: 'POST',
+      headers: { Authorization: 'OAuth ' + token, file_url: schedule.mediaUrl },
+      signal: AbortSignal.timeout(120000) });
+    if (!up.ok) return { ok: false, error: 'Upload do Reel para a Página recusado (HTTP ' + up.status + ').' };
+    const finish = await graphFetch(`/${encodeURIComponent(page.id)}/video_reels`, {
+      method: 'POST', token,
+      form: { upload_phase: 'finish', video_id: videoId, video_state: 'PUBLISHED', description: schedule.caption } });
+    if (!finish.ok) return { ok: false, error: publishErrorMessage(finish.data, finish.status) };
+    return { ok: true, pageName: page.name, id: String(videoId) };
+  }
+  const photo = await graphFetch(`/${encodeURIComponent(page.id)}/photos`, {
+    method: 'POST', token, form: { url: schedule.mediaUrl, caption: schedule.caption } });
+  if (!photo.ok || !photo.data.id) return { ok: false, error: publishErrorMessage(photo.data, photo.status) };
+  return { ok: true, pageName: page.name, id: String(photo.data.post_id || photo.data.id) };
+}
+
 async function publishSchedule(schedule, actor) {
   const workspace = db.workspaces.find((w) => w.id === schedule.workspaceId);
   const fail = (message) => {
@@ -1809,6 +1842,14 @@ async function publishSchedule(schedule, actor) {
     if (!published.ok || !published.data.id) return fail(publishErrorMessage(published.data, published.status));
     schedule.status = 'publicado';
     schedule.mediaId = String(published.data.id);
+    if (schedule.crossPostFacebook !== false && !schedule.facebookPostId) {
+      try {
+        const fb = await publishToFacebookPage(workspace, schedule);
+        if (fb.ok) { schedule.facebookPostId = fb.id; schedule.facebookPage = fb.pageName; schedule.facebookError = ''; }
+        else schedule.facebookError = fb.error;
+        console.log(`[agendamentos] facebook workspace=${workspace.slug}: ${fb.ok ? 'ok' : fb.error}`);
+      } catch (err) { schedule.facebookError = 'Falha ao publicar na Página: ' + err.message; }
+    }
     schedule.publishedAt = now();
     schedule.error = '';
     schedule.updatedAt = now();
@@ -5239,6 +5280,7 @@ function viewScheduleEditor(el){
     +'<label>ou cole o link público (https)</label>'
     +'<input id="schMedia" placeholder="https://seudominio.com.br/video.mp4" value="'+esc(sch.mediaUrl||'')+'" oninput="updateSchedulePreview()">'
     +'<label>Legenda</label><textarea id="schCaption" rows="5" maxlength="2200" placeholder="Escreva a legenda com hashtags… ou descreva o post e clique em Gerar legenda com IA" oninput="updateSchedulePreview()">'+esc(sch.caption||'')+'</textarea>'
+    +'<label style="display:flex;gap:9px;align-items:center;margin:12px 0;cursor:pointer"><input type="checkbox" id="schCrossFb" style="width:auto;margin:0"'+(sch.crossPostFacebook!==false?' checked':'')+'> Publicar também na Página do Facebook vinculada</label>'
     +'<div style="margin:8px 0 4px"><button class="btn ghost small" id="aiCaptionBtn" onclick="generateAiCaption()">✦ Gerar legenda com IA</button>'
     +'<span id="aiCaptionMsg" class="muted" style="margin-left:9px"></span></div>'
     +'<label>Data e hora da publicação</label>'
@@ -5256,6 +5298,7 @@ async function saveSchedule(){
   var body={type:document.getElementById('schType').value,
     mediaUrl:document.getElementById('schMedia').value.trim(),
     caption:document.getElementById('schCaption').value,
+    crossPostFacebook:document.getElementById('schCrossFb').checked,
     scheduledAt:when?new Date(when).toISOString():''};
   try{
     if(sch.id)await api(scoped('/api/schedules/'+sch.id),{method:'PUT',body:JSON.stringify(body)});
