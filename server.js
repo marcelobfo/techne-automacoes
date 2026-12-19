@@ -121,12 +121,16 @@ function emptyIntegrations() {
     webhook: { url: '', events: ['lead.criado', 'conversa.iniciada'] },
     whatsapp: { phoneNumberId: '', token: '', wabaId: '' },
     whatsappNumbers: [],
-    ai: { enabled: false, provider: 'openai', apiKey: '', model: 'gpt-4o-mini', instructions: '', knowledge: '', knowledgeFiles: [],
+    ai: { enabled: false, provider: 'openai', apiKey: '', model: 'gpt-4o-mini', instructions: '', goal: '', knowledge: '', knowledgeFiles: [],
       channels: { instagram: true, comments: false, whatsapp: false, messenger: false } },
     calendar: { link: '', icalUrl: '', calendlyToken: '', calendlyEventType: '' },
     sheets: { url: '' },
     zapier: { url: '' },
     crm: { url: '', provider: '' },
+    quickReplies: ['Olá! Como posso ajudar?', 'Obrigado pelo contato! Já te respondo.', 'Pode me passar seu WhatsApp com DDD?'],
+    followUp: { enabled: false, hours: 4, message: 'Oi {nome}! Passando para saber se ainda posso te ajudar. 😊' },
+    businessHours: { enabled: false, start: '08:00', end: '18:00', days: [1, 2, 3, 4, 5],
+      message: 'Olá! Nosso horário de atendimento é de segunda a sexta, das 8h às 18h. Deixe sua mensagem que respondemos assim que voltarmos. 🙏' },
     crmProviders: {
       rdstation: { apiKey: '', conversion: 'techne-automacoes' },
       mailchimp: { apiKey: '', listId: '' },
@@ -146,6 +150,10 @@ function normalizeIntegrations(raw) {
     ai: { ...base.ai, ...(raw.ai || {}),
       channels: { ...base.ai.channels, ...((raw.ai && raw.ai.channels) || {}) } },
     calendar: { ...base.calendar, ...(raw.calendar || {}) },
+    quickReplies: Array.isArray(raw.quickReplies) ? raw.quickReplies.map((q) => String(q).slice(0, 500)).slice(0, 20) : base.quickReplies,
+    followUp: { ...base.followUp, ...(raw.followUp || {}) },
+    businessHours: { ...base.businessHours, ...(raw.businessHours || {}),
+      days: Array.isArray(raw.businessHours && raw.businessHours.days) ? raw.businessHours.days : base.businessHours.days },
     sheets: { ...base.sheets, ...(raw.sheets || {}) },
     zapier: { ...base.zapier, ...(raw.zapier || {}) },
     crm: { ...base.crm, ...(raw.crm || {}) },
@@ -173,12 +181,14 @@ function publicIntegrations(workspace) {
       configured: Boolean(n.phoneNumberId && n.token) })),
     ai: { enabled: Boolean(it.ai.enabled), provider: it.ai.provider || 'openai',
       model: it.ai.model || 'gpt-4o-mini',
-      instructions: it.ai.instructions || '', knowledge: it.ai.knowledge || '',
+      instructions: it.ai.instructions || '', goal: it.ai.goal || '', knowledge: it.ai.knowledge || '',
+      goalReachedCount: db.conversations.filter((c) => c.workspaceId === workspace.id && c.goalReached).length,
       knowledgeFiles: (Array.isArray(it.ai.knowledgeFiles) ? it.ai.knowledgeFiles : [])
         .map((f) => ({ name: f.name, size: f.size, text: f.text })),
       hasApiKey: Boolean(it.ai.apiKey || (db.settings && db.settings.creativeAi && db.settings.creativeAi.apiKey)),
       channels: { instagram: true, comments: false, whatsapp: false, messenger: false, ...(it.ai.channels || {}) },
       configured: Boolean(it.ai.enabled && (it.ai.apiKey || (db.settings && db.settings.creativeAi && db.settings.creativeAi.apiKey))) },
+    quickReplies: it.quickReplies || [], followUp: it.followUp, businessHours: it.businessHours,
     calendar: { link: it.calendar.link, icalUrl: it.calendar.icalUrl || '', hasCalendlyToken: Boolean(it.calendar.calendlyToken), calendlyEventType: it.calendar.calendlyEventType || '', configured: Boolean(it.calendar.link || it.calendar.icalUrl || it.calendar.calendlyToken) },
     sheets: { url: it.sheets.url, configured: Boolean(it.sheets.url) },
     zapier: { url: it.zapier.url, configured: Boolean(it.zapier.url) },
@@ -754,6 +764,90 @@ async function calendarContext(workspace) {
   return text;
 }
 
+
+/* ===== Atendimento: horário, envio por canal, follow-up ===== */
+function spParts(date = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Sao_Paulo',
+    weekday: 'short', hour: '2-digit', minute: '2-digit', hour12: false,
+    year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(date);
+  const get = (t) => (parts.find((x) => x.type === t) || {}).value || '';
+  const days = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+  return { day: days[get('weekday')], minutes: (Number(get('hour')) % 24) * 60 + Number(get('minute')),
+    dateKey: get('year') + '-' + get('month') + '-' + get('day') };
+}
+function outsideBusinessHours(workspace) {
+  const bh = getIntegrations(workspace).businessHours || {};
+  if (!bh.enabled) return false;
+  const nowSp = spParts();
+  const toMin = (v) => { const [h, m] = String(v || '0:0').split(':').map(Number); return (h || 0) * 60 + (m || 0); };
+  if (!(bh.days || []).includes(nowSp.day)) return true;
+  return nowSp.minutes < toMin(bh.start) || nowSp.minutes >= toMin(bh.end);
+}
+function offHoursReply(workspace, conv) {
+  if (!outsideBusinessHours(workspace)) return null;
+  const today = spParts().dateKey;
+  if (conv.offHoursSentOn === today) return null;
+  conv.offHoursSentOn = today;
+  return getIntegrations(workspace).businessHours.message || null;
+}
+async function sendChannelMessage(workspace, conv, text) {
+  try {
+    if (conv.channel === 'whatsapp') {
+      const number = allWhatsAppNumbers(workspace)[0];
+      if (!number) return { ok: false, error: 'Nenhum número de WhatsApp configurado.' };
+      const ok = await sendWhatsAppFromNumber(number, conv.userId, text, workspace);
+      return { ok, error: ok ? '' : 'A Meta recusou o envio no WhatsApp (janela de 24h?).' };
+    }
+    if (conv.channel === 'messenger') {
+      const token = workspace.instagram && workspace.instagram.accessToken;
+      if (!token) return { ok: false, error: 'Messenger sem token conectado.' };
+      const res = await fetch(`https://graph.facebook.com/${GRAPH_API_VERSION}/me/messages`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+        body: JSON.stringify({ recipient: { id: conv.userId }, message: { text: String(text).slice(0, 1000) } }),
+        signal: AbortSignal.timeout(15000),
+      });
+      return { ok: res.ok, error: res.ok ? '' : 'A Meta recusou o envio no Messenger (HTTP ' + res.status + ').' };
+    }
+    if (conv.channel === 'simulador') return { ok: true, simulated: true };
+    const data = await sendInstagramMessage(workspace, { id: conv.userId }, { text, buttons: [] });
+    return { ok: !(data && data.error), error: data && data.error ? 'A Meta recusou o envio no Instagram.' : '' };
+  } catch (err) { return { ok: false, error: 'Falha de rede ao enviar: ' + err.message }; }
+}
+let followUpRunning = false;
+async function runFollowUps() {
+  if (followUpRunning) return;
+  followUpRunning = true;
+  try {
+    for (const workspace of db.workspaces) {
+      const fu = getIntegrations(workspace).followUp || {};
+      if (!fu.enabled) continue;
+      const waitMs = Math.max(1, Number(fu.hours) || 4) * 3600 * 1000;
+      for (const conv of db.conversations.filter((c) => c.workspaceId === workspace.id)) {
+        if (conv.channel === 'simulador' || conv.humanTakeover || conv.followUpSentAt) continue;
+        const msgs = conv.messages || [];
+        if (!msgs.length || msgs[msgs.length - 1].from !== 'bot') continue;
+        const lastUser = [...msgs].reverse().find((m) => m.from === 'user');
+        if (!lastUser) continue;
+        const sinceUser = Date.now() - new Date(lastUser.at).getTime();
+        const sinceBot = Date.now() - new Date(msgs[msgs.length - 1].at).getTime();
+        if (sinceBot < waitMs || sinceUser > 23 * 3600 * 1000) continue;
+        const nome = ((conv.state && conv.state.data && conv.state.data.nome) || conv.username || '').split(' ')[0];
+        const text = String(fu.message || '').replace(/\{nome\}/g, nome).trim();
+        if (!text) continue;
+        const sent = await sendChannelMessage(workspace, conv, text);
+        if (sent.ok) {
+          pushMessage(conv, 'bot', text);
+          conv.followUpSentAt = now();
+          saveDb();
+          console.log('[followup] enviado workspace=' + workspace.slug + ' canal=' + conv.channel);
+        }
+      }
+    }
+  } catch (err) { console.error('[followup]', err.message); }
+  finally { followUpRunning = false; }
+}
+
 async function aiReply(workspace, userText, extraInstructions = '', conv = null) {
   const ai = resolveAi(workspace);
   if (!ai.enabled || !ai.apiKey) return null;
@@ -772,6 +866,7 @@ async function aiReply(workspace, userText, extraInstructions = '', conv = null)
   instructions += '\n\nData/hora atual: ' + new Date().toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' }) + ' (America/Sao_Paulo).';
   instructions += '\nREGRAS DE ATENDIMENTO: você TEM memória desta conversa (histórico abaixo). Nunca recomece do zero, nunca se reapresente se já se apresentou, nunca peça de novo o que a pessoa já informou (nome, interesse, dia, horário). Avance sempre para o próximo passo. Se a pessoa quer agendar: colete nome, interesse e dia/horário; confira a agenda informada; se o horário estiver livre, RESUMA o agendamento (nome, interesse, dia e hora) e peça confirmação; quando ela confirmar, finalize dizendo que está agendado/registrado e que a equipe enviará a confirmação, e pergunte se precisa de algo mais. Se já finalizou, só responda dúvidas novas. Não prometa horário ocupado.';
   if (calLink) instructions += '\nLink oficial de agendamento (envie quando for agendar/confirmar): ' + calLink;
+  if (ai.goal) instructions += '\nMETA DESTA CONVERSA: conduza naturalmente a pessoa até: ' + ai.goal + '. Avance um passo por mensagem, sem pressionar.';
   const agenda = await calendarContext(workspace);
   if (agenda) instructions += '\n' + agenda;
   if (conv && conv.state && conv.state.data && Object.keys(conv.state.data).length) {
@@ -779,7 +874,7 @@ async function aiReply(workspace, userText, extraInstructions = '', conv = null)
   }
   if (conv && Array.isArray(conv.messages) && conv.messages.length) {
     const histMsgs = conv.messages.length && conv.messages[conv.messages.length-1].from==='user' ? conv.messages.slice(0,-1) : conv.messages;
-    const hist = histMsgs.slice(-16).map((m) => (m.from === 'user' ? 'Cliente: ' : 'Você: ') + String(m.text || '').slice(0, 300)).join('\n');
+    const hist = histMsgs.slice(-16).map((m) => (m.from === 'user' ? 'Cliente: ' : 'Você: ') + String(m.text || '').slice(0, 300)).join('\\n');
     instructions += '\n\nHistórico recente da conversa (continue daqui, sem repetir):\n' + hist;
   }
   if (extraInstructions) instructions += '\n\n' + extraInstructions;
@@ -960,6 +1055,7 @@ function upsertLead(conv) {
   lead.campaignName = campaign ? campaign.name : lead.campaignName || '';
   for (const tag of conv.state.tags || []) if (!lead.tags.includes(tag)) lead.tags.push(tag);
   lead.updatedAt = now();
+  if ((lead.whatsapp || lead.email) && !conv.goalReached) conv.goalReached = now();
   const after = JSON.stringify([lead.nome, lead.whatsapp, lead.email, lead.interesse, lead.tags]);
   if (isNew || after !== before) {
     const workspace = db.workspaces.find((w) => w.id === conv.workspaceId);
@@ -999,11 +1095,13 @@ async function runFlow(conv) {
     guard += 1;
     const step = campaign.steps[conv.state.stepIndex];
     const advance = () => {
-      if (step.nextId) {
+      if (step.nextId === '__fim__') {
+        conv.state.stepIndex = campaign.steps.length;
+      } else if (step.nextId) {
         const idx = campaign.steps.findIndex((x) => x.id === step.nextId);
         conv.state.stepIndex = idx >= 0 ? idx : campaign.steps.length;
       } else {
-        advance();
+        conv.state.stepIndex += 1;
       }
     };
     if (step.type === 'message') {
@@ -1098,10 +1196,25 @@ function getOrCreateConversation(workspaceId, { userId, username, channel }) {
 function pushMessage(conv, from, text, buttons) {
   conv.messages.push({ from, text, buttons: buttons || [], at: now() });
   conv.updatedAt = now();
+  if (from === 'user') conv.followUpSentAt = null;
 }
 
+async function classifyIntent(workspace, campaigns, text) {
+  const ai = resolveAi(workspace);
+  if (!ai.apiKey || !campaigns.length) return null;
+  const list = campaigns.map((c, i) => (i + 1) + '. ' + c.trigger.intent).join('\\n');
+  const answer = await aiReply(workspace, text,
+    'Classifique a mensagem do cliente em UMA das intenções abaixo. Responda SOMENTE com o número da intenção, ou 0 se nenhuma combinar claramente.\n' + list);
+  const n = parseInt(String(answer || '').trim(), 10);
+  return n >= 1 && n <= campaigns.length ? campaigns[n - 1] : null;
+}
 async function startCampaignIfMatches(workspace, conv, triggerType, text) {
-  const campaign = findCampaign(workspace.id, triggerType, text);
+  let campaign = findCampaign(workspace.id, triggerType, text);
+  if (!campaign) {
+    const intentCampaigns = db.campaigns.filter((c) => c.workspaceId === workspace.id && c.active &&
+      c.trigger.type === triggerType && c.trigger.intent);
+    if (intentCampaigns.length) campaign = await classifyIntent(workspace, intentCampaigns, text);
+  }
   if (!campaign) {
     const channels = getIntegrations(workspace).ai.channels || {};
     if (triggerType === 'comment') {
@@ -1131,6 +1244,9 @@ async function startCampaignIfMatches(workspace, conv, triggerType, text) {
 async function handleUserMessage(workspace, { userId, username, channel, triggerType, text }) {
   const conv = getOrCreateConversation(workspace.id, { userId, username, channel });
   pushMessage(conv, 'user', text);
+  if (conv.humanTakeover) { saveDb(); return { conversation: conv, replies: [] }; }
+  const off = channel === 'simulador' ? null : offHoursReply(workspace, conv);
+  if (off) { pushMessage(conv, 'bot', off); saveDb(); return { conversation: conv, replies: [{ text: off, buttons: [] }] }; }
   let replies = [];
   const awaiting = conv.state.awaiting;
   if (awaiting && awaiting.type === 'collect') {
@@ -1960,7 +2076,8 @@ function sanitizeCampaign(input, workspaceId, existing) {
     workspaceId,
     name: String(input.name || 'Nova campanha').slice(0, 120),
     active: input.active !== false,
-    trigger: { type: triggerType, keyword: String((input.trigger || {}).keyword || '').slice(0, 80) },
+    trigger: { type: triggerType, keyword: String((input.trigger || {}).keyword || '').slice(0, 80),
+      intent: String((input.trigger || {}).intent || '').slice(0, 200) },
     includeCalendarLink: Boolean(input.includeCalendarLink),
     steps,
     createdAt: existing ? existing.createdAt : now(),
@@ -1974,6 +2091,7 @@ function publicConversation(conv, full) {
     updatedAt: conv.updatedAt,
     lastMessage: conv.messages.length ? conv.messages[conv.messages.length - 1] : null,
     campaignId: conv.state.campaignId, tags: conv.state.tags || [],
+    humanTakeover: Boolean(conv.humanTakeover), goalReached: conv.goalReached || null,
   };
   if (full) base.messages = conv.messages;
   return base;
@@ -2233,6 +2351,13 @@ async function handleWhatsAppWebhook(payload) {
           const conv = getOrCreateConversation(found.ws.id, { userId: msg.from, username: contactName, channel: 'whatsapp' });
           pushMessage(conv, 'user', msg.text.body);
           captureLeadFromConversation(found.ws, conv, msg.text.body);
+          if (conv.humanTakeover) { saveDb(); continue; }
+          const offWa = offHoursReply(found.ws, conv);
+          if (offWa) {
+            pushMessage(conv, 'bot', offWa); saveDb();
+            await sendWhatsAppFromNumber(found.number, msg.from, offWa, found.ws);
+            continue;
+          }
           const reply = await aiReply(found.ws, msg.text.body,
             'Você está respondendo no WhatsApp da empresa. Seja breve e acolhedor.', conv);
           if (reply) {
@@ -2262,7 +2387,9 @@ async function handleMessengerWebhook(payload) {
         const conv = getOrCreateConversation(ws.id, { userId: senderId, username: '', channel: 'messenger' });
         pushMessage(conv, 'user', text);
         captureLeadFromConversation(ws, conv, text);
-        const reply = await aiReply(ws, text,
+        if (conv.humanTakeover) { saveDb(); continue; }
+        const offMs = offHoursReply(ws, conv);
+        const reply = offMs || await aiReply(ws, text,
           'Você está respondendo no Messenger da empresa. Seja breve e acolhedor.', conv);
         if (reply) { pushMessage(conv, 'bot', reply); saveDb(); }
         if (!reply) continue;
@@ -3221,6 +3348,29 @@ async function handleApi(req, res, url) {
       }
     }
   }
+  if (resource === 'conversations' && parts[2] && parts[3] === 'reply' && req.method === 'POST') {
+    const conv = db.conversations.find((c) => c.id === parts[2]);
+    if (!inScope(conv, workspace)) return sendJson(res, 404, { ok: false, error: 'Conversa não encontrada.' });
+    const body = await readBody(req);
+    const text = String(body.text || '').trim().slice(0, 1000);
+    if (!text) return sendJson(res, 400, { ok: false, error: 'Escreva a mensagem.' });
+    const sent = await sendChannelMessage(workspace, conv, text);
+    if (!sent.ok) return sendJson(res, 502, { ok: false, error: sent.error || 'Não foi possível enviar.' });
+    pushMessage(conv, 'bot', text);
+    audit(user, 'conversation.reply', `Resposta manual enviada (${conv.channel}) em "${workspace.name}".`, workspace.id);
+    saveDb();
+    return sendJson(res, 200, { ok: true, conversation: publicConversation(conv, true) });
+  }
+  if (resource === 'conversations' && parts[2] && req.method === 'PUT') {
+    const conv = db.conversations.find((c) => c.id === parts[2]);
+    if (!inScope(conv, workspace)) return sendJson(res, 404, { ok: false, error: 'Conversa não encontrada.' });
+    const body = await readBody(req);
+    if (body.humanTakeover != null) conv.humanTakeover = Boolean(body.humanTakeover);
+    audit(user, 'conversation.takeover',
+      `Conversa ${conv.humanTakeover ? 'assumida por humano' : 'devolvida à automação'} em "${workspace.name}".`, workspace.id);
+    saveDb();
+    return sendJson(res, 200, { ok: true, conversation: publicConversation(conv, true) });
+  }
   if (resource === 'conversations' && req.method === 'GET') {
     if (parts[2]) {
       const conv = db.conversations.find((c) => c.id === parts[2]);
@@ -3509,6 +3659,7 @@ async function handleApi(req, res, url) {
             messenger: Boolean(body.ai.channels.messenger) };
         }
         it.ai.instructions = String(body.ai.instructions || '').slice(0, 4000);
+        if (body.ai.goal != null) it.ai.goal = String(body.ai.goal).slice(0, 300);
         it.ai.knowledge = String(body.ai.knowledge || '').slice(0, 60000);
         if (Array.isArray(body.ai.knowledgeFiles)) {
           it.ai.knowledgeFiles = body.ai.knowledgeFiles.slice(0, 10)
@@ -3541,6 +3692,25 @@ async function handleApi(req, res, url) {
           if (dest === 'crm') it.crm.provider = String(body.crm.provider || '').trim().slice(0, 60);
           changed.push(dest);
         }
+      }
+      if (Array.isArray(body.quickReplies)) {
+        it.quickReplies = body.quickReplies.map((q) => String(q).trim().slice(0, 500)).filter(Boolean).slice(0, 20);
+        changed.push('respostas rápidas');
+      }
+      if (body.followUp && typeof body.followUp === 'object') {
+        it.followUp = { enabled: Boolean(body.followUp.enabled),
+          hours: Math.max(1, Math.min(22, Number(body.followUp.hours) || 4)),
+          message: String(body.followUp.message || '').slice(0, 500) };
+        changed.push('follow-up');
+      }
+      if (body.businessHours && typeof body.businessHours === 'object') {
+        const bh = body.businessHours;
+        it.businessHours = { enabled: Boolean(bh.enabled),
+          start: /^\d{2}:\d{2}$/.test(bh.start || '') ? bh.start : '08:00',
+          end: /^\d{2}:\d{2}$/.test(bh.end || '') ? bh.end : '18:00',
+          days: Array.isArray(bh.days) ? bh.days.map(Number).filter((d) => d >= 0 && d <= 6) : [1, 2, 3, 4, 5],
+          message: String(bh.message || '').slice(0, 500) };
+        changed.push('horário de atendimento');
       }
       if (!changed.length) return sendJson(res, 400, { ok: false, error: 'Nada para salvar.' });
       audit(user, 'integrations.updated',
@@ -4532,7 +4702,7 @@ async function viewCampaigns(el){
     }).join('')
     :'<div class="card empty"><div class="big">⚡</div><h2>Nenhuma campanha ainda</h2><p>Crie a primeira e veja o Instagram trabalhando por você.</p></div>');
 }
-function newCampaign(){state.editing={name:'',active:true,includeCalendarLink:false,trigger:{type:'direct',keyword:''},steps:[{type:'message',text:'',buttons:[]}]};render()}
+function newCampaign(){state.editing={name:'',active:true,includeCalendarLink:false,trigger:{type:'direct',keyword:'',intent:''},steps:[{type:'message',text:'',buttons:[]}]};render()}
 function editCampaign(id){state.editing=JSON.parse(JSON.stringify(state.campaigns.find(function(c){return c.id===id})));render()}
 async function toggleCampaign(id){await api(scoped('/api/campaigns/'+id+'/toggle'),{method:'POST'});toast('Campanha atualizada.');render()}
 async function deleteCampaign(id){if(confirm('Excluir esta campanha?')){await api(scoped('/api/campaigns/'+id),{method:'DELETE'});toast('Campanha excluída.');render()}}
@@ -4642,6 +4812,8 @@ function viewFlowEditor(el){
     +'<option value="direct"'+(c.trigger.type==='direct'?' selected':'')+'>Palavra-chave no direct</option>'
     +'<option value="comment"'+(c.trigger.type==='comment'?' selected':'')+'>Palavra-chave em comentário</option></select></div>'
     +'<div><label>Palavra-chave</label><input value="'+esc(c.trigger.keyword)+'" oninput="state.editing.trigger.keyword=this.value"></div></div>'
+    +'<label>Intenção (opcional — a IA dispara o fluxo quando a mensagem combina, mesmo sem a palavra-chave)</label>'
+    +'<input value="'+esc(c.trigger.intent||'')+'" oninput="state.editing.trigger.intent=this.value" placeholder="ex.: pessoa quer saber preço ou pedir orçamento">'
     +'<div class="flow-palette"><span class="muted" style="align-self:center;font-weight:800">Adicionar:</span>'
     +Object.keys(STEP_LABELS).filter(function(t){return t!=='save'}).map(function(t){
         return '<button onclick="addFlowStep(\\''+t+'\\')">'+STEP_LABELS[t]+'</button>';
@@ -4731,6 +4903,8 @@ function viewCampaignEditor(el){
     +'<option value="direct"'+(c.trigger.type==='direct'?' selected':'')+'>Palavra-chave no direct</option>'
     +'<option value="comment"'+(c.trigger.type==='comment'?' selected':'')+'>Palavra-chave em comentário</option></select></div>'
     +'<div><label>Palavra-chave</label><input value="'+esc(c.trigger.keyword)+'" oninput="state.editing.trigger.keyword=this.value" placeholder="ex.: AGENTE"></div></div>'
+    +'<label>Intenção (opcional — a IA dispara o fluxo quando a mensagem combina, mesmo sem a palavra-chave)</label>'
+    +'<input value="'+esc(c.trigger.intent||'')+'" oninput="state.editing.trigger.intent=this.value" placeholder="ex.: pessoa quer saber preço ou pedir orçamento">'
     +'<label style="display:flex;gap:9px;align-items:center;margin:16px 0 4px;cursor:pointer">'
     +'<input type="checkbox" style="width:auto;margin:0" '+(c.includeCalendarLink?'checked':'')
     +' onchange="state.editing.includeCalendarLink=this.checked">'
@@ -4751,13 +4925,15 @@ async function saveCampaign(){
 }
 async function viewInbox(el){
   var d=await api(scoped('/api/conversations'));
+  try{var ig=await api(scoped('/api/integrations'));state.quickReplies=ig.integrations.quickReplies||[]}catch(e){state.quickReplies=state.quickReplies||[]}
   el.innerHTML='<h1>Caixa de <span class="grad">entrada</span></h1>'
     +'<p class="subtitle">Todas as conversas deste espaço, do simulador e do Instagram conectado.</p>'
     +'<div class="card">'
     +(d.conversations.length
       ? '<table><tr><th>Seguidor</th><th>Canal</th><th>Última mensagem</th><th>Tags</th><th>Atualizada</th></tr>'
         +d.conversations.map(function(c){
-          return '<tr class="conv" onclick="openConversation(\\''+c.id+'\\')"><td><strong>@'+esc(c.username||'desconhecido')+'</strong></td>'
+          return '<tr class="conv" onclick="openConversation(\\''+c.id+'\\')"><td><strong>@'+esc(c.username||'desconhecido')+'</strong>'
+            +(c.humanTakeover?' <span class="badge warn">humano</span>':'')+(c.goalReached?' <span class="badge ok">meta ✓</span>':'')+'</td>'
             +'<td><span class="badge neutral">'+esc(c.channel)+'</span></td>'
             +'<td>'+esc(c.lastMessage?c.lastMessage.text:'')+'</td>'
             +'<td>'+(c.tags||[]).map(function(t){return '<span class="tag">'+esc(t)+'</span>'}).join('')+'</td>'
@@ -4767,13 +4943,39 @@ async function viewInbox(el){
 }
 async function openConversation(id){
   var d=await api(scoped('/api/conversations/'+id));var c=d.conversation;
-  document.getElementById('convDetail').innerHTML='<div class="card"><h2>@'+esc(c.username||'desconhecido')
-    +' <span class="badge neutral">'+esc(c.channel)+'</span></h2>'
+  var qr=state.quickReplies||[];
+  document.getElementById('convDetail').innerHTML='<div class="card"><div class="row"><div><h2>@'+esc(c.username||'desconhecido')
+    +' <span class="badge neutral">'+esc(channelLabel(c.channel))+'</span>'
+    +(c.humanTakeover?' <span class="badge warn">atendimento humano</span>':'')
+    +(c.goalReached?' <span class="badge ok">meta atingida ✓</span>':'')+'</h2></div>'
+    +'<div style="flex:0 0 auto"><button class="btn ghost small" onclick="toggleTakeover(\\''+c.id+'\\','+(c.humanTakeover?'false':'true')+')">'
+    +(c.humanTakeover?'Devolver para automação':'Assumir conversa')+'</button></div></div>'
+    +'<div style="display:flex;flex-direction:column;gap:8px;max-height:420px;overflow-y:auto;padding:6px 2px">'
     +c.messages.map(function(m){
-      return '<p><strong>'+(m.from==='bot'?'Automação':'Seguidor')+':</strong> '+esc(m.text)
-        +' <span class="muted" style="font-size:12px">'+fmtDate(m.at)+'</span></p>'}).join('')
-    +'</div>';
+      var mine=m.from==='bot';
+      return '<div style="align-self:'+(mine?'flex-end':'flex-start')+';max-width:82%;padding:10px 13px;border-radius:14px;'
+        +(mine?'background:#dcfce7;color:#14532d;border-bottom-right-radius:4px':'background:var(--panel,#f1f5f9);color:var(--text);border:1px solid var(--line);border-bottom-left-radius:4px')+'">'
+        +esc(m.text)+'<div style="font-size:11px;opacity:.65;margin-top:4px">'+fmtDate(m.at)+'</div></div>'}).join('')
+    +'</div>'
+    +(qr.length?'<div style="display:flex;gap:7px;flex-wrap:wrap;margin:12px 0 4px">'
+      +qr.map(function(q,i){return '<button class="btn ghost small" onclick="useQuickReply('+i+')">'+esc(q.slice(0,42))+'</button>'}).join('')+'</div>':'')
+    +'<div style="display:flex;gap:9px;margin-top:10px;flex-wrap:wrap">'
+    +'<input id="convReply" placeholder="Responder manualmente pelo '+esc(channelLabel(c.channel))+'…" style="flex:1;min-width:220px" '
+    +'onkeydown="if(event.key===\\'Enter\\')sendConvReply(\\''+c.id+'\\')">'
+    +'<button class="btn" onclick="sendConvReply(\\''+c.id+'\\')">Enviar</button></div>'
+    +'<p class="muted" style="margin:8px 0 0">Assumir a conversa pausa a IA e os fluxos automáticos nela até você devolver.</p></div>';
   document.getElementById('convDetail').scrollIntoView({behavior:'smooth'});
+}
+function useQuickReply(i){var el=document.getElementById('convReply');if(el){el.value=(state.quickReplies||[])[i]||'';el.focus()}}
+async function sendConvReply(id){
+  var el=document.getElementById('convReply');var text=el.value.trim();if(!text)return;
+  try{await api(scoped('/api/conversations/'+id+'/reply'),{method:'POST',body:JSON.stringify({text:text})});
+    toast('Mensagem enviada.');openConversation(id);}catch(e){toast(e.message)}
+}
+async function toggleTakeover(id,on){
+  try{await api(scoped('/api/conversations/'+id),{method:'PUT',body:JSON.stringify({humanTakeover:on})});
+    toast(on?'Conversa assumida: automação pausada nela.':'Conversa devolvida à automação.');render();
+    setTimeout(function(){openConversation(id)},350);}catch(e){toast(e.message)}
 }
 var LEAD_STAGES=[['novo','Novo','#0e7490'],['em_atendimento','Em atendimento','#7c3aed'],
   ['qualificado','Qualificado','#b45309'],['agendado','Agendado','#15803d'],
@@ -5417,6 +5619,8 @@ async function viewIntegrations(el){
     +(it.ai.hasApiKey?'Token configurado — deixe vazio para manter':'Cole a chave da API')+'">'
     +'<label>Modelo preferencial</label><input id="aiModel" value="'+esc(it.ai.model)+'" placeholder="gpt-4o-mini">'
     +'<p class="muted" id="aiHint" style="line-height:1.6;margin:4px 0 0"></p>'
+    +'<label>Meta do agente (objetivo da conversa)</label><input id="aiGoal" value="'+esc(it.ai.goal||'')+'" placeholder="ex.: agendar uma avaliação / capturar o WhatsApp / enviar o link da loja">'
+    +'<p class="muted" style="margin:4px 0 0">Metas atingidas (WhatsApp/e-mail capturado): <strong>'+(it.ai.goalReachedCount||0)+'</strong></p>'
     +'<label>Instruções da empresa (prompt do agente)</label><textarea id="aiInstructions" rows="4" placeholder="Ex.: Você é o atendimento da Clínica Sorriso. Horário: seg a sex, 8h–18h. Convide para agendar avaliação. Não passe preços.">'
     +esc(it.ai.instructions)+'</textarea>'
     +'<label>Base de conhecimento (RAG)</label><textarea id="aiKnowledge" rows="7" placeholder="Cole aqui preços, horários, serviços, regras, perguntas frequentes... Separe os assuntos por linha em branco: o agente busca os trechos certos para cada pergunta e responde só com base neles.">'
@@ -5429,6 +5633,24 @@ async function viewIntegrations(el){
     +'<div style="display:flex;gap:9px;flex-wrap:wrap">'
     +'<button class="btn" onclick="saveAi()">Salvar</button>'
     +'<button class="btn ghost" onclick="testIntegration(\\'ai\\')">Testar chave</button></div></div>'
+
+    +'<div class="card"><div class="row"><div><h2>Atendimento: follow-up, horário e respostas rápidas</h2>'
+    +'<p class="muted" style="line-height:1.6;margin:0">Recupere quem parou de responder, avise fora do horário e responda rápido na Caixa de entrada.</p></div>'
+    +'<div style="flex:0 0 auto">'+intStatus(it.followUp.enabled||it.businessHours.enabled)+'</div></div>'
+    +'<label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin:12px 0 4px"><input type="checkbox" id="fuEnabled" style="width:auto;margin:0"'+(it.followUp.enabled?' checked':'')+'> Follow-up automático ligado</label>'
+    +'<div class="row"><div><label>Esperar (horas sem resposta)</label><input id="fuHours" type="number" min="1" max="22" value="'+esc(it.followUp.hours)+'"></div>'
+    +'<div><label>Mensagem (use {nome})</label><input id="fuMessage" value="'+esc(it.followUp.message)+'"></div></div>'
+    +'<label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin:14px 0 4px"><input type="checkbox" id="bhEnabled" style="width:auto;margin:0"'+(it.businessHours.enabled?' checked':'')+'> Horário de atendimento ligado (fora dele, responde a mensagem abaixo)</label>'
+    +'<div class="row"><div><label>Início</label><input id="bhStart" type="time" value="'+esc(it.businessHours.start)+'"></div>'
+    +'<div><label>Fim</label><input id="bhEnd" type="time" value="'+esc(it.businessHours.end)+'"></div></div>'
+    +'<label>Dias de atendimento</label><div style="display:flex;gap:10px;flex-wrap:wrap">'
+    +[['1','Seg'],['2','Ter'],['3','Qua'],['4','Qui'],['5','Sex'],['6','Sáb'],['0','Dom']].map(function(d){
+      return '<label style="display:flex;gap:5px;align-items:center;cursor:pointer"><input type="checkbox" id="bhDay_'+d[0]+'" style="width:auto;margin:0"'
+        +((it.businessHours.days||[]).indexOf(Number(d[0]))>=0?' checked':'')+'> '+d[1]+'</label>'}).join('')+'</div>'
+    +'<label>Mensagem fora do horário</label><textarea id="bhMessage" rows="3">'+esc(it.businessHours.message)+'</textarea>'
+    +'<label>Respostas rápidas (uma por linha, aparecem na Caixa de entrada)</label>'
+    +'<textarea id="quickReplies" rows="4">'+esc((it.quickReplies||[]).join('\\n'))+'</textarea>'
+    +'<button class="btn" onclick="saveAttendance()">Salvar atendimento</button></div>'
 
     +'<div class="card"><div class="row"><div><h2>Calendário / agendamento</h2>'
     +'<p class="muted" style="line-height:1.6;margin:0">Link do Google Agenda, Calendly ou similar. Campanhas com a opção ligada incluem “Agende aqui: link” na mensagem final.</p></div>'
@@ -5658,6 +5880,7 @@ function saveAi(){
     apiKey:document.getElementById('aiKey').value,
     model:document.getElementById('aiModel').value,
     instructions:document.getElementById('aiInstructions').value,
+    goal:document.getElementById('aiGoal').value,
     knowledge:document.getElementById('aiKnowledge').value,
     knowledgeFiles:kbState,
     channels:{instagram:document.getElementById('aiCh_instagram').checked,
@@ -5690,6 +5913,18 @@ function saveDest(dest){
   var body={};body[dest]={url:document.getElementById(dest+'Url').value};
   if(dest==='crm')body.crm.provider=document.getElementById('crmProvider').value;
   saveIntegration(body,'Pronto! Conexão salva.');
+}
+function saveAttendance(){
+  var days=[0,1,2,3,4,5,6].filter(function(d){return document.getElementById('bhDay_'+d).checked});
+  saveIntegration({
+    followUp:{enabled:document.getElementById('fuEnabled').checked,
+      hours:Number(document.getElementById('fuHours').value)||4,
+      message:document.getElementById('fuMessage').value},
+    businessHours:{enabled:document.getElementById('bhEnabled').checked,
+      start:document.getElementById('bhStart').value,end:document.getElementById('bhEnd').value,
+      days:days,message:document.getElementById('bhMessage').value},
+    quickReplies:document.getElementById('quickReplies').value.split('\\n').map(function(q){return q.trim()}).filter(Boolean)},
+    'Pronto! Atendimento salvo.');
 }
 function saveCalendar(){
   saveIntegration({calendar:{link:document.getElementById('calLink').value,icalUrl:document.getElementById('calIcal').value,calendlyToken:document.getElementById('calCalendlyToken').value,calendlyEventType:document.getElementById('calCalendlyEvent').value}},'Pronto! Agenda salva.');
@@ -6619,6 +6854,7 @@ dbReady.then(() => server.listen(PORT, () => {
   runScheduler(); // retoma agendamentos vencidos ao subir
   setInterval(runScheduler, 60 * 1000).unref();
   setInterval(pruneConversations, 3600 * 1000).unref();
+  setInterval(() => { void runFollowUps(); }, 5 * 60 * 1000).unref();
   setInterval(() => { void runBroadcastScheduler(); }, 60 * 1000).unref();
   void runBroadcastScheduler();
   console.log(`Techne Automações ouvindo na porta ${PORT} (dados em ${DATA_DIR})`);
