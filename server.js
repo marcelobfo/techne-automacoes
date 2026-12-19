@@ -3769,8 +3769,8 @@ const PAGE = `<!doctype html>
   .nav-item.active{color:#fff;background:rgba(255,255,255,.13)}
   .nav-item .ico{width:18px;text-align:center;font-size:15px;flex:none}
   .side-foot{margin-top:auto;padding:14px 10px 0;border-top:1px solid rgba(255,255,255,.14);color:#8fa3bd;font-size:12px;line-height:1.6}
-  .main{padding:26px 32px 64px;max-width:1180px;width:100%;margin:0 auto;min-width:0}
-  .topbar{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;margin:-26px -32px 22px;
+  .main{padding:0 32px 64px;width:100%;min-width:0}
+  .topbar{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;margin:0 -32px 22px;
     background:#14213d;color:#e6edf7;padding:16px 32px;border-bottom:3px solid var(--accent)}
   .topbar .crumb{color:#9fb3cc}
   .topbar .user-chip{background:rgba(255,255,255,.08);border-color:rgba(255,255,255,.18);color:#fff;box-shadow:none}
@@ -4086,8 +4086,8 @@ const PAGE = `<!doctype html>
     .shell.collapsed .brand .logo{display:block}
     .collapse-btn{display:none}
     #nav .nav-item{min-height:48px}
-    .main{padding:18px 16px 40px}
-    .topbar{gap:10px;margin:-18px -16px 18px;padding:14px 16px}
+    .main{padding:0 16px 40px}
+    .topbar{gap:10px;margin:0 -16px 18px;padding:14px 16px}
     .user-chip{padding:5px 7px 5px 12px;font-size:13.5px}
     .grid{grid-template-columns:1fr 1fr;gap:11px}
     .card{padding:16px}
