@@ -3746,7 +3746,7 @@ const PAGE = `<!doctype html>
   .shell.collapsed{grid-template-columns:64px 1fr}
   .shell.collapsed .sidebar{padding:22px 8px}
   .shell.collapsed .brand .logo,.shell.collapsed .brand small,
-  .shell.collapsed .side-foot,.shell.collapsed #workspacePicker{display:none}
+  .shell.collapsed .side-foot{display:none}
   .shell.collapsed .nav-item{justify-content:center;font-size:0;padding:11px 0}
   .shell.collapsed .nav-item .ico{font-size:19px;margin:0}
   .collapse-btn{position:sticky;bottom:0;margin-top:auto;flex:0 0 auto;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.18);
@@ -3771,7 +3771,7 @@ const PAGE = `<!doctype html>
   .side-foot{margin-top:auto;padding:14px 10px 0;border-top:1px solid rgba(255,255,255,.14);color:#8fa3bd;font-size:12px;line-height:1.6}
   .main{padding:0 32px 64px;width:100%;min-width:0}
   .topbar{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;margin:0 -32px 22px;
-    background:#14213d;color:#e6edf7;padding:16px 32px;border-bottom:3px solid var(--accent)}
+    background:#14213d;color:#e6edf7;padding:16px 32px 16px 40px;border-bottom:3px solid var(--accent)}
   .topbar .crumb{color:#9fb3cc}
   .topbar .user-chip{background:rgba(255,255,255,.08);border-color:rgba(255,255,255,.18);color:#fff;box-shadow:none}
   .topbar select{background:#1d2c4a;color:#fff;border-color:rgba(255,255,255,.25)}
