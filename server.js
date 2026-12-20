@@ -6561,7 +6561,7 @@ function handleSeoRoute(req, res, url) {
       '- Multiusuário com papéis, 2FA, auditoria, backup e LGPD',
       '',
       '## Preço',
-      'Plano Techne Automações: R$ 147/mês por empresa, sem fidelidade,',
+      'Plano Techne Automações: R$ 149/mês por empresa, sem fidelidade,',
       'pagamento por cartão de crédito (renova sozinho), Pix ou boleto.',
       'Cadastro: ' + SITE_URL + '/cadastro',
       '',
@@ -6645,7 +6645,7 @@ const PAGE = `<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Techne Automações — Automação de Instagram e WhatsApp com IA para empresas</title>
-<meta name="description" content="Automação de Instagram e WhatsApp para empresas: agente de IA que atende no direct e no WhatsApp, vendas com Pix no chat, agendamento de posts e Reels e leads organizados. Alternativa brasileira ao ManyChat, em português e em real, a partir de R$ 147/mês.">
+<meta name="description" content="Automação de Instagram e WhatsApp para empresas: agente de IA que atende no direct e no WhatsApp, vendas com Pix no chat, agendamento de posts e Reels e leads organizados. Alternativa brasileira ao ManyChat, em português e em real, por R$ 149/mês.">
 <meta name="keywords" content="automação instagram, automação whatsapp, agente de ia, chatbot instagram, manychat alternativa, automação de atendimento, vendas no instagram, pix no chat, agendamento de posts, leads instagram">
 <meta name="robots" content="index,follow,max-image-preview:large,max-snippet:-1">
 <meta name="author" content="Techne Digital">
@@ -6671,7 +6671,7 @@ const PAGE = `<!doctype html>
 <meta name="twitter:description" content="Conheça a Techne Automações: seu Instagram e WhatsApp atendendo e vendendo sozinhos, com agente de IA, Pix no chat, agendamento de posts e leads organizados. Automação oficial via API da Meta, em português e em real.">
 <meta name="twitter:image" content="https://automacoes.technedigital.com.br/og-image.png">
 <meta name="twitter:image:alt" content="Techne Automações — automação de Instagram e WhatsApp com IA">
-<script type="application/ld+json">{"@context": "https://schema.org", "@graph": [{"@type": "Organization", "@id": "https://automacoes.technedigital.com.br/#org", "name": "Techne Digital", "url": "https://automacoes.technedigital.com.br/", "logo": "https://automacoes.technedigital.com.br/favicon-512.png", "slogan": "Seja Notado. Seja Lembrado."}, {"@type": "WebSite", "@id": "https://automacoes.technedigital.com.br/#site", "url": "https://automacoes.technedigital.com.br/", "name": "Techne Automações", "inLanguage": "pt-BR", "publisher": {"@id": "https://automacoes.technedigital.com.br/#org"}}, {"@type": "SoftwareApplication", "name": "Techne Automações", "applicationCategory": "BusinessApplication", "operatingSystem": "Web", "url": "https://automacoes.technedigital.com.br/", "inLanguage": "pt-BR", "description": "Automação de Instagram e WhatsApp para empresas: agente de IA que atende no direct e no WhatsApp, vendas com Pix no chat, agendamento de posts e Reels e leads organizados. Alternativa brasileira ao ManyChat, em português e em real, a partir de R$ 147/mês.", "featureList": ["Automação de Instagram (direct e comentários)", "WhatsApp oficial via API da Meta", "Agente de IA com base de conhecimento", "Vendas com Pix no chat", "Agendamento de posts e Reels", "Leads em Kanban e caixa de entrada unificada", "Editor visual de fluxos", "Integrações com CRM e Google Sheets"], "offers": {"@type": "Offer", "price": "147", "priceCurrency": "BRL", "url": "https://automacoes.technedigital.com.br/cadastro", "availability": "https://schema.org/InStock"}, "provider": {"@id": "https://automacoes.technedigital.com.br/#org"}}, {"@type": "FAQPage", "mainEntity": [{"@type": "Question", "name": "Isso pode bloquear minha conta do Instagram?", "acceptedAnswer": {"@type": "Answer", "text": "Não. A Techne Automações usa a API oficial da Meta, a mesma via das ferramentas aprovadas. Nada de robô paralelo ou senha compartilhada com terceiros."}}, {"@type": "Question", "name": "Preciso saber programar?", "acceptedAnswer": {"@type": "Answer", "text": "Não. Você monta o fluxo clicando: palavra-chave, mensagem, botões e coleta de dados."}}, {"@type": "Question", "name": "Quanto custa a Techne Automações?", "acceptedAnswer": {"@type": "Answer", "text": "O plano custa R$ 147 por mês por empresa, sem fidelidade, com pagamento por cartão de crédito, Pix ou boleto."}}, {"@type": "Question", "name": "Posso cancelar quando quiser?", "acceptedAnswer": {"@type": "Answer", "text": "Pode. A assinatura é mensal, sem fidelidade, e o cancelamento é feito dentro da plataforma."}}, {"@type": "Question", "name": "Funciona para o meu tipo de negócio?", "acceptedAnswer": {"@type": "Answer", "text": "Loja, clínica, prestador de serviço, infoproduto e restaurante: se o cliente chama no direct, comenta nos posts ou chama no WhatsApp, a automação trabalha por você."}}, {"@type": "Question", "name": "E se eu atendo vários clientes?", "acceptedAnswer": {"@type": "Answer", "text": "Cada cliente tem o espaço dele, isolado: campanhas, leads e agendamentos separados, sem mistura de dados."}}]}]}</script>
+<script type="application/ld+json">{"@context": "https://schema.org", "@graph": [{"@type": "Organization", "@id": "https://automacoes.technedigital.com.br/#org", "name": "Techne Digital", "url": "https://automacoes.technedigital.com.br/", "logo": "https://automacoes.technedigital.com.br/favicon-512.png", "slogan": "Seja Notado. Seja Lembrado."}, {"@type": "WebSite", "@id": "https://automacoes.technedigital.com.br/#site", "url": "https://automacoes.technedigital.com.br/", "name": "Techne Automações", "inLanguage": "pt-BR", "publisher": {"@id": "https://automacoes.technedigital.com.br/#org"}}, {"@type": "SoftwareApplication", "name": "Techne Automações", "applicationCategory": "BusinessApplication", "operatingSystem": "Web", "url": "https://automacoes.technedigital.com.br/", "inLanguage": "pt-BR", "description": "Automação de Instagram e WhatsApp para empresas: agente de IA que atende no direct e no WhatsApp, vendas com Pix no chat, agendamento de posts e Reels e leads organizados. Alternativa brasileira ao ManyChat, em português e em real, por R$ 149/mês.", "featureList": ["Automação de Instagram (direct e comentários)", "WhatsApp oficial via API da Meta", "Agente de IA com base de conhecimento", "Vendas com Pix no chat", "Agendamento de posts e Reels", "Leads em Kanban e caixa de entrada unificada", "Editor visual de fluxos", "Integrações com CRM e Google Sheets"], "offers": {"@type": "Offer", "price": "149", "priceCurrency": "BRL", "url": "https://automacoes.technedigital.com.br/cadastro", "availability": "https://schema.org/InStock"}, "provider": {"@id": "https://automacoes.technedigital.com.br/#org"}}, {"@type": "FAQPage", "mainEntity": [{"@type": "Question", "name": "Isso pode bloquear minha conta do Instagram?", "acceptedAnswer": {"@type": "Answer", "text": "Não. A Techne Automações usa a API oficial da Meta, a mesma via das ferramentas aprovadas. Nada de robô paralelo ou senha compartilhada com terceiros."}}, {"@type": "Question", "name": "Preciso saber programar?", "acceptedAnswer": {"@type": "Answer", "text": "Não. Você monta o fluxo clicando: palavra-chave, mensagem, botões e coleta de dados."}}, {"@type": "Question", "name": "Quanto custa a Techne Automações?", "acceptedAnswer": {"@type": "Answer", "text": "O plano custa R$ 149 por mês por empresa, sem fidelidade, com pagamento por cartão de crédito, Pix ou boleto."}}, {"@type": "Question", "name": "Posso cancelar quando quiser?", "acceptedAnswer": {"@type": "Answer", "text": "Pode. A assinatura é mensal, sem fidelidade, e o cancelamento é feito dentro da plataforma."}}, {"@type": "Question", "name": "Funciona para o meu tipo de negócio?", "acceptedAnswer": {"@type": "Answer", "text": "Loja, clínica, prestador de serviço, infoproduto e restaurante: se o cliente chama no direct, comenta nos posts ou chama no WhatsApp, a automação trabalha por você."}}, {"@type": "Question", "name": "E se eu atendo vários clientes?", "acceptedAnswer": {"@type": "Answer", "text": "Cada cliente tem o espaço dele, isolado: campanhas, leads e agendamentos separados, sem mistura de dados."}}]}]}</script>
 <style>
   :root{
     --bg:#f6f7f9;--panel:#ffffff;--ink:#14213d;--text:#1c2733;--muted:#66788c;
@@ -7297,6 +7297,45 @@ const PAGE = `<!doctype html>
     .btn-cta,.btn-ghost-dark{width:100%}
     .cta-row{flex-direction:column;align-items:stretch}
   }
+  /* home: hero em duas colunas + card do plano (padrao imagem social) */
+  .hero-grid{display:grid;grid-template-columns:minmax(0,1.05fr) minmax(320px,.95fr);
+    gap:40px;align-items:center;margin-top:18px}
+  .hero-copy h1{margin:0 0 18px}
+  .hero-copy>p{color:#b9c7da;font-size:17px;line-height:1.65;max-width:560px;margin:0}
+  .hero-points{display:flex;flex-wrap:wrap;gap:8px;margin-top:20px}
+  .hero-points span{border:1px solid rgba(255,255,255,.2);color:#dbe4f0;border-radius:999px;
+    padding:6px 13px;font-size:13px;font-weight:600}
+  .plan-card{background:#fff;color:#14213d;border-radius:20px;padding:28px 28px 24px;
+    box-shadow:0 24px 54px rgba(0,0,0,.38);border:1px solid rgba(255,255,255,.25)}
+  .plan-card .plan-tag{display:inline-block;background:#ecf6f8;color:#155e75;border:1px solid #c8e2e9;
+    border-radius:999px;padding:4px 12px;font-size:12px;font-weight:800;letter-spacing:.06em;text-transform:uppercase}
+  .plan-card h2{color:#14213d;font-size:21px;margin:14px 0 4px}
+  .plan-card .plan-sub{color:#5b6b82;font-size:14px;line-height:1.55;margin:0}
+  .plan-price{display:flex;align-items:baseline;gap:6px;margin:18px 0 2px;color:#14213d}
+  .plan-price .cur{font-size:20px;font-weight:800}
+  .plan-price .val{font-size:56px;font-weight:850;letter-spacing:-.03em;line-height:1}
+  .plan-price .per{color:#5b6b82;font-weight:700}
+  .plan-note{color:#5b6b82;font-size:13px;margin:0 0 16px}
+  .plan-list{list-style:none;margin:0 0 20px;padding:0;display:grid;gap:9px}
+  .plan-list li{display:flex;gap:10px;align-items:flex-start;font-size:14.5px;line-height:1.45;color:#22303f}
+  .plan-list li::before{content:'✓';flex:none;width:20px;height:20px;border-radius:50%;
+    background:#e7f6ec;color:#15803d;font-weight:900;font-size:12px;display:grid;place-items:center;margin-top:1px}
+  .plan-card .btn-cta{width:100%;min-height:52px;font-size:16px}
+  .plan-card .plan-safe{text-align:center;color:#5b6b82;font-size:12.5px;margin:12px 0 0;line-height:1.5}
+  .pricing-wrap{display:grid;grid-template-columns:minmax(0,1fr) minmax(320px,440px);
+    gap:40px;align-items:center}
+  .pricing-copy p{color:#aebdd2;line-height:1.65;max-width:560px}
+  .pricing-copy ul{color:#c3d2e4;line-height:1.9;padding-left:18px;margin:14px 0 0}
+  @media (max-width:980px){
+    .hero-grid{grid-template-columns:1fr;gap:28px}
+    .pricing-wrap{grid-template-columns:1fr;gap:26px}
+    .plan-card{max-width:480px}
+  }
+  @media (max-width:480px){
+    .plan-card{padding:22px 20px}
+    .plan-price .val{font-size:46px}
+    .hero-copy>p{font-size:16px}
+  }
 </style>
 </head>
 <body>
@@ -7314,13 +7353,37 @@ const PAGE = `<!doctype html>
     </div>
   </div>
   <section class="login-hero">
-    <h1>Seu Instagram atendendo, vendendo e postando <span class="grad">sozinho.</span></h1>
-    <p>Enquanto você lê isto, alguém comentou no post de um concorrente e recebeu resposta em segundos. Com a Techne Automações, esse alguém é o seu cliente: comentário vira conversa, conversa vira lead e o post sai no horário — 24 horas por dia, sem você ficar preso no celular.</p>
-    <div class="cta-row">
-      <a href="/cadastro" class="btn-cta" style="text-decoration:none">Começar agora →</a>
-      <button class="btn-ghost-dark" onclick="openLogin()">Já sou cliente, entrar</button>
+    <div class="hero-grid">
+      <div class="hero-copy">
+        <h1>Seu Instagram e WhatsApp atendendo e vendendo <span class="grad">sozinhos.</span></h1>
+        <p>Enquanto você lê isto, alguém comentou no post de um concorrente e recebeu resposta em segundos. Com a Techne Automações, esse alguém é o seu cliente: comentário vira conversa, conversa vira lead, o Pix cai no chat e o post sai no horário — 24 horas por dia, sem você ficar preso no celular.</p>
+        <div class="cta-row">
+          <a href="/cadastro" class="btn-cta" style="text-decoration:none">Assinar agora →</a>
+          <a href="#plano" class="btn-ghost-dark" style="text-decoration:none">Quero aproveitar</a>
+        </div>
+        <p class="cta-note">R$ 149/mês por empresa · sem fidelidade · automação oficial via API da Meta</p>
+        <div class="hero-points"><span>Agente de IA</span><span>Pix no chat</span><span>Agendamento de posts</span><span>Leads organizados</span></div>
+      </div>
+      <aside class="plan-card" aria-label="Plano Techne Automações">
+        <span class="plan-tag">Plano completo</span>
+        <h2>Techne Automações</h2>
+        <p class="plan-sub">Instagram e WhatsApp atendendo e vendendo sozinhos, em um painel só.</p>
+        <div class="plan-price"><span class="cur">R$</span><span class="val">149</span><span class="per">/mês</span></div>
+        <p class="plan-note">por empresa · sem fidelidade · cancele quando quiser</p>
+        <ul class="plan-list">
+          <li>Instagram e WhatsApp oficiais (API da Meta)</li>
+          <li>Agente de IA que atende no direct, comentários e WhatsApp</li>
+          <li>Fluxos automáticos com editor visual arrasta e solta</li>
+          <li>Agendamento de posts, Reels e carrosséis</li>
+          <li>Disparos segmentados por tag</li>
+          <li>Vendas com Pix direto no chat</li>
+          <li>Caixa de entrada unificada e alertas em tempo real</li>
+          <li>Leads organizados em Kanban, com tags e origem</li>
+        </ul>
+        <a href="/cadastro" class="btn-cta" style="text-decoration:none">Assinar agora →</a>
+        <p class="plan-safe">Cartão de crédito, Pix ou boleto · automação oficial, sem risco para a sua conta</p>
+      </aside>
     </div>
-    <p class="cta-note">Assinatura mensal em real · cancele quando quiser · automação oficial via API da Meta, sem risco para a sua conta</p>
 
     <div class="demo" aria-label="Demonstração animada de uma conversa automática">
       <div class="demo-phone">
@@ -7348,6 +7411,8 @@ const PAGE = `<!doctype html>
       <div class="example"><b>Clínica e serviços</b><p>Palavra-chave no direct responde dúvidas, coleta nome e telefone e manda o link de agendamento da consulta.</p></div>
       <div class="example"><b>Infoproduto</b><p>Live ou post de lançamento: comentário vira direct, captura o e-mail e entrega o material sem ninguém online.</p></div>
     </div>
+
+    <div class="cta-row"><a href="/cadastro" class="btn-cta" style="text-decoration:none">Quero aproveitar →</a></div>
 
     <div class="landing-section">
       <h2>Você está perdendo venda no direct — e nem percebe</h2>
@@ -7378,16 +7443,53 @@ const PAGE = `<!doctype html>
         <div class="benefit"><b>◎ Leads e caixa de entrada</b><p>Todos os contatos com tags, origem e histórico. Nada de lead perdido em conversa esquecida.</p></div>
         <div class="benefit"><b>⇄ Integrações</b><p>Google Sheets, Zapier, Make, CRM e webhook: o lead cai direto na ferramenta que você já usa.</p></div>
       </div>
-      <div class="cta-row"><a href="/cadastro" class="btn-cta" style="text-decoration:none">Quero automatizar meu Instagram →</a></div>
+      <div class="cta-row"><a href="/cadastro" class="btn-cta" style="text-decoration:none">Assinar agora →</a><a href="#plano" class="btn-ghost-dark" style="text-decoration:none">Ver o plano</a></div>
     </div>
 
 
     <div class="landing-section">
       <h2>O que é a Techne Automações?</h2>
       <p>A <strong>Techne Automações</strong> é uma plataforma brasileira de <strong>automação de Instagram e WhatsApp para empresas</strong>, com <strong>agente de IA</strong> que atende no direct, nos comentários e no WhatsApp oficial (API da Meta), <strong>vendas com Pix no chat</strong>, <strong>agendamento de posts e Reels</strong> e leads organizados em Kanban. É uma alternativa brasileira ao ManyChat: em português, cobrada em real e com suporte local.</p>
-      <p><strong>Preço:</strong> R$ 147/mês por empresa, sem fidelidade, no cartão de crédito, Pix ou boleto. <strong>Para quem:</strong> lojas, clínicas, prestadores de serviço, restaurantes, infoprodutos e agências que atendem vários clientes, cada um em espaço isolado.</p>
+      <p><strong>Preço:</strong> R$ 149/mês por empresa, sem fidelidade, no cartão de crédito, Pix ou boleto. <strong>Para quem:</strong> lojas, clínicas, prestadores de serviço, restaurantes, infoprodutos e agências que atendem vários clientes, cada um em espaço isolado.</p>
       <p>Na prática: o cliente comenta “EU QUERO”, recebe resposta em segundos no direct, deixa nome e WhatsApp, tira dúvidas com a IA treinada nas informações da sua empresa e pode pagar por Pix sem sair da conversa — enquanto seus posts saem sozinhos no horário programado.</p>
     </div>
+
+    <div class="landing-section" id="plano">
+      <div class="pricing-wrap">
+        <div class="pricing-copy">
+          <h2>Um plano só, tudo incluso</h2>
+          <p>Sem pegadinha de contato ativo, sem cobrar em dólar e sem precisar montar quebra-cabeça de ferramentas. Você assina, conecta o Instagram e o WhatsApp da empresa e a automação começa a trabalhar no mesmo dia.</p>
+          <ul>
+            <li>Atendimento automático dia e noite, inclusive fim de semana</li>
+            <li>Comentário vira conversa, conversa vira lead, lead vira venda no Pix</li>
+            <li>Conteúdo agendado publicando sozinho no horário de pico</li>
+            <li>Você só entra para fechar a venda e atender quem precisa de gente</li>
+          </ul>
+          <div class="cta-row"><a href="/cadastro" class="btn-cta" style="text-decoration:none">Quero aproveitar →</a></div>
+          <p class="cta-note">Pagamento por cartão de crédito, Pix ou boleto · cancele quando quiser, dentro da plataforma</p>
+        </div>
+      <aside class="plan-card" aria-label="Plano Techne Automações">
+        <span class="plan-tag">Plano completo</span>
+        <h2>Techne Automações</h2>
+        <p class="plan-sub">Instagram e WhatsApp atendendo e vendendo sozinhos, em um painel só.</p>
+        <div class="plan-price"><span class="cur">R$</span><span class="val">149</span><span class="per">/mês</span></div>
+        <p class="plan-note">por empresa · sem fidelidade · cancele quando quiser</p>
+        <ul class="plan-list">
+          <li>Instagram e WhatsApp oficiais (API da Meta)</li>
+          <li>Agente de IA que atende no direct, comentários e WhatsApp</li>
+          <li>Fluxos automáticos com editor visual arrasta e solta</li>
+          <li>Agendamento de posts, Reels e carrosséis</li>
+          <li>Disparos segmentados por tag</li>
+          <li>Vendas com Pix direto no chat</li>
+          <li>Caixa de entrada unificada e alertas em tempo real</li>
+          <li>Leads organizados em Kanban, com tags e origem</li>
+        </ul>
+        <a href="/cadastro" class="btn-cta" style="text-decoration:none">Assinar agora →</a>
+        <p class="plan-safe">Cartão de crédito, Pix ou boleto · automação oficial, sem risco para a sua conta</p>
+      </aside>
+      </div>
+    </div>
+
     <div class="landing-section">
       <h2>Perguntas frequentes</h2>
       <div class="faq">
@@ -7397,6 +7499,8 @@ const PAGE = `<!doctype html>
           <p>Não. Você monta o fluxo clicando: palavra-chave, mensagem, botões e coleta de dados. A gente configura junto com você no começo.</p></details>
         <details><summary>Funciona para o meu tipo de negócio?</summary>
           <p>Loja, clínica, prestador de serviço, infoproduto, restaurante: se o seu cliente chama no direct ou comenta nos posts, a automação trabalha por você.</p></details>
+        <details><summary>Quanto custa?</summary>
+          <p>O plano custa R$ 149 por mês por empresa, sem fidelidade, com pagamento por cartão de crédito, Pix ou boleto. Tudo incluso: Instagram, WhatsApp, agente de IA, fluxos, agendamento, disparos por tag, Pix no chat, caixa de entrada e leads.</p></details>
         <details><summary>Posso cancelar quando quiser?</summary>
           <p>Pode. A assinatura é mensal, sem fidelidade, e o cancelamento é feito por você mesmo dentro da plataforma.</p></details>
         <details><summary>E se eu atendo vários clientes?</summary>
@@ -7406,9 +7510,9 @@ const PAGE = `<!doctype html>
 
     <div class="final-cta">
       <h2>Seu próximo cliente já está no seu direct.</h2>
-      <p>Ative a automação hoje e pare de perder venda por demora na resposta. Leva poucos minutos para começar.</p>
+      <p>Ative a automação hoje por R$ 149/mês e pare de perder venda por demora na resposta. Leva poucos minutos para começar.</p>
       <div class="cta-row" style="justify-content:center">
-        <a href="/cadastro" class="btn-cta" style="text-decoration:none">Criar minha conta agora →</a>
+        <a href="/cadastro" class="btn-cta" style="text-decoration:none">Assinar agora →</a>
         <button class="btn-ghost-dark" onclick="openLogin()">Entrar na plataforma</button>
       </div>
       <p class="cta-note" style="margin-top:14px">Seja Notado. Seja Lembrado.</p>
@@ -11229,7 +11333,7 @@ async function reset(){
 
 const SIGNUP_PAGE = `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Criar conta — Techne Automações | Automação de Instagram e WhatsApp com IA</title><meta name="description" content="Crie sua conta na Techne Automações e automatize Instagram e WhatsApp com agente de IA, Pix no chat e agendamento de posts. R$ 147/mês, sem fidelidade."><link rel="canonical" href="https://automacoes.technedigital.com.br/cadastro"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><style>
+<title>Criar conta — Techne Automações | Automação de Instagram e WhatsApp com IA</title><meta name="description" content="Crie sua conta na Techne Automações e automatize Instagram e WhatsApp com agente de IA, Pix no chat e agendamento de posts. R$ 149/mês, sem fidelidade."><link rel="canonical" href="https://automacoes.technedigital.com.br/cadastro"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><style>
 *{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#f6f7f9;color:#1c2733;display:grid;place-items:center;min-height:100vh;padding:20px}
 .card{background:#fff;border:1px solid #e3e8ef;border-radius:16px;padding:30px;max-width:460px;width:100%}
 h1{font-size:23px;margin:0 0 8px}p{color:#5b6b7d;line-height:1.6}
