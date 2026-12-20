@@ -4713,6 +4713,10 @@ async function handleApi(req, res, url) {
               IMAGE_DEFAULT_MODEL[creativeAiSettings().provider] || IMAGE_DEFAULT_MODEL.gemini,
             hasApiKey: Boolean(creativeAiSettings().apiKey), useAgentToken: Boolean(creativeAiSettings().useAgentToken) },
           baseAiPosts: Boolean(b.baseAiPosts),
+          workspaceAsaas: { workspaceName: workspace.name,
+            environment: getIntegrations(workspace).asaas.environment || 'sandbox',
+            hasApiKey: Boolean(getIntegrations(workspace).asaas.apiKey),
+            hasWebhookToken: Boolean(getIntegrations(workspace).asaas.webhookToken) },
           social: { googleClientId: (db.settings.social || {}).googleClientId || '',
             hasGoogleSecret: Boolean((db.settings.social || {}).googleClientSecret),
             googleRedirectUri: (process.env.APP_URL || 'https://automacoes.technedigital.com.br') + '/auth/google/callback' } },
@@ -4770,6 +4774,24 @@ async function handleApi(req, res, url) {
       audit(user, 'billing.settings_updated', 'Configuração do Asaas atualizada.');
       saveDb();
       return sendJson(res, 200, { ok: true });
+    }
+    if (req.method === 'POST' && parts[3] === 'copy-from-workspace') {
+      const body = await readBody(req).catch(() => ({}));
+      const cfg = getIntegrations(workspace).asaas || {};
+      if (!cfg.apiKey) return sendJson(res, 400, { ok: false,
+        error: 'O card Asaas em Integrações do espaço "' + workspace.name + '" está vazio. Preencha a chave lá primeiro ou cole a chave aqui no Financeiro.' });
+      const problem = asaasKeyProblem(cfg.apiKey);
+      if (problem) return sendJson(res, 400, { ok: false, error: 'A chave do card Asaas não pôde ser reaproveitada: ' + problem });
+      b.apiKey = cleanAsaasKey(cfg.apiKey);
+      if (String(cfg.webhookToken || '').trim()) b.webhookToken = String(cfg.webhookToken).trim();
+      b.environment = cfg.environment === 'production' ? 'production' : 'sandbox';
+      if (body.enableSignup === true) b.enabled = true;
+      audit(user, 'billing.copied_from_workspace',
+        'Chave/token/ambiente do Asaas copiados do card de Integrações do espaço "' + workspace.name + '" para a assinatura' +
+        (body.enableSignup === true ? ', com cadastro online ligado.' : '.'));
+      saveDb();
+      return sendJson(res, 200, { ok: true, workspaceName: workspace.name,
+        environment: b.environment, hasWebhookToken: Boolean(b.webhookToken), enabled: Boolean(b.enabled) });
     }
     if (req.method === 'POST' && parts[3] === 'test') {
       const body = await readBody(req).catch(() => ({}));
@@ -8698,7 +8720,7 @@ function payStatusBadge(st){
   return '<span class="badge '+m[1]+'">● '+esc(m[0])+'</span>';
 }
 async function viewBilling(el){
-  var d=await api('/api/admin/billing');var b=d.billing;
+  var d=await api(scoped('/api/admin/billing'));var b=d.billing;var wa=b.workspaceAsaas||{};
   var active=d.subscriptions.filter(function(x){return x.status==='active'}).length;
   var pending=d.subscriptions.filter(function(x){return x.status==='pending'}).length;
   var overdue=d.subscriptions.filter(function(x){return x.status==='past_due'}).length;
@@ -8723,6 +8745,16 @@ async function viewBilling(el){
     +(b.hasWebhookToken?'Token configurado — deixe vazio para manter':'Crie um token e use o mesmo no webhook do Asaas')+'">'
     +'<p class="muted" style="line-height:1.6">No painel do Asaas, em <strong>Integrações → Webhooks</strong>, cadastre esta URL com o mesmo token:<br><code>'+esc(b.webhookUrl)+'</code><br>'
     +'Eventos: cobranças e assinaturas (pagamento criado, confirmado, recebido, vencido). Página de cadastro: <code>/cadastro</code></p>'
+    +(wa.hasApiKey
+      ? '<div style="border:1px solid var(--border,#dbe3ee);border-radius:12px;padding:14px;margin:14px 0">'
+        +'<strong>Reaproveitar a chave já preenchida</strong>'
+        +'<p class="muted" style="line-height:1.6;margin:6px 0">O card Asaas em Integrações do espaço <strong>'+esc(wa.workspaceName||'')+'</strong> já tem chave'
+        +(wa.hasWebhookToken?' e token de webhook':'')+' ('+(wa.environment==='production'?'Produção':'Sandbox')+'). '
+        +'Copie para cá sem precisar colar de novo — a chave não é exibida.</p>'
+        +'<label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin:8px 0">'
+        +'<input type="checkbox" id="copyEnableSignup" style="width:auto;margin:0"> Também ligar o cadastro online com checkout</label>'
+        +'<button class="btn ghost" onclick="copyBillingAsaas()">Usar a mesma chave do card Asaas</button></div>'
+      : '<p class="muted" style="line-height:1.6">Dica: se você já preencheu o card Asaas em Integrações, selecione aquele espaço no topo e esta tela oferece reaproveitar a mesma chave aqui.</p>')
     +'<h3 style="margin:20px 0 6px">Planos extras (upgrade)</h3>'
     +'<p class="muted">Além do plano principal, cadastre planos maiores para o cliente fazer upgrade em Minha assinatura.</p>'
     +'<div id="extraPlans">'+(b.plans||[]).map(function(p,i){
@@ -8861,6 +8893,14 @@ async function testBilling(){
   try{var d=await api('/api/admin/billing/test',{method:'POST',body:JSON.stringify({apiKey:document.getElementById('billApiKey').value,environment:document.getElementById('billEnv').value})});
     toast('Asaas conectado ('+(d.environment==='production'?'produção':'sandbox')+').')}
   catch(e){toast(e.message)}
+}
+async function copyBillingAsaas(){
+  var enable=document.getElementById('copyEnableSignup').checked;
+  if(!confirm('Copiar a chave, o token e o ambiente do card Asaas de Integrações para a assinatura aqui do Financeiro? Isso substitui o que estiver preenchido aqui.'+(enable?' O cadastro online também será ligado.':'')))return;
+  try{var d=await api(scoped('/api/admin/billing/copy-from-workspace'),{method:'POST',body:JSON.stringify({enableSignup:enable})});
+    toast('Chave reaproveitada do espaço '+d.workspaceName+' ('+(d.environment==='production'?'produção':'sandbox')+'). Agora clique em Testar conexão.'+(d.enabled?'':' Depois ligue o cadastro online e salve.'));
+    render();
+  }catch(e){toast(e.message)}
 }
 async function syncBilling(){
   try{var d=await api('/api/admin/billing/sync',{method:'POST',body:'{}'});
