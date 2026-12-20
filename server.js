@@ -6903,13 +6903,13 @@ const PAGE = `<!doctype html>
   .rich-counter.over{color:var(--danger);font-weight:700}
   .rich-pop{position:absolute;z-index:80;top:46px;left:6px;background:var(--panel);
     border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow);padding:8px;
-    max-width:min(340px,92vw)}
-  .rich-pop[hidden]{display:none}
-  .rich-pop.emoji{display:grid;grid-template-columns:repeat(8,36px);gap:2px}
+    max-width:min(340px,calc(100vw - 24px));max-height:min(320px,60vh);overflow-y:auto}
+  .rich-pop[hidden]{display:none!important}
+  .rich-pop.emoji:not([hidden]){display:grid;grid-template-columns:repeat(8,36px);gap:2px}
   .rich-pop.emoji button{width:36px;height:36px;font-size:18px;background:transparent;
     border:0;border-radius:8px;cursor:pointer}
   .rich-pop.emoji button:hover{background:var(--accent-soft)}
-  .rich-pop.vars{display:flex;flex-direction:column;gap:2px;min-width:210px}
+  .rich-pop.vars:not([hidden]){display:flex;flex-direction:column;gap:2px;min-width:min(210px,92vw)}
   .rich-pop.vars button{text-align:left;padding:8px 10px;background:transparent;border:0;
     border-radius:8px;cursor:pointer;color:var(--text);font-size:13.5px}
   .rich-pop.vars button:hover{background:var(--accent-soft)}
@@ -7428,7 +7428,7 @@ function enhanceRichField(field){
     var b=document.createElement('button');b.type='button';b.textContent=e;b.title=e;
     b.addEventListener('mousedown',function(ev){ev.preventDefault()});
     b.addEventListener('click',function(){
-      richInsertText(editor,e);emojiPop.hidden=true;
+      richInsertText(editor,e);closePops(null);
       richSyncFromEditor(field,editor,counter,single);
     });
     emojiPop.appendChild(b);
@@ -7444,15 +7444,17 @@ function enhanceRichField(field){
       b.textContent=token+' — '+(RICH_VAR_LABELS[v]||'Variável');
       b.addEventListener('mousedown',function(ev){ev.preventDefault()});
       b.addEventListener('click',function(){
-        richInsertText(editor,token);varPop.hidden=true;
+        richInsertText(editor,token);closePops(null);
         richSyncFromEditor(field,editor,counter,single);
       });
       varPop.appendChild(b);
     });
   }
   function closePops(except){
-    emojiPop.hidden=except!==emojiPop;
-    if(varPop)varPop.hidden=except!==varPop;
+    var all=document.querySelectorAll('.rich-pop');
+    for(var i=0;i<all.length;i++)all[i].hidden=all[i]!==except;
+    if(emojiBtn)emojiBtn.setAttribute('aria-expanded',except===emojiPop?'true':'false');
+    if(varBtn)varBtn.setAttribute('aria-expanded',varPop&&except===varPop?'true':'false');
   }
   function cmd(name){
     return function(){
@@ -7481,12 +7483,19 @@ function enhanceRichField(field){
     richSaveRange(editor);
     richSyncFromEditor(field,editor,counter,single);
   }));
-  toolbar.appendChild(richButton('😊','Emojis',function(){
+  var emojiBtn=richButton('😊','Emojis',function(){
     richSaveRange(editor);closePops(emojiPop.hidden?emojiPop:null);
-  }));
-  if(varPop)toolbar.appendChild(richButton('{ }','Inserir variável',function(){
-    richSaveRange(editor);closePops(varPop.hidden?varPop:null);
-  }));
+  });
+  emojiBtn.setAttribute('aria-haspopup','true');emojiBtn.setAttribute('aria-expanded','false');
+  toolbar.appendChild(emojiBtn);
+  var varBtn=null;
+  if(varPop){
+    varBtn=richButton('{ }','Inserir variável',function(){
+      richSaveRange(editor);closePops(varPop.hidden?varPop:null);
+    });
+    varBtn.setAttribute('aria-haspopup','true');varBtn.setAttribute('aria-expanded','false');
+    toolbar.appendChild(varBtn);
+  }
   wrap.appendChild(toolbar);wrap.appendChild(editor);
   wrap.appendChild(emojiPop);if(varPop)wrap.appendChild(varPop);
   if(counter)wrap.appendChild(counter);
@@ -7515,6 +7524,16 @@ function enhanceRichField(field){
   document.addEventListener('click',function(ev){
     if(!wrap.contains(ev.target))closePops(null);
   });
+  if(!window._richEscBound){
+    window._richEscBound=true;
+    document.addEventListener('keydown',function(ev){
+      if(ev.key!=='Escape')return;
+      var all=document.querySelectorAll('.rich-pop');
+      for(var i=0;i<all.length;i++)all[i].hidden=true;
+      var btns=document.querySelectorAll('.rich-btn[aria-expanded="true"]');
+      for(var j=0;j<btns.length;j++)btns[j].setAttribute('aria-expanded','false');
+    });
+  }
   richUpdateCounter(field,editor,counter);
 }
 function enhanceRichEditors(){
