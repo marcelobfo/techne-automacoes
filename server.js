@@ -7837,14 +7837,16 @@ function enhanceRichField(field){
     richSaveRange(editor);
     richSyncFromEditor(field,editor,counter,single);
   }));
-  var emojiBtn=richButton('😊','Emojis',function(){
+  var emojiBtn=richButton('😊','Emojis',function(ev){
+    if(ev)ev.stopPropagation();
     richSaveRange(editor);closePops(emojiPop.hidden?emojiPop:null);
   });
   emojiBtn.setAttribute('aria-haspopup','true');emojiBtn.setAttribute('aria-expanded','false');
   toolbar.appendChild(emojiBtn);
   var varBtn=null;
   if(varPop){
-    varBtn=richButton('{ }','Inserir variável',function(){
+    varBtn=richButton('{ }','Inserir variável',function(ev){
+      if(ev)ev.stopPropagation();
       richSaveRange(editor);closePops(varPop.hidden?varPop:null);
     });
     varBtn.setAttribute('aria-haspopup','true');varBtn.setAttribute('aria-expanded','false');
@@ -7876,7 +7878,14 @@ function enhanceRichField(field){
     }
   });
   document.addEventListener('click',function(ev){
-    if(!wrap.contains(ev.target))closePops(null);
+    if(wrap.contains(ev.target))return;
+    /* fecha só os popovers DESTE editor: fechar todos aqui fazia o
+       handler dos outros editores fechar o popover recém-aberto */
+    [emojiPop,varPop].forEach(function(p){
+      if(!p)return;p.hidden=true;p.classList.remove('rich-open');p.style.display='none';
+    });
+    if(emojiBtn)emojiBtn.setAttribute('aria-expanded','false');
+    if(varBtn)varBtn.setAttribute('aria-expanded','false');
   });
   if(!window._richEscBound){
     window._richEscBound=true;
