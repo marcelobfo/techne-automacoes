@@ -877,7 +877,7 @@ function publicWorkspace(ws) {
     },
     counters: {
       campaigns: db.campaigns.filter((c) => c.workspaceId === ws.id).length,
-      campaignsActive: db.campaigns.filter((c) => c.workspaceId === ws.id && c.active).length,
+      campaignsActive: db.campaigns.filter((c) => c.workspaceId === ws.id && c.active && c.status !== 'draft').length,
       leads: db.leads.filter((l) => l.workspaceId === ws.id).length,
       conversations: db.conversations.filter((c) => c.workspaceId === ws.id).length,
       users: db.users.filter((u) => u.workspaceId === ws.id).length,
@@ -1589,10 +1589,13 @@ async function sendWhatsAppText(workspace, toDigits, message) {
 /* 5. Motor de fluxos                                                  */
 /* ================================================================== */
 
+function isLiveCampaign(c) {
+  return Boolean(c && c.active && c.status !== 'draft');
+}
 function findCampaign(workspaceId, triggerType, text) {
   const t = normalize(text);
   return db.campaigns.find(
-    (c) => c.workspaceId === workspaceId && c.active && c.trigger.type === triggerType &&
+    (c) => c.workspaceId === workspaceId && isLiveCampaign(c) && c.trigger.type === triggerType &&
       c.trigger.keyword && t.includes(normalize(c.trigger.keyword))
   );
 }
@@ -1914,7 +1917,7 @@ async function classifyIntent(workspace, campaigns, text) {
 async function startCampaignIfMatches(workspace, conv, triggerType, text) {
   let campaign = findCampaign(workspace.id, triggerType, text);
   if (!campaign) {
-    const intentCampaigns = db.campaigns.filter((c) => c.workspaceId === workspace.id && c.active &&
+    const intentCampaigns = db.campaigns.filter((c) => c.workspaceId === workspace.id && isLiveCampaign(c) &&
       c.trigger.type === triggerType && c.trigger.intent);
     if (intentCampaigns.length) campaign = await classifyIntent(workspace, intentCampaigns, text);
   }
@@ -1929,7 +1932,7 @@ async function startCampaignIfMatches(workspace, conv, triggerType, text) {
     if (channels.instagram === false) return [];
     const aiText = await aiReply(workspace, text, '', conv);
     if (aiText) return [{ text: await processAiSale(workspace, conv, aiText), buttons: [] }];
-    const fallback = db.campaigns.find((c) => c.workspaceId === workspace.id && c.active && c.trigger.type === 'direct');
+    const fallback = db.campaigns.find((c) => c.workspaceId === workspace.id && isLiveCampaign(c) && c.trigger.type === 'direct');
     const keyword = fallback ? fallback.trigger.keyword : 'AGENTE';
     return [{
       text: `Olá! 👋 Sou o atendimento automático da ${workspace.name}. Manda ${keyword} que eu te mostro como funciona.`,
@@ -2932,9 +2935,16 @@ function sanitizeCampaign(input, workspaceId, existing) {
       intent: String((input.trigger || {}).intent || '').slice(0, 200) },
     includeCalendarLink: Boolean(input.includeCalendarLink),
     steps,
+    status: existing ? (existing.status === 'draft' ? 'draft' : 'published') : 'published',
+    draft: existing ? (existing.draft || null) : null,
+    publishedAt: existing ? (existing.publishedAt || existing.createdAt || now()) : null,
     createdAt: existing ? existing.createdAt : now(),
     updatedAt: now(),
   };
+}
+function campaignDraftOf(c) {
+  return { name: c.name, trigger: c.trigger, steps: c.steps,
+    includeCalendarLink: Boolean(c.includeCalendarLink), updatedAt: now() };
 }
 
 function publicConversation(conv, full) {
@@ -5567,7 +5577,7 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, {
       workspace: publicWorkspace(workspace),
       campaignsTotal: campaigns.length,
-      campaignsActive: campaigns.filter((c) => c.active).length,
+      campaignsActive: campaigns.filter((c) => c.active && c.status !== 'draft').length,
       conversationsTotal: conversations.length,
       leadsTotal: leads.length,
       leadsToday: leads.filter((l) => (l.createdAt || '').startsWith(today)).length,
@@ -5583,9 +5593,21 @@ async function handleApi(req, res, url) {
       return sendJson(res, 200, { campaigns: db.campaigns.filter((c) => c.workspaceId === workspace.id) });
     }
     if (req.method === 'POST' && !parts[2]) {
-      const campaign = sanitizeCampaign(await readBody(req), workspace.id);
+      const body = await readBody(req);
+      const campaign = sanitizeCampaign(body, workspace.id);
+      if (body._mode === 'draft') {
+        campaign.status = 'draft';
+        campaign.active = false;
+        campaign.draft = campaignDraftOf(campaign);
+        campaign.publishedAt = null;
+      } else {
+        campaign.status = 'published';
+        campaign.draft = null;
+        campaign.publishedAt = now();
+      }
       db.campaigns.unshift(campaign);
-      audit(user, 'campaign.created', `Campanha "${campaign.name}" criada em "${workspace.name}".`, workspace.id);
+      audit(user, campaign.status === 'draft' ? 'campaign.draft_created' : 'campaign.created',
+        `Campanha "${campaign.name}" ${campaign.status === 'draft' ? 'salva como rascunho' : 'criada e publicada'} em "${workspace.name}".`, workspace.id);
       saveDb();
       return sendJson(res, 201, { campaign });
     }
@@ -5593,10 +5615,63 @@ async function handleApi(req, res, url) {
     if (!inScope(campaign, workspace)) return sendJson(res, 404, { ok: false, error: 'Campanha não encontrada.' });
     if (req.method === 'GET') return sendJson(res, 200, { campaign });
     if (req.method === 'PUT') {
-      const updated = sanitizeCampaign(await readBody(req), workspace.id, campaign);
+      const body = await readBody(req);
+      const updated = sanitizeCampaign(body, workspace.id, campaign);
+      if (body._mode === 'draft') {
+        if (campaign.status === 'draft') {
+          updated.status = 'draft';
+          updated.active = false;
+          updated.draft = campaignDraftOf(updated);
+          updated.publishedAt = null;
+          db.campaigns[db.campaigns.indexOf(campaign)] = updated;
+          audit(user, 'campaign.draft_saved', `Rascunho de "${updated.name}" salvo em "${workspace.name}".`, workspace.id);
+          saveDb();
+          return sendJson(res, 200, { campaign: updated });
+        }
+        campaign.draft = campaignDraftOf(updated);
+        campaign.updatedAt = now();
+        audit(user, 'campaign.draft_saved',
+          `Rascunho de "${campaign.name}" salvo (versão publicada continua no ar) em "${workspace.name}".`, workspace.id);
+        saveDb();
+        return sendJson(res, 200, { campaign });
+      }
+      updated.status = 'published';
+      updated.draft = null;
+      updated.publishedAt = now();
       db.campaigns[db.campaigns.indexOf(campaign)] = updated;
+      audit(user, 'campaign.published', `Campanha "${updated.name}" publicada em "${workspace.name}".`, workspace.id);
       saveDb();
       return sendJson(res, 200, { campaign: updated });
+    }
+    if (req.method === 'POST' && parts[3] === 'publish') {
+      if (campaign.draft) {
+        campaign.name = campaign.draft.name;
+        campaign.trigger = campaign.draft.trigger;
+        campaign.steps = campaign.draft.steps;
+        campaign.includeCalendarLink = Boolean(campaign.draft.includeCalendarLink);
+      }
+      campaign.status = 'published';
+      campaign.draft = null;
+      campaign.active = true;
+      campaign.publishedAt = now();
+      campaign.updatedAt = now();
+      audit(user, 'campaign.published', `Campanha "${campaign.name}" publicada e ativada em "${workspace.name}".`, workspace.id);
+      saveDb();
+      return sendJson(res, 200, { campaign });
+    }
+    if (req.method === 'POST' && parts[3] === 'discard-draft') {
+      if (campaign.status === 'draft') {
+        db.campaigns = db.campaigns.filter((c) => c.id !== campaign.id);
+        audit(user, 'campaign.draft_discarded', `Rascunho "${campaign.name}" descartado em "${workspace.name}".`, workspace.id);
+        saveDb();
+        return sendJson(res, 200, { ok: true, deleted: true });
+      }
+      campaign.draft = null;
+      campaign.updatedAt = now();
+      audit(user, 'campaign.draft_discarded',
+        `Rascunho de "${campaign.name}" descartado (publicada mantida) em "${workspace.name}".`, workspace.id);
+      saveDb();
+      return sendJson(res, 200, { campaign });
     }
     if (req.method === 'DELETE') {
       db.campaigns = db.campaigns.filter((c) => c.id !== campaign.id);
@@ -5604,6 +5679,9 @@ async function handleApi(req, res, url) {
       return sendJson(res, 200, { ok: true });
     }
     if (req.method === 'POST' && parts[3] === 'toggle') {
+      if (campaign.status === 'draft') {
+        return sendJson(res, 400, { ok: false, error: 'Este fluxo ainda é rascunho. Publique para ativar.' });
+      }
       campaign.active = !campaign.active;
       campaign.updatedAt = now();
       audit(user, campaign.active ? 'campaign.activated' : 'campaign.paused',
@@ -7107,6 +7185,8 @@ const PAGE = `<!doctype html>
   .post-metrics span{white-space:nowrap}
   .post-metrics b{font-weight:800}
   .badge.star{background:#fef3c7;color:#92400e}
+  .badge.warn{background:#fef3c7;color:#92400e}
+  body.dark .badge.warn{background:#3a2c10;color:#fbbf24}
   body.dark .badge.star{background:#3a2c10;color:#fbbf24}
   tr.top-post td{background:#fffbeb}
   body.dark tr.top-post td{background:#2a2110}
@@ -8182,19 +8262,49 @@ async function viewCampaigns(el){
       return '<div class="card hover" style="margin-bottom:14px"><div class="row"><div><h2>'+esc(c.name)+'</h2>'
         +'<p class="muted" style="margin:0">Gatilho: '+(c.trigger.type==='comment'?'comentário em post':'direct')
         +' com <strong style="color:#fff">'+esc(c.trigger.keyword)+'</strong> · '+c.steps.length+' passos</p></div>'
-        +'<div style="flex:0 0 auto"><span class="badge '+(c.active?'on':'off')+'">● '+(c.active?'Ativa':'Pausada')+'</span></div></div>'
+        +'<div style="flex:0 0 auto;display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">'
+        +(c.status==='draft'
+          ?'<span class="badge warn">● Rascunho</span>'
+          :'<span class="badge '+(c.active?'on':'off')+'">● '+(c.active?'Ativa':'Pausada')+'</span>'
+            +(c.draft?'<span class="badge warn">rascunho não publicado · '+fmtDate(c.draft.updatedAt)+'</span>':''))
+        +'</div></div>'
         +'<div style="margin-top:14px;display:flex;gap:9px;flex-wrap:wrap">'
         +'<button class="btn small" onclick="editCampaignVisual(\\''+c.id+'\\')">✦ Editor visual</button>'
         +'<button class="btn ghost small" onclick="editCampaign(\\''+c.id+'\\')">Editar fluxo</button>'
-        +'<button class="btn ghost small" onclick="toggleCampaign(\\''+c.id+'\\')">'+(c.active?'Pausar':'Ativar')+'</button>'
+        +(c.status==='draft'||c.draft
+          ?'<button class="btn small" onclick="publishCampaign(\\''+c.id+'\\')">Publicar</button>'
+            +'<button class="btn ghost small" onclick="discardDraft(\\''+c.id+'\\')">Descartar rascunho</button>'
+          :'')
+        +(c.status==='draft'?''
+          :'<button class="btn ghost small" onclick="toggleCampaign(\\''+c.id+'\\')">'+(c.active?'Pausar':'Ativar')+'</button>')
         +'<button class="btn danger small" onclick="deleteCampaign(\\''+c.id+'\\')">Excluir</button>'
         +'</div></div>';
     }).join('')
     :'<div class="card empty"><div class="big">⚡</div><h2>Nenhuma campanha ainda</h2><p>Crie a primeira e veja o Instagram trabalhando por você.</p></div>');
 }
-function newCampaign(){state.editing={name:'',active:true,includeCalendarLink:false,trigger:{type:'direct',keyword:'',intent:''},steps:[{type:'message',text:'',buttons:[]}]};render()}
-function editCampaign(id){state.editing=JSON.parse(JSON.stringify(state.campaigns.find(function(c){return c.id===id})));render()}
-async function toggleCampaign(id){await api(scoped('/api/campaigns/'+id+'/toggle'),{method:'POST'});toast('Campanha atualizada.');render()}
+function newCampaign(){state.editing={name:'',active:true,status:'draft',includeCalendarLink:false,trigger:{type:'direct',keyword:'',intent:''},steps:[{type:'message',text:'',buttons:[]}]};render()}
+function editingFromCampaign(c){
+  var e=JSON.parse(JSON.stringify(c));
+  if(e.draft){e.name=e.draft.name;e.trigger=e.draft.trigger;e.steps=e.draft.steps;e.includeCalendarLink=e.draft.includeCalendarLink}
+  return e;
+}
+function campaignStatusBadges(c){
+  if(!c.id)return '<span class="badge warn">● Novo fluxo</span>';
+  if(c.status==='draft')return '<span class="badge warn">● Rascunho (não publicado)</span>';
+  return '<span class="badge '+(c.active?'on':'off')+'">● '+(c.active?'Ativa':'Pausada')+'</span>'
+    +(c.draft?' <span class="badge warn">rascunho não publicado · '+fmtDate(c.draft.updatedAt)+'</span>':'');
+}
+function campaignSaveButtons(){
+  var c=state.editing;
+  return '<button class="btn" onclick="saveCampaign(\\'publish\\')">'+(c.id?'Publicar':'Publicar fluxo')+'</button>'
+    +'<button class="btn ghost" onclick="saveCampaign(\\'draft\\')">Salvar rascunho</button>'
+    +(c.id&&(c.status==='draft'||c.draft)
+      ?'<button class="btn ghost" onclick="discardDraft(\\''+c.id+'\\')">Descartar rascunho</button>':'');
+}
+function editCampaign(id){state.editing=editingFromCampaign(state.campaigns.find(function(c){return c.id===id}));render()}
+async function toggleCampaign(id){try{await api(scoped('/api/campaigns/'+id+'/toggle'),{method:'POST',body:'{}'});toast('Campanha atualizada.');render()}catch(e){toast(e.message)}}
+async function publishCampaign(id){try{await api(scoped('/api/campaigns/'+id+'/publish'),{method:'POST',body:'{}'});state.editing=null;state.visualEditor=false;toast('Fluxo publicado e ativo.');render()}catch(e){toast(e.message)}}
+async function discardDraft(id){if(!confirm('Descartar o rascunho? A versão publicada, se existir, continua como está.'))return;try{await api(scoped('/api/campaigns/'+id+'/discard-draft'),{method:'POST',body:'{}'});state.editing=null;state.visualEditor=false;toast('Rascunho descartado.');render()}catch(e){toast(e.message)}}
 async function deleteCampaign(id){if(confirm('Excluir esta campanha?')){await api(scoped('/api/campaigns/'+id),{method:'DELETE'});toast('Campanha excluída.');render()}}
 function stepFields(step,i){
   var type='<label>Tipo do passo</label><select onchange="setStepType('+i+',this.value)">'
@@ -8278,7 +8388,7 @@ function ensureStepIds(c){
   });
 }
 function editCampaignVisual(id){
-  state.editing=JSON.parse(JSON.stringify(state.campaigns.find(function(c){return c.id===id})));
+  state.editing=editingFromCampaign(state.campaigns.find(function(c){return c.id===id}));
   ensureStepIds(state.editing);
   state.visualEditor=true;state.selectedStep=0;state.connectFrom=null;
   var shell=document.getElementById('shell');
@@ -8307,6 +8417,9 @@ function viewFlowEditor(el){
   var c=state.editing;ensureStepIds(c);
   var sel=c.steps[state.selectedStep];
   el.innerHTML='<h1>Editor visual — '+esc(c.name)+' '+infoBtn('editor-fluxo')+'</h1>'
+    +'<p style="margin:0 0 12px">'+campaignStatusBadges(c)
+    +(c.status!=='draft'&&c.id?' <button class="btn ghost small" onclick="toggleCampaign(\\''+c.id+'\\')">'+(c.active?'Pausar fluxo':'Ativar fluxo')+'</button>':'')
+    +'</p>'
     +'<div class="card" style="margin-bottom:14px"><div class="row">'
     +'<div><label>Nome da campanha</label><input value="'+esc(c.name)+'" oninput="state.editing.name=this.value"></div>'
     +'<div><label>Gatilho</label><select onchange="state.editing.trigger.type=this.value">'
@@ -8340,7 +8453,7 @@ function viewFlowEditor(el){
       :'<p class="muted">Clique num card do fluxo.</p>')
     +'</div></div>'
     +'<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:16px">'
-    +'<button class="btn" onclick="saveCampaign()">Salvar campanha</button>'
+    +campaignSaveButtons()
     +'<button class="btn ghost" onclick="state.visualEditor=false;render()">Editor em lista</button>'
     +'<button class="btn ghost" onclick="state.editing=null;state.visualEditor=false;render()">Cancelar</button></div>';
 }
@@ -8399,7 +8512,10 @@ function dragNode(ev,i){
 function viewCampaignEditor(el){
   var c=state.editing;
   el.innerHTML='<h1>'+(c.id?'Editar campanha':'Nova campanha')+'</h1>'
-    +'<p class="subtitle">Monte a conversa passo a passo. O seguidor só vê mensagens naturais, com botões quando você quiser.</p>'
+    +'<p style="margin:0 0 8px">'+campaignStatusBadges(c)
+    +(c.status!=='draft'&&c.id?' <button class="btn ghost small" onclick="toggleCampaign(\\''+c.id+'\\')">'+(c.active?'Pausar fluxo':'Ativar fluxo')+'</button>':'')
+    +'</p>'
+    +'<p class="subtitle">Monte a conversa passo a passo. Salve como rascunho para continuar depois sem tirar a versão publicada do ar, ou publique para valer na hora.</p>'
     +'<div class="card"><label>Nome da campanha</label><input value="'+esc(c.name)+'" oninput="state.editing.name=this.value" placeholder="ex.: AGENTE no direct">'
     +'<div class="row"><div><label>Gatilho</label><select onchange="state.editing.trigger.type=this.value">'
     +'<option value="direct"'+(c.trigger.type==='direct'?' selected':'')+'>Palavra-chave no direct</option>'
@@ -8414,15 +8530,17 @@ function viewCampaignEditor(el){
     +'<h2 style="margin-top:18px">Passos do fluxo</h2>'+c.steps.map(stepFields).join('')
     +'<p><button class="btn ghost" onclick="addStep()">+ Adicionar passo</button></p>'
     +'<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:8px">'
-    +'<button class="btn" onclick="saveCampaign()">Salvar campanha</button>'
+    +campaignSaveButtons()
     +'<button class="btn ghost" onclick="state.editing=null;render()">Cancelar</button></div></div>';
 }
-async function saveCampaign(){
-  var c=state.editing;
+async function saveCampaign(mode){
+  var c=Object.assign({},state.editing,{_mode:mode||'publish'});
   try{
     if(c.id)await api(scoped('/api/campaigns/'+c.id),{method:'PUT',body:JSON.stringify(c)});
     else await api(scoped('/api/campaigns'),{method:'POST',body:JSON.stringify(c)});
-    state.editing=null;state.visualEditor=false;toast('Campanha salva.');render();
+    state.editing=null;state.visualEditor=false;
+    toast(mode==='draft'?'Rascunho salvo. A versão publicada continua como está.':'Fluxo publicado.');
+    render();
   }catch(e){toast(e.message)}
 }
 
