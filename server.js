@@ -3790,6 +3790,12 @@ async function handleApi(req, res, url) {
     if (cpfCnpj.length !== 11 && cpfCnpj.length !== 14) {
       return sendJson(res, 400, { ok: false, error: 'Informe um CPF ou CNPJ válido para a cobrança.' });
     }
+    // WhatsApp/telefone com DDD: o checkout do Asaas exige phoneNumber.
+    let phone = String(body.phone || body.whatsapp || '').replace(/\D/g, '');
+    if ((phone.length === 12 || phone.length === 13) && phone.startsWith('55')) phone = phone.slice(2);
+    if (phone.length !== 10 && phone.length !== 11) {
+      return sendJson(res, 400, { ok: false, error: 'Informe seu WhatsApp com DDD (ex.: 31 99999-9999).' });
+    }
     let slug = slugify(company);
     if (db.workspaces.some((w) => w.slug === slug)) slug = slug + '-' + crypto.randomBytes(2).toString('hex');
     ensureStateShape();
@@ -3799,14 +3805,15 @@ async function handleApi(req, res, url) {
       ip: clientIp(req), userAgent: summarizeUserAgent(req.headers['user-agent']) };
     const ws = { id: uid('ws'), name: company, slug, active: false, pendingPayment: true,
       isAdminWorkspace: false, createdAt: now(), instagram: emptyInstagram(),
-      integrations: emptyIntegrations(), consent: { ...consent, acceptedBy: valid.email } };
+      integrations: emptyIntegrations(), contactPhone: phone, consent: { ...consent, acceptedBy: valid.email } };
     const { salt, passwordHash } = hashPassword(valid.password);
     const clientUser = { id: uid('user'), workspaceId: ws.id, role: 'client', name: valid.name,
       email: valid.email, salt, passwordHash, active: true, mustChangePassword: false,
-      clientRole: 'owner', consent, createdAt: now(), lastLoginAt: null };
+      clientRole: 'owner', phone, consent, createdAt: now(), lastLoginAt: null };
     try {
       const cust = await asaasFetch('/customers', { method: 'POST', body: {
-        name: company, email: valid.email, cpfCnpj, externalReference: ws.id, notificationDisabled: false } });
+        name: company, email: valid.email, cpfCnpj, phone, mobilePhone: phone,
+        externalReference: ws.id, notificationDisabled: false } });
       if (!cust.ok) return sendJson(res, 422, { ok: false, error: 'O Asaas recusou o cadastro para cobrança: ' + asaasError(cust.data, cust.status) });
       const due = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
       const chosenPlan = (Array.isArray(b.plans) ? b.plans : [])
@@ -3840,7 +3847,7 @@ async function handleApi(req, res, url) {
             ' erro=' + asaasError(co.data, co.status));
           co = await asaasFetch('/checkouts', { method: 'POST',
             body: { ...checkoutBody, customerData: { name: company,
-              cpfCnpj, email: valid.email } } });
+              cpfCnpj, email: valid.email, phone, phoneNumber: phone } } });
         }
         if (!co.ok || !(co.data.link || co.data.url)) {
           console.error('[asaas] checkout recusado http=' + co.status +
@@ -10073,6 +10080,7 @@ button{width:100%;margin-top:20px;padding:13px;border:0;border-radius:10px;backg
 <label>Nome da empresa</label><input id="company" placeholder="Ex.: Clínica Sorriso">
 <label>Seu nome</label><input id="name" placeholder="Nome completo">
 <label>E-mail</label><input id="email" type="email" placeholder="voce@empresa.com.br">
+<label>WhatsApp (com DDD)</label><input id="phone" type="tel" inputmode="tel" autocomplete="tel" placeholder="Ex.: 31 99999-9999">
 <label>CPF ou CNPJ (para a cobrança)</label><input id="cpfCnpj" placeholder="Somente números">
 <label>Senha</label><input id="password" type="password" placeholder="Mínimo 10 caracteres, com letra e número">
 <label>Plano</label><select id="planId" style="width:100%;padding:12px;border:1px solid #cfd9e4;border-radius:10px;font-size:15px;background:#fff"></select>
@@ -10097,13 +10105,22 @@ button{width:100%;margin-top:20px;padding:13px;border:0;border-radius:10px;backg
     }).join('')||'<option value="">Plano mensal</option>';
   }).catch(function(){});
 })();
+document.getElementById('phone').addEventListener('input',function(e){
+  var d=e.target.value.replace(/\D/g,'').slice(0,11);
+  if(d.length>6)e.target.value='('+d.slice(0,2)+') '+d.slice(2,d.length-4)+'-'+d.slice(-4);
+  else if(d.length>2)e.target.value='('+d.slice(0,2)+') '+d.slice(2);
+  else if(d.length>0)e.target.value='('+d;
+});
 async function signup(){
   var msg=document.getElementById('msg');
+  var phoneDigits=document.getElementById('phone').value.replace(/\D/g,'');
+  if(phoneDigits.length!==10&&phoneDigits.length!==11){
+    msg.textContent='Informe seu WhatsApp com DDD (ex.: 31 99999-9999).';return}
   if(!document.getElementById('acceptTerms').checked){
     msg.textContent='Para criar a conta, aceite os Termos de Uso e a Política de Privacidade.';return}
   msg.textContent='Criando sua conta...';
   var body={company:document.getElementById('company').value,name:document.getElementById('name').value,
-    email:document.getElementById('email').value,cpfCnpj:document.getElementById('cpfCnpj').value,
+    email:document.getElementById('email').value,phone:phoneDigits,cpfCnpj:document.getElementById('cpfCnpj').value,
     password:document.getElementById('password').value,
     acceptTerms:true,
     planId:document.getElementById('planId').value,
