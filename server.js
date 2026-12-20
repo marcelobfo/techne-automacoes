@@ -10083,7 +10083,7 @@ button{width:100%;margin-top:18px;padding:13px;border:0;border-radius:10px;backg
 <script>
 async function reset(){
   var pw=document.getElementById('pw').value,pw2=document.getElementById('pw2').value,msg=document.getElementById('msg');
-  if(pw.length<10||!/[A-Za-z]/.test(pw)||!/\d/.test(pw)){msg.textContent='A senha precisa de pelo menos 10 caracteres, com letra e número.';return}
+  if(pw.length<10||!/[A-Za-z]/.test(pw)||!/\\d/.test(pw)){msg.textContent='A senha precisa de pelo menos 10 caracteres, com letra e número.';return}
   if(pw!==pw2){msg.textContent='As senhas não conferem.';return}
   var token=new URLSearchParams(location.search).get('token')||'';
   var r=await fetch('/api/reset-password',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:token,password:pw})});
@@ -10113,9 +10113,9 @@ select{width:100%;padding:12px;border:1px solid #cfd9e4;border-radius:10px;font-
 <label>Nome da empresa</label><input id="company" placeholder="Ex.: Clínica Sorriso">
 <label>Seu nome</label><input id="name" placeholder="Nome completo">
 <label>E-mail</label><input id="email" type="email" placeholder="voce@empresa.com.br">
-<label>WhatsApp (com DDD)</label><input id="phone" type="tel" inputmode="tel" autocomplete="tel" placeholder="Ex.: (38) 98877-6655" maxlength="15">
+<label>WhatsApp (com DDD)</label><input id="phone" type="tel" inputmode="tel" autocomplete="tel" placeholder="Ex.: (38) 98877-6655" maxlength="20">
 <label>CPF ou CNPJ (para a cobrança)</label><input id="cpfCnpj" placeholder="Somente números">
-<div class="row"><div><label>CEP</label><input id="postalCode" inputmode="numeric" autocomplete="postal-code" placeholder="Ex.: 30110-010" maxlength="9"></div>
+<div class="row"><div><label>CEP</label><input id="postalCode" inputmode="numeric" autocomplete="postal-code" placeholder="Ex.: 30110-010" maxlength="12"></div>
 <div><label>Bairro</label><input id="province" autocomplete="address-line3" placeholder="Bairro"></div></div>
 <label>Endereço</label><input id="street" autocomplete="street-address" placeholder="Rua/avenida">
 <div class="row3"><div><label>Complemento (opcional)</label><input id="complement" placeholder="Sala, bloco..."></div>
@@ -10157,7 +10157,7 @@ document.getElementById('phone').addEventListener('input',function(e){
   e.target.value=formatPhone(e.target.value);
 });
 document.getElementById('postalCode').addEventListener('input',function(e){
-  var d=e.target.value.replace(/\D/g,'').slice(0,8);
+  var d=e.target.value.replace(/\\D/g,'').slice(0,8);
   e.target.value=d.length>5?d.slice(0,5)+'-'+d.slice(5):d;
 });
 async function signup(){
@@ -10165,7 +10165,7 @@ async function signup(){
   var phoneNum=phoneDigits(document.getElementById('phone').value);
   if(!/^[1-9][0-9](9[0-9]{8}|[0-9]{8})$/.test(phoneNum)){
     msg.textContent='Informe seu WhatsApp com DDD e o 9 na frente: 11 dígitos no total (ex.: 38 98877-6655).';return}
-  var cep=document.getElementById('postalCode').value.replace(/\D/g,'');
+  var cep=document.getElementById('postalCode').value.replace(/\\D/g,'');
   if(cep.length!==8){msg.textContent='Informe o CEP com 8 dígitos (ex.: 30110-010).';return}
   if(document.getElementById('street').value.trim().length<3){msg.textContent='Informe o endereço (rua/avenida) para a cobrança.';return}
   if(!document.getElementById('addressNumber').value.trim()){msg.textContent='Informe o número do endereço (ou S/N).';return}
