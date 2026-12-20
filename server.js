@@ -259,7 +259,8 @@ function seedDb() {
     accessLog: [],
     settings: { security: { requireAdmin2fa: false, requireClient2fa: false,
       auditRetention: 5000, backupRetentionDays: 14 },
-      privacy: { dpoEmail: '', legalName: '', cnpj: '' } },
+      privacy: { dpoEmail: '', legalName: '', cnpj: '', termsVersion: '2026-12-20',
+        retentionConversationDays: 30, retentionAfterCancellationDays: 30 } },
   };
 }
 
@@ -459,6 +460,14 @@ function ensureStateShape() {
   for (const k of ['dpoEmail', 'legalName', 'cnpj']) {
     if (typeof db.settings.privacy[k] !== 'string') db.settings.privacy[k] = '';
   }
+  if (!db.settings.privacy.termsVersion) db.settings.privacy.termsVersion = '2026-12-20';
+  if (!Number.isFinite(db.settings.privacy.retentionConversationDays)) {
+    db.settings.privacy.retentionConversationDays = 30;
+  }
+  if (!Number.isFinite(db.settings.privacy.retentionAfterCancellationDays)) {
+    db.settings.privacy.retentionAfterCancellationDays = 30;
+  }
+  ensureEmailTemplates();
   for (const u of db.users || []) {
     if (u.role === 'client' && !['owner', 'attendant', 'viewer'].includes(u.clientRole)) u.clientRole = 'owner';
   }
@@ -849,6 +858,7 @@ function publicWorkspace(ws) {
     id: ws.id, name: ws.name, slug: ws.slug, active: ws.active,
     isAdminWorkspace: Boolean(ws.isAdminWorkspace), createdAt: ws.createdAt,
     billingBlock: workspaceBlockInfo(ws),
+    deletionRequested: ws.deletionRequested || null,
     manualUnlockUntil: ws.manualUnlockUntil || null,
     manualBlock: Boolean(ws.manualBlock),
     instagram: {
@@ -877,6 +887,7 @@ function publicUser(user) {
     totpEnabled: Boolean(user.totp && user.totp.enabled),
     mustSetup2fa: mustSetup2fa(user),
     createdAt: user.createdAt, lastLoginAt: user.lastLoginAt,
+    consent: user.consent || null,
   };
 }
 
@@ -1131,7 +1142,9 @@ function usageLimitHit(workspace, kind) {
 /* ===== Memória de conversa + agenda (reciclagem automática) ===== */
 const calendarCache = new Map();
 function pruneConversations() {
-  const cutoff = Date.now() - 30 * 24 * 3600 * 1000;
+  const days = db && db.settings && db.settings.privacy &&
+    Number(db.settings.privacy.retentionConversationDays);
+  const cutoff = Date.now() - (Number.isFinite(days) && days >= 1 ? days : 30) * 24 * 3600 * 1000;
   const before = db.conversations.length;
   db.conversations = db.conversations.filter((c) => new Date(c.updatedAt || c.createdAt).getTime() > cutoff);
   for (const c of db.conversations) if (c.messages && c.messages.length > 60) c.messages = c.messages.slice(-60);
@@ -1379,6 +1392,7 @@ async function runFollowUps() {
       const waitMs = Math.max(1, Number(fu.hours) || 4) * 3600 * 1000;
       for (const conv of db.conversations.filter((c) => c.workspaceId === workspace.id)) {
         if (conv.channel === 'simulador' || conv.humanTakeover || conv.followUpSentAt) continue;
+        if (optedOutForConversation(conv)) continue;
         const msgs = conv.messages || [];
         if (!msgs.length || msgs[msgs.length - 1].from !== 'bot') continue;
         const lastUser = [...msgs].reverse().find((m) => m.from === 'user');
@@ -1619,6 +1633,10 @@ function upsertLead(conv) {
   lead.interesse = d.interesse || lead.interesse || '';
   lead.data = { ...(lead.data || {}), ...d };
   lead.channel = conv.channel || lead.channel;
+  lead.origin = campaign ? campaign.name : (lead.origin || conv.channel || '');
+  if (!lead.consentStatus) {
+    lead.consentStatus = lead.optOut ? 'opt-out' : 'conversa-iniciada-pelo-contato';
+  }
   if (!lead.stage) lead.stage = 'novo';
   lead.campaignId = conv.state.campaignId || lead.campaignId || '';
   lead.campaignName = campaign ? campaign.name : lead.campaignName || '';
@@ -1653,6 +1671,92 @@ function upsertLead(conv) {
   return lead;
 }
 
+
+/* ----- LGPD: opt-out por contato ("PARE"/"SAIR") e consentimento ----- */
+const OPT_OUT_CONFIRMATION = 'Pronto! Você não receberá mais mensagens de campanha por aqui. ' +
+  'Se precisar de atendimento, é só chamar neste mesmo canal.';
+function isOptOutText(text) {
+  const t = normalize(text).replace(/[^A-Z ]/g, ' ').replace(/\s+/g, ' ').trim();
+  return ['PARE', 'SAIR', 'PARAR', 'DESCADASTRAR', 'STOP'].includes(t);
+}
+function phoneKey(v) {
+  const d = String(v || '').replace(/\D/g, '');
+  return d.startsWith('55') && d.length > 11 ? d.slice(2) : d;
+}
+function contactMatches(c, idn) {
+  if (!c || !idn) return false;
+  if (idn.phone && c.phone && phoneKey(c.phone) === phoneKey(idn.phone)) return true;
+  if (idn.email && c.email && cleanEmail(c.email) === cleanEmail(idn.email)) return true;
+  const ig = String(idn.instagramId || '').replace(/^ig:/i, '');
+  if (ig && c.instagramId && String(c.instagramId).replace(/^ig:/i, '') === ig) return true;
+  if (idn.username && c.username &&
+      String(c.username).toLowerCase() === String(idn.username).toLowerCase()) return true;
+  return false;
+}
+function findContact(workspaceId, idn) {
+  return (db.contacts || []).find((c) => c.workspaceId === workspaceId && contactMatches(c, idn)) || null;
+}
+function isOptedOut(workspaceId, idn) {
+  return (db.contacts || []).some((c) => c.workspaceId === workspaceId &&
+    c.optIn === false && contactMatches(c, idn));
+}
+function optedOutForConversation(conv) {
+  if (!conv) return false;
+  if (conv.optOut) return true;
+  const d = (conv.state && conv.state.data) || {};
+  return isOptedOut(conv.workspaceId, {
+    phone: conv.channel === 'whatsapp' ? conv.userId : d.whatsapp,
+    email: d.email, instagramId: conv.channel === 'instagram' ? conv.userId : '',
+    username: conv.username,
+  });
+}
+/* Registra o opt-out: cria/atualiza o contato como bloqueado para disparos
+ * e marca os leads da mesma pessoa. O registro mínimo fica para o bloqueio
+ * continuar valendo (sai se o cliente excluir o contato a pedido). */
+function markOptOut(workspace, { channel, userId, username, phone, email }) {
+  if (!Array.isArray(db.contacts)) db.contacts = [];
+  const idn = {
+    phone: phone || (channel === 'whatsapp' ? userId : ''),
+    email: email || '',
+    instagramId: channel === 'instagram' ? userId : '',
+    username: username || '',
+  };
+  let contact = findContact(workspace.id, idn);
+  if (!contact) {
+    contact = { id: uid('contact'), workspaceId: workspace.id, name: username || '',
+      phone: phoneKey(idn.phone), email: cleanEmail(idn.email), tags: [],
+      instagramId: idn.instagramId || '', username: username || '',
+      source: channel || 'mensagem', createdAt: now() };
+    db.contacts.unshift(contact);
+  }
+  contact.optIn = false;
+  contact.consentStatus = 'opt-out';
+  contact.optOutAt = now();
+  contact.optOutChannel = channel || '';
+  if (idn.instagramId && !contact.instagramId) contact.instagramId = idn.instagramId;
+  if (username && !contact.username) contact.username = username;
+  for (const lead of db.leads || []) {
+    if (lead.workspaceId !== workspace.id) continue;
+    const leadIdn = { phone: lead.whatsapp, email: lead.email, username: lead.username,
+      instagramId: '' };
+    const conv = db.conversations.find((c) => c.id === lead.conversationId);
+    if (conv && conv.channel === 'instagram') leadIdn.instagramId = conv.userId;
+    if (contactMatches({ phone: leadIdn.phone, email: leadIdn.email,
+        instagramId: leadIdn.instagramId, username: leadIdn.username }, idn) ||
+        (conv && conv.userId === userId && conv.channel === channel)) {
+      lead.optOut = true;
+      lead.consentStatus = 'opt-out';
+      lead.optOutAt = contact.optOutAt;
+    }
+  }
+  audit(null, 'privacy.opt_out',
+    `Opt-out registrado (${channel || 'mensagem'}): contato bloqueado para disparos em "${workspace.name}".`,
+    workspace.id);
+  recordEvent(workspace.id, 'optout', '🚫 Contato pediu para parar (opt-out)',
+    'Disparos para essa pessoa foram bloqueados automaticamente.', channel || '',
+    { section: 'contacts' });
+  return contact;
+}
 
 function captureLeadFromConversation(workspace, conv, lastText) {
   if (!conv.state) conv.state = { campaignId: null, stepIndex: 0, awaiting: null, data: {}, tags: [] };
@@ -1830,6 +1934,13 @@ async function handleUserMessage(workspace, { userId, username, channel, trigger
       (username ? '@' + username + ': ' : '') + String(text).slice(0, 140),
       triggerType === 'comment' ? 'comment' : channel,
       { conversationId: conv.id, section: 'inbox' });
+  }
+  if (channel !== 'simulador' && triggerType === 'direct' && isOptOutText(text)) {
+    conv.optOut = true;
+    markOptOut(workspace, { channel, userId, username });
+    pushMessage(conv, 'bot', OPT_OUT_CONFIRMATION);
+    saveDb();
+    return { conversation: conv, replies: [{ text: OPT_OUT_CONFIRMATION, buttons: [] }] };
   }
   if (conv.humanTakeover) { saveDb(); return { conversation: conv, replies: [] }; }
   if (channel !== 'simulador' && automationsBlocked(workspace)) {
@@ -2829,16 +2940,130 @@ function smtpSettings() {
   if (!db.settings.smtp) db.settings.smtp = { host: '', port: 587, secure: false, user: '', pass: '', from: '' };
   return db.settings.smtp;
 }
-async function sendMail(to, subject, text) {
+function appBaseUrl() {
+  return (process.env.APP_URL || 'https://automacoes.technedigital.com.br').replace(/\/$/, '');
+}
+function escapeHtmlServer(v) {
+  return String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+/* Modelos de e-mail editáveis pelo admin (settings.emailTemplates).
+ * Variáveis: {nome} {empresa} {link} {valor} {vencimento}. */
+const EMAIL_TEMPLATE_KEYS = ['passwordReset', 'welcome', 'paymentConfirmed', 'paymentOverdue'];
+const DEFAULT_EMAIL_TEMPLATES = {
+  passwordReset: {
+    subject: 'Recuperação de senha — Techne Automações',
+    body: 'Olá, {nome}!\n\nRecebemos um pedido para redefinir a sua senha na Techne Automações.\n' +
+      'Crie uma nova senha neste link (vale por 1 hora):\n{link}\n\n' +
+      'Se não foi você, ignore este e-mail — sua senha continua a mesma.\n\nTechne Digital',
+  },
+  welcome: {
+    subject: 'Bem-vindo(a) à Techne Automações, {nome}!',
+    body: 'Olá, {nome}!\n\nSua conta da {empresa} na Techne Automações foi criada. ' +
+      'É por ela que você automatiza o atendimento no Instagram, WhatsApp e Messenger, ' +
+      'organiza leads e agenda publicações.\n\nAcesse a plataforma aqui:\n{link}\n\n' +
+      'Qualquer dúvida, responda este e-mail que a gente ajuda.\n\nTechne Digital',
+  },
+  paymentConfirmed: {
+    subject: 'Pagamento confirmado — Techne Automações',
+    body: 'Olá, {nome}!\n\nRecebemos o pagamento de {valor} da assinatura da {empresa}. ' +
+      'Sua conta está ativa e as automações seguem funcionando.\n\n' +
+      'Veja os detalhes em Minha assinatura:\n{link}\n\nObrigado pela confiança!\n\nTechne Digital',
+  },
+  paymentOverdue: {
+    subject: 'Pagamento em atraso — Techne Automações',
+    body: 'Olá, {nome}!\n\nA fatura de {valor} da assinatura da {empresa}, com vencimento em ' +
+      '{vencimento}, ainda não foi paga. Para não interromper suas automações, regularize ' +
+      'pelo link abaixo:\n{link}\n\nSe já pagou, desconsidere este aviso.\n\nTechne Digital',
+  },
+};
+function ensureEmailTemplates() {
+  if (!db || typeof db !== 'object') return DEFAULT_EMAIL_TEMPLATES;
+  if (!db.settings || typeof db.settings !== 'object') db.settings = {};
+  if (!db.settings.emailTemplates || typeof db.settings.emailTemplates !== 'object') {
+    db.settings.emailTemplates = {};
+  }
+  for (const key of EMAIL_TEMPLATE_KEYS) {
+    const cur = db.settings.emailTemplates[key];
+    if (!cur || typeof cur !== 'object') {
+      db.settings.emailTemplates[key] = { ...DEFAULT_EMAIL_TEMPLATES[key] };
+    } else {
+      if (typeof cur.subject !== 'string' || !cur.subject.trim()) {
+        cur.subject = DEFAULT_EMAIL_TEMPLATES[key].subject;
+      }
+      if (typeof cur.body !== 'string' || !cur.body.trim()) {
+        cur.body = DEFAULT_EMAIL_TEMPLATES[key].body;
+      }
+    }
+  }
+  return db.settings.emailTemplates;
+}
+function renderEmailTemplate(key, vars) {
+  const tpl = ensureEmailTemplates()[key] || DEFAULT_EMAIL_TEMPLATES[key] ||
+    { subject: '', body: '' };
+  const fill = (text) => String(text || '').replace(
+    /\{(nome|empresa|link|valor|vencimento)\}/g,
+    (_, k) => String((vars && vars[k]) || ''));
+  return { subject: fill(tpl.subject), text: fill(tpl.body) };
+}
+function emailHtmlFromText(text) {
+  const paragraphs = String(text || '').split(/\n{2,}/).map((block) => {
+    const safe = escapeHtmlServer(block.trim())
+      .replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" style="color:#0e7490">$1</a>')
+      .replace(/\n/g, '<br>');
+    return safe ? `<p style="margin:0 0 16px;line-height:1.65">${safe}</p>` : '';
+  }).join('');
+  return '<!doctype html><html lang="pt-BR"><body style="margin:0;background:#f6f7f9;' +
+    'font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#1c2733">' +
+    '<div style="max-width:560px;margin:0 auto;padding:28px 18px">' +
+    '<div style="background:#14213d;border-radius:14px 14px 0 0;padding:20px 26px">' +
+    '<span style="color:#fff;font-weight:800;letter-spacing:.08em">TECHNE </span>' +
+    '<span style="color:#67e8f9;font-weight:800;letter-spacing:.08em">AUTOMAÇÕES</span></div>' +
+    '<div style="background:#ffffff;border:1px solid #e3e8ef;border-top:0;' +
+    'border-radius:0 0 14px 14px;padding:26px">' + paragraphs + '</div>' +
+    '<p style="color:#66788c;font-size:12px;text-align:center;margin:16px 0 0">' +
+    'TECHNE DIGITAL · SEJA NOTADO. SEJA LEMBRADO.</p></div></body></html>';
+}
+async function sendMail(to, subject, text, html) {
   const smtp = smtpSettings();
-  if (!smtp.host || !smtp.from) return { ok: false, skipped: true };
+  if (!smtp.host || !smtp.from) {
+    console.log(`[smtp] envio pulado (SMTP não configurado): para=${to} assunto="${subject}"`);
+    return { ok: false, skipped: true };
+  }
   const nodemailer = require('nodemailer');
   const transport = nodemailer.createTransport({
     host: smtp.host, port: Number(smtp.port) || 587, secure: Boolean(smtp.secure),
     auth: smtp.user ? { user: smtp.user, pass: smtp.pass } : undefined,
   });
-  await transport.sendMail({ from: smtp.from, to, subject, text });
+  await transport.sendMail({ from: smtp.from, to, subject, text,
+    html: html || emailHtmlFromText(text) });
   return { ok: true };
+}
+/* Envia um modelo sem nunca derrubar o fluxo chamador. */
+async function sendTemplateMail(key, to, vars) {
+  if (!to || !isEmail(cleanEmail(to))) return { ok: false, skipped: true };
+  try {
+    const { subject, text } = renderEmailTemplate(key, vars || {});
+    const sent = await sendMail(cleanEmail(to), subject, text);
+    if (sent.ok) console.log(`[smtp] modelo ${key} enviado para ${cleanEmail(to)}.`);
+    return sent;
+  } catch (err) {
+    console.error(`[smtp] falha ao enviar modelo ${key}:`, err.message);
+    return { ok: false, error: err.message };
+  }
+}
+function workspaceOwnerUser(workspace) {
+  const users = (db.users || []).filter((u) => u.workspaceId === workspace.id && u.active !== false);
+  return users.find((u) => u.role === 'client' && clientRoleOf(u) === 'owner') || users[0] || null;
+}
+function formatBRL(v) {
+  const n = Number(v);
+  return Number.isFinite(n)
+    ? 'R$ ' + n.toFixed(2).replace('.', ',').replace(/\B(?=(\d{3})+(?!\d))/g, '.') : '';
+}
+function formatDateBR(v) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(v || ''));
+  return m ? `${m[3]}/${m[2]}/${m[1]}` : String(v || '');
 }
 
 function billingSettings() {
@@ -2848,6 +3073,8 @@ function billingSettings() {
   return db.settings.billing;
 }
 function asaasBase() {
+  // Override existe só para testes locais com mock.
+  if (process.env.ASAAS_API_BASE) return process.env.ASAAS_API_BASE.replace(/\/$/, '');
   return billingSettings().environment === 'production'
     ? 'https://api.asaas.com/v3' : 'https://api-sandbox.asaas.com/v3';
 }
@@ -2914,6 +3141,23 @@ function applyPaymentStatus(workspace, payment, event) {
     audit(null, 'billing.overdue', `Fatura vencida de "${workspace.name}".`, workspace.id);
   } else if (['REFUNDED', 'CHARGEBACK_REQUESTED'].includes(payment.status)) {
     sub.status = 'refunded';
+  }
+  const overdue = payment.status === 'OVERDUE' || event === 'PAYMENT_OVERDUE';
+  if (paid || overdue) {
+    const rec = (db.payments || []).find((x) => x.id === payment.id);
+    const flag = paid ? 'confirmedEmailAt' : 'overdueEmailAt';
+    if (!rec || !rec[flag]) {
+      if (rec) rec[flag] = now();
+      const owner = workspaceOwnerUser(workspace);
+      if (owner) {
+        void sendTemplateMail(paid ? 'paymentConfirmed' : 'paymentOverdue', owner.email, {
+          nome: owner.name || '', empresa: workspace.name,
+          valor: formatBRL(payment.value != null ? payment.value : sub.value),
+          vencimento: formatDateBR(payment.dueDate || sub.nextDueDate),
+          link: payment.invoiceUrl || (appBaseUrl() + '/'),
+        });
+      }
+    }
   }
 }
 
@@ -3123,6 +3367,14 @@ async function handleWhatsAppWebhook(payload) {
           recordEvent(found.ws.id, 'message', '✉ Nova mensagem no WhatsApp',
             (contactName ? contactName + ': ' : '') + String(msg.text.body).slice(0, 140),
             'whatsapp', { conversationId: conv.id, section: 'inbox' });
+          if (isOptOutText(msg.text.body)) {
+            conv.optOut = true;
+            markOptOut(found.ws, { channel: 'whatsapp', userId: msg.from, username: contactName });
+            pushMessage(conv, 'bot', OPT_OUT_CONFIRMATION);
+            saveDb();
+            await sendWhatsAppFromNumber(found.number, msg.from, OPT_OUT_CONFIRMATION, found.ws);
+            continue;
+          }
           captureLeadFromConversation(found.ws, conv, msg.text.body);
           if (automationsBlocked(found.ws)) { saveDb(); continue; }
           const ai = getIntegrations(found.ws).ai;
@@ -3165,13 +3417,19 @@ async function handleMessengerWebhook(payload) {
         pushMessage(conv, 'user', text);
         recordEvent(ws.id, 'message', '✉ Nova mensagem no Messenger',
           String(text).slice(0, 140), 'messenger', { conversationId: conv.id, section: 'inbox' });
-        captureLeadFromConversation(ws, conv, text);
-        if (automationsBlocked(ws)) { saveDb(); continue; }
-        if (conv.humanTakeover) { saveDb(); continue; }
-        const offMs = offHoursReply(ws, conv);
-        let reply = offMs || await aiReply(ws, text,
-          'Você está respondendo no Messenger da empresa. Seja breve e acolhedor.', conv);
-        if (reply && !offMs) reply = await processAiSale(ws, conv, reply);
+        const optOut = isOptOutText(text);
+        if (optOut) {
+          conv.optOut = true;
+          markOptOut(ws, { channel: 'messenger', userId: senderId, username: '' });
+        } else {
+          captureLeadFromConversation(ws, conv, text);
+        }
+        if (!optOut && automationsBlocked(ws)) { saveDb(); continue; }
+        if (!optOut && conv.humanTakeover) { saveDb(); continue; }
+        const offMs = optOut ? null : offHoursReply(ws, conv);
+        let reply = optOut ? OPT_OUT_CONFIRMATION : (offMs || await aiReply(ws, text,
+          'Você está respondendo no Messenger da empresa. Seja breve e acolhedor.', conv));
+        if (reply && !offMs && !optOut) reply = await processAiSale(ws, conv, reply);
         if (reply) { pushMessage(conv, 'bot', reply); saveDb(); }
         if (!reply) continue;
         const res = await fetch(`https://graph.facebook.com/${GRAPH_API_VERSION}/me/messages`, {
@@ -3217,7 +3475,8 @@ async function sendBroadcast(bc) {
   if (block) { bc.status = 'erro'; bc.error = block.message; saveDb(); return; }
   bc.status = 'enviando';
   saveDb();
-  let targets = (db.contacts || []).filter((c) => c.workspaceId === workspace.id && c.optIn !== false);
+  let targets = (db.contacts || []).filter((c) => c.workspaceId === workspace.id &&
+    c.optIn !== false && !isOptedOut(workspace.id, c));
   if (bc.tag) targets = targets.filter((c) => (c.tags || []).includes(bc.tag));
   if (bc.channel === 'whatsapp') targets = targets.filter((c) => c.phone);
   bc.total = targets.length;
@@ -3277,6 +3536,112 @@ async function runBroadcastScheduler() {
     saveDb();
     await sendBroadcast(bc);
   }
+}
+
+/* ----- LGPD: exportação do workspace e exclusão completa ----- */
+const EXPORT_SECRET_KEYS = new Set([...SECRET_KEYS, 'passwordHash', 'salt', 'totp',
+  'recoveryHashes', 'tokenHash', 'integrations']);
+function stripSecretsDeep(value) {
+  if (Array.isArray(value)) return value.map(stripSecretsDeep);
+  if (!value || typeof value !== 'object') return value;
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (EXPORT_SECRET_KEYS.has(k)) continue;
+    out[k] = stripSecretsDeep(v);
+  }
+  return out;
+}
+function workspaceExport(workspace) {
+  const id = workspace.id;
+  const pick = (arr) => stripSecretsDeep((arr || []).filter((r) => r.workspaceId === id));
+  return {
+    exportedAt: now(),
+    format: 'techne-automacoes-export-v1',
+    note: 'Exportação dos dados do workspace (LGPD). Segredos, tokens e senhas não são incluídos.',
+    workspace: { id, name: workspace.name, slug: workspace.slug, active: workspace.active,
+      createdAt: workspace.createdAt, consent: workspace.consent || null,
+      instagram: { status: (workspace.instagram || {}).status || '',
+        username: (workspace.instagram || {}).username || '',
+        accountId: (workspace.instagram || {}).accountId || '' } },
+    users: (db.users || []).filter((u) => u.workspaceId === id).map((u) => ({
+      id: u.id, name: u.name, email: u.email, role: u.role,
+      clientRole: u.role === 'admin' ? 'admin' : clientRoleOf(u),
+      active: u.active !== false, createdAt: u.createdAt, lastLoginAt: u.lastLoginAt,
+      consent: u.consent || null })),
+    campaigns: pick(db.campaigns),
+    leads: pick(db.leads),
+    contacts: pick(db.contacts),
+    conversations: pick(db.conversations),
+    schedules: pick(db.schedules),
+    broadcasts: pick(db.broadcasts),
+    products: pick(db.products),
+    orders: pick(db.orders),
+    subscription: stripSecretsDeep((db.subscriptions || [])
+      .find((x) => x.workspaceId === id) || null),
+    payments: pick(db.payments),
+  };
+}
+/* Apaga o workspace e todos os dados dele. Auditoria mínima do evento fica
+ * (sem conteúdo das conversas), como registro da exclusão. */
+function deleteWorkspaceData(workspace, actor) {
+  const id = workspace.id;
+  const counts = {};
+  for (const key of ['campaigns', 'leads', 'conversations', 'contacts', 'broadcasts',
+      'products', 'orders', 'schedules', 'events', 'subscriptions', 'payments', 'usage']) {
+    if (!Array.isArray(db[key])) continue;
+    const before = db[key].length;
+    db[key] = db[key].filter((r) => r.workspaceId !== id);
+    counts[key] = before - db[key].length;
+  }
+  if (Array.isArray(db.media)) {
+    for (const m of db.media.filter((x) => x.workspaceId === id)) {
+      try { fs.unlinkSync(path.join(MEDIA_DIR, path.basename(String(m.fileName || '')))); }
+      catch { /* arquivo já não existe */ }
+    }
+    const before = db.media.length;
+    db.media = db.media.filter((x) => x.workspaceId !== id);
+    counts.media = before - db.media.length;
+  }
+  const userIds = (db.users || []).filter((u) => u.workspaceId === id).map((u) => u.id);
+  db.users = (db.users || []).filter((u) => u.workspaceId !== id);
+  db.sessions = (db.sessions || []).filter((x) => !userIds.includes(x.userId));
+  db.passwordResets = (db.passwordResets || []).filter((x) => !userIds.includes(x.userId));
+  counts.users = userIds.length;
+  db.workspaces = db.workspaces.filter((w) => w.id !== id);
+  audit(actor || null, 'privacy.workspace_deleted',
+    `Workspace "${workspace.name}" e seus dados foram excluídos definitivamente ` +
+    `(${counts.leads || 0} leads, ${counts.conversations || 0} conversas, ` +
+    `${counts.contacts || 0} contatos, ${counts.users} usuários).`, id);
+  return counts;
+}
+/* Exclusão de uma pessoa (lead/contato) a pedido: some lead, contato e
+ * conversas vinculados, com registro em auditoria (sem dados pessoais). */
+function deletePersonData(workspace, idn, conversationIds) {
+  const convIds = new Set(conversationIds || []);
+  const leads = (db.leads || []).filter((l) => l.workspaceId === workspace.id &&
+    (convIds.has(l.conversationId) ||
+     contactMatches({ phone: l.whatsapp, email: l.email, username: l.username,
+       instagramId: '' }, idn)));
+  for (const l of leads) if (l.conversationId) convIds.add(l.conversationId);
+  const convs = (db.conversations || []).filter((c) => c.workspaceId === workspace.id &&
+    (convIds.has(c.id) ||
+     (idn.phone && c.channel === 'whatsapp' && phoneKey(c.userId) === phoneKey(idn.phone)) ||
+     (idn.instagramId && c.channel === 'instagram' &&
+       String(c.userId).replace(/^ig:/i, '') === String(idn.instagramId).replace(/^ig:/i, '')) ||
+     (idn.username && c.username &&
+       String(c.username).toLowerCase() === String(idn.username).toLowerCase())));
+  for (const c of convs) convIds.add(c.id);
+  const leadIds = new Set(leads.map((l) => l.id));
+  const beforeContacts = (db.contacts || []).length;
+  db.contacts = (db.contacts || []).filter((c) =>
+    !(c.workspaceId === workspace.id && contactMatches(c, idn)));
+  db.leads = (db.leads || []).filter((l) => !leadIds.has(l.id));
+  db.conversations = (db.conversations || []).filter((c) => !convIds.has(c.id));
+  db.events = (db.events || []).filter((e) =>
+    !(e.workspaceId === workspace.id &&
+      (leadIds.has(e.leadId) || convIds.has(e.conversationId))));
+  return { leads: leads.length, conversations: convs.length,
+    contacts: beforeContacts - db.contacts.length };
 }
 
 async function handleApi(req, res, url) {
@@ -3346,11 +3711,15 @@ async function handleApi(req, res, url) {
 
   /* ---------- cadastro público com checkout (Asaas) ---------- */
   if (resource === 'signup' && req.method === 'POST') {
+    const body = await readBody(req);
+    if (body.acceptTerms !== true) {
+      return sendJson(res, 400, { ok: false,
+        error: 'Para criar a conta, aceite os Termos de Uso e a Política de Privacidade.' });
+    }
     const b = billingSettings();
     if (!b.enabled || !b.apiKey) {
       return sendJson(res, 403, { ok: false, error: 'Cadastro online ainda não liberado. Fale com a Techne.' });
     }
-    const body = await readBody(req);
     const company = String(body.company || '').trim().slice(0, 120);
     const valid = validateNewUser(body);
     if (company.length < 2) return sendJson(res, 400, { ok: false, error: 'Informe o nome da empresa.' });
@@ -3361,12 +3730,18 @@ async function handleApi(req, res, url) {
     }
     let slug = slugify(company);
     if (db.workspaces.some((w) => w.slug === slug)) slug = slug + '-' + crypto.randomBytes(2).toString('hex');
+    ensureStateShape();
+    const consent = { termsAcceptedAt: now(),
+      termsVersion: db.settings.privacy.termsVersion,
+      privacyVersion: db.settings.privacy.termsVersion,
+      ip: clientIp(req), userAgent: summarizeUserAgent(req.headers['user-agent']) };
     const ws = { id: uid('ws'), name: company, slug, active: false, pendingPayment: true,
-      isAdminWorkspace: false, createdAt: now(), instagram: emptyInstagram(), integrations: emptyIntegrations() };
+      isAdminWorkspace: false, createdAt: now(), instagram: emptyInstagram(),
+      integrations: emptyIntegrations(), consent: { ...consent, acceptedBy: valid.email } };
     const { salt, passwordHash } = hashPassword(valid.password);
     const clientUser = { id: uid('user'), workspaceId: ws.id, role: 'client', name: valid.name,
       email: valid.email, salt, passwordHash, active: true, mustChangePassword: false,
-      createdAt: now(), lastLoginAt: null };
+      clientRole: 'owner', consent, createdAt: now(), lastLoginAt: null };
     try {
       const cust = await asaasFetch('/customers', { method: 'POST', body: {
         name: company, email: valid.email, cpfCnpj, externalReference: ws.id, notificationDisabled: false } });
@@ -3393,7 +3768,12 @@ async function handleApi(req, res, url) {
         lastPaymentStatus: first ? first.status : '', createdAt: now(), updatedAt: now() });
       if (first) upsertPaymentRecord(ws.id, first, 'PAYMENT_CREATED');
       audit(null, 'billing.signup', `Cadastro de "${company}" aguardando pagamento (assinatura mensal).`, ws.id);
+      audit(clientUser, 'privacy.consent_recorded',
+        `Aceite dos Termos/Privacidade (versão ${consent.termsVersion}) registrado no cadastro de "${company}".`,
+        ws.id);
       saveDb();
+      void sendTemplateMail('welcome', valid.email,
+        { nome: valid.name, empresa: company, link: appBaseUrl() + '/' });
       return sendJson(res, 201, { ok: true, checkoutUrl: first ? first.invoiceUrl : '',
         message: 'Cadastro criado! Conclua o pagamento para ativar sua conta.' });
     } catch (err) {
@@ -3429,17 +3809,11 @@ async function handleApi(req, res, url) {
       });
       audit(target, 'auth.password_reset_requested', `Recuperação de senha solicitada para ${email}.`);
       saveDb();
-      const base = (process.env.APP_URL || 'https://automacoes.technedigital.com.br').replace(/\/$/, '');
-      try {
-        const sent = await sendMail(email, 'Recuperação de senha — Techne Automações',
-          `Olá, ${target.name || ''}!\n\n` +
-          'Recebemos um pedido para redefinir a sua senha na Techne Automações.\n' +
-          `Crie uma nova senha neste link (vale por 1 hora):\n${base}/redefinir-senha?token=${token}\n\n` +
-          'Se não foi você, ignore este e-mail — sua senha continua a mesma.\n\nTechne Digital');
-        if (sent.skipped) console.log('[smtp] recuperação pedida, mas SMTP ainda não configurado.');
-      } catch (err) {
-        console.error('[smtp] falha ao enviar recuperação:', err.message);
-      }
+      const targetWs = db.workspaces.find((w) => w.id === target.workspaceId);
+      const sent = await sendTemplateMail('passwordReset', email, {
+        nome: target.name || '', empresa: targetWs ? targetWs.name : '',
+        link: `${appBaseUrl()}/redefinir-senha?token=${token}` });
+      if (sent.skipped) console.log('[smtp] recuperação pedida, mas SMTP ainda não configurado.');
     }
     // Resposta sempre igual, exista o e-mail ou não.
     return sendJson(res, 200, { ok: true,
@@ -3624,6 +3998,17 @@ async function handleApi(req, res, url) {
       }
       if (body.legalName != null) db.settings.privacy.legalName = String(body.legalName).trim().slice(0, 160);
       if (body.cnpj != null) db.settings.privacy.cnpj = String(body.cnpj).replace(/[^\d./-]/g, '').slice(0, 24);
+      if (body.termsVersion != null && String(body.termsVersion).trim()) {
+        db.settings.privacy.termsVersion = String(body.termsVersion).trim().slice(0, 40);
+      }
+      if (body.retentionConversationDays != null) {
+        db.settings.privacy.retentionConversationDays =
+          Math.min(3650, Math.max(1, Number(body.retentionConversationDays) || 30));
+      }
+      if (body.retentionAfterCancellationDays != null) {
+        db.settings.privacy.retentionAfterCancellationDays =
+          Math.min(3650, Math.max(0, Number(body.retentionAfterCancellationDays) || 0));
+      }
       audit(user, 'system.settings_updated', 'Configurações de segurança/privacidade atualizadas pelo admin.');
       saveDb();
       return sendJson(res, 200, { ok: true, security: { ...sec }, privacy: { ...db.settings.privacy } });
@@ -3667,13 +4052,47 @@ async function handleApi(req, res, url) {
   if (resource === 'admin' && parts[2] === 'smtp') {
     if (user.role !== 'admin') return sendJson(res, 403, { ok: false, error: 'Apenas o administrador.' });
     const smtp = smtpSettings();
-    if (req.method === 'GET') {
+    if (parts[3] === 'templates' && req.method === 'GET') {
+      return sendJson(res, 200, { templates: ensureEmailTemplates(),
+        variables: ['{nome}', '{empresa}', '{link}', '{valor}', '{vencimento}'] });
+    }
+    if (parts[3] === 'templates' && parts[4] === 'test' && req.method === 'POST') {
+      const body = await readBody(req);
+      const key = EMAIL_TEMPLATE_KEYS.includes(body.key) ? body.key : 'welcome';
+      const sent = await sendTemplateMail(key, user.email, {
+        nome: user.name || 'Marcelo', empresa: workspace.name,
+        link: appBaseUrl() + '/', valor: formatBRL(147),
+        vencimento: formatDateBR(new Date(Date.now() + 86400000).toISOString()) });
+      if (sent.skipped) return sendJson(res, 400, { ok: false, error: 'Configure servidor SMTP e remetente antes de testar.' });
+      if (!sent.ok) return sendJson(res, 502, { ok: false, error: 'Falha no envio: ' + (sent.error || 'erro') });
+      return sendJson(res, 200, { ok: true });
+    }
+    if (parts[3] === 'templates' && req.method === 'PUT') {
+      const body = await readBody(req);
+      const incoming = (body && body.templates) || {};
+      const templates = ensureEmailTemplates();
+      for (const key of EMAIL_TEMPLATE_KEYS) {
+        const tpl = incoming[key];
+        if (!tpl || typeof tpl !== 'object') continue;
+        const subject = String(tpl.subject || '').trim().slice(0, 200);
+        const text = String(tpl.body || '').trim().slice(0, 6000);
+        if (!subject || !text) {
+          return sendJson(res, 400, { ok: false,
+            error: 'Cada modelo precisa de assunto e corpo preenchidos.' });
+        }
+        templates[key] = { subject, body: text };
+      }
+      audit(user, 'settings.email_templates_updated', 'Modelos de e-mail atualizados pelo admin.');
+      saveDb();
+      return sendJson(res, 200, { ok: true, templates });
+    }
+    if (req.method === 'GET' && !parts[3]) {
       return sendJson(res, 200, { smtp: { host: smtp.host, port: smtp.port, secure: Boolean(smtp.secure),
         user: smtp.user, from: smtp.from, hasPass: Boolean(smtp.pass),
         configured: Boolean(smtp.host && smtp.from) },
         database: pgPool ? 'postgres' : 'arquivo' });
     }
-    if (req.method === 'PUT') {
+    if (req.method === 'PUT' && !parts[3]) {
       const body = await readBody(req);
       smtp.host = String(body.host || '').trim().slice(0, 200);
       smtp.port = Math.min(65535, Math.max(1, Number(body.port) || 587));
@@ -3696,6 +4115,71 @@ async function handleApi(req, res, url) {
       } catch (err) {
         return sendJson(res, 502, { ok: false, error: 'Falha no envio: ' + err.message });
       }
+    }
+    return sendJson(res, 404, { ok: false, error: 'Rota não encontrada.' });
+  }
+
+  /* ---------- LGPD: exportação e solicitação de exclusão (dono/admin) ---------- */
+  if (resource === 'privacy') {
+    if (user.role !== 'admin' && clientRoleOf(user) !== 'owner') {
+      return sendJson(res, 403, { ok: false,
+        error: 'Exportação e exclusão de dados ficam com o dono da conta.' });
+    }
+    if (req.method === 'GET' && parts[2] === 'status') {
+      ensureStateShape();
+      return sendJson(res, 200, {
+        termsVersion: db.settings.privacy.termsVersion,
+        consent: user.consent || workspace.consent || null,
+        deletionRequested: workspace.deletionRequested || null,
+        isAdminWorkspace: Boolean(workspace.isAdminWorkspace),
+      });
+    }
+    if (req.method === 'GET' && parts[2] === 'export') {
+      audit(user, 'privacy.data_exported',
+        `Dados do workspace "${workspace.name}" exportados (JSON, sem segredos).`, workspace.id);
+      saveDb();
+      const stamp = new Date().toISOString().slice(0, 10);
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8',
+        'Content-Disposition': `attachment; filename="techne-dados-${workspace.slug}-${stamp}.json"`,
+        'X-Content-Type-Options': 'nosniff' });
+      return res.end(JSON.stringify(workspaceExport(workspace), null, 2));
+    }
+    if (req.method === 'POST' && parts[2] === 'delete-request' && !parts[3]) {
+      if (workspace.isAdminWorkspace) {
+        return sendJson(res, 400, { ok: false,
+          error: 'O espaço da própria Techne não pode ser excluído por aqui.' });
+      }
+      const body = await readBody(req);
+      if (String(body.confirm || '') !== 'EXCLUIR') {
+        return sendJson(res, 400, { ok: false,
+          error: 'Confirme a solicitação digitando EXCLUIR.' });
+      }
+      workspace.deletionRequested = { at: now(), byUserId: user.id, byEmail: user.email };
+      audit(user, 'privacy.deletion_requested',
+        `Exclusão da conta/dados de "${workspace.name}" solicitada pelo dono. ` +
+        'Aguardando confirmação do admin em Clientes.', workspace.id);
+      recordEvent(TECHNE_WORKSPACE_ID, 'privacy', '🗑 Exclusão de conta solicitada',
+        `"${workspace.name}" pediu a exclusão dos dados. Confirme em Clientes.`,
+        '', { section: 'clients' });
+      saveDb();
+      for (const admin of (db.users || []).filter((u) => u.role === 'admin' && u.active !== false)) {
+        void sendMail(admin.email, 'Exclusão de conta solicitada — Techne Automações',
+          `O cliente "${workspace.name}" (${user.email}) solicitou a exclusão da conta e dos dados.\n\n` +
+          'Confira em Clientes e confirme a exclusão definitiva por lá, se estiver tudo certo.\n\n' +
+          appBaseUrl() + '/\n\nTechne Digital');
+      }
+      return sendJson(res, 200, { ok: true,
+        message: 'Solicitação registrada. A Techne foi avisada e confirmará a exclusão definitiva. ' +
+          'Você pode cancelar o pedido aqui enquanto ela não for confirmada.' });
+    }
+    if (req.method === 'POST' && parts[2] === 'delete-request' && parts[3] === 'cancel') {
+      if (workspace.deletionRequested) {
+        workspace.deletionRequested = null;
+        audit(user, 'privacy.deletion_request_cancelled',
+          `Solicitação de exclusão de "${workspace.name}" cancelada pelo dono.`, workspace.id);
+        saveDb();
+      }
+      return sendJson(res, 200, { ok: true });
     }
     return sendJson(res, 404, { ok: false, error: 'Rota não encontrada.' });
   }
@@ -3906,7 +4390,8 @@ async function handleApi(req, res, url) {
           updated += 1;
         } else {
           db.contacts.unshift({ id: uid('contact'), workspaceId: workspace.id, name: item.name,
-            phone: item.phone, email: item.email, tags, optIn: true, source: 'importacao', createdAt: now() });
+            phone: item.phone, email: item.email, tags, optIn: true, source: 'importacao',
+            consentStatus: 'autorizado-pelo-cliente', consentAt: now(), createdAt: now() });
           added += 1;
         }
       }
@@ -3919,20 +4404,29 @@ async function handleApi(req, res, url) {
       const phone = String(body.phone || '').replace(/\D/g, '');
       const email = cleanEmail(body.email || '');
       if (!phone && !email) return sendJson(res, 400, { ok: false, error: 'Informe WhatsApp ou e-mail do contato.' });
+      const optedOut = isOptedOut(workspace.id, { phone, email });
       const contact = { id: uid('contact'), workspaceId: workspace.id,
         name: String(body.name || '').trim().slice(0, 120), phone, email,
         tags: String(body.tags || '').split(',').map((t) => t.trim()).filter(Boolean).slice(0, 10),
-        optIn: true, source: 'manual', createdAt: now() };
+        optIn: !optedOut, source: 'manual',
+        consentStatus: optedOut ? 'opt-out' : 'autorizado-pelo-cliente',
+        consentAt: now(), createdAt: now() };
       db.contacts.unshift(contact);
       saveDb();
       return sendJson(res, 201, { ok: true, contact });
     }
     if (req.method === 'DELETE' && parts[2]) {
-      const before = db.contacts.length;
-      db.contacts = db.contacts.filter((c) => !(c.id === parts[2] && c.workspaceId === workspace.id));
-      if (db.contacts.length === before) return sendJson(res, 404, { ok: false, error: 'Contato não encontrado.' });
+      const contact = db.contacts.find((c) => c.id === parts[2] && c.workspaceId === workspace.id);
+      if (!contact) return sendJson(res, 404, { ok: false, error: 'Contato não encontrado.' });
+      const removed = deletePersonData(workspace, {
+        phone: contact.phone, email: contact.email,
+        instagramId: contact.instagramId, username: contact.username }, []);
+      audit(user, 'privacy.contact_deleted',
+        `Contato excluído a pedido em "${workspace.name}" ` +
+        `(${removed.leads} lead(s) e ${removed.conversations} conversa(s) vinculados também apagados).`,
+        workspace.id);
       saveDb();
-      return sendJson(res, 200, { ok: true });
+      return sendJson(res, 200, { ok: true, removed });
     }
     return sendJson(res, 404, { ok: false, error: 'Rota não encontrada.' });
   }
@@ -4312,6 +4806,8 @@ async function handleApi(req, res, url) {
       db.campaigns.push(...starterCampaigns(ws.id, workspaceName));
       audit(user, 'admin.client_created', `Cliente "${workspaceName}" criado com usuário ${valid.email}.`, ws.id);
       saveDb();
+      void sendTemplateMail('welcome', valid.email,
+        { nome: valid.name, empresa: workspaceName, link: appBaseUrl() + '/' });
       return sendJson(res, 201, { client: { ...publicWorkspace(ws), users: [publicUser(clientUser)] } });
     }
     if (parts[2] === 'clients' && parts[3]) {
@@ -4341,6 +4837,30 @@ async function handleApi(req, res, url) {
         }
         saveDb();
         return sendJson(res, 200, { client: publicWorkspace(ws) });
+      }
+      if (req.method === 'POST' && parts[4] === 'delete-workspace') {
+        if (ws.isAdminWorkspace) {
+          return sendJson(res, 400, { ok: false, error: 'O espaço da Techne não pode ser excluído.' });
+        }
+        if (!ws.deletionRequested) {
+          return sendJson(res, 409, { ok: false,
+            error: 'Este cliente não solicitou exclusão. A exclusão definitiva só acontece após o pedido do dono.' });
+        }
+        const body = await readBody(req);
+        if (String(body.confirm || '') !== 'EXCLUIR') {
+          return sendJson(res, 400, { ok: false, error: 'Confirme digitando EXCLUIR.' });
+        }
+        const counts = deleteWorkspaceData(ws, user);
+        saveDb();
+        return sendJson(res, 200, { ok: true, counts,
+          message: 'Workspace e dados excluídos definitivamente.' });
+      }
+      if (req.method === 'POST' && parts[4] === 'delete-request' && parts[5] === 'cancel') {
+        ws.deletionRequested = null;
+        audit(user, 'privacy.deletion_request_cancelled',
+          `Solicitação de exclusão de "${ws.name}" cancelada pelo admin.`, ws.id);
+        saveDb();
+        return sendJson(res, 200, { ok: true });
       }
       if (req.method === 'POST' && parts[4] === 'users') {
         const rawBody = await readBody(req);
@@ -4487,6 +5007,7 @@ async function handleApi(req, res, url) {
       const leads = db.leads.filter((l) => l.workspaceId === workspace.id).map((l) => {
         const conv = db.conversations.find((c) => c.id === l.conversationId);
         return { ...l, stage: l.stage || 'novo',
+          optOut: Boolean(l.optOut) || optedOutForConversation(conv),
           channel: l.channel || (conv && conv.channel) || '',
           conversation: conv ? { channel: conv.channel, username: conv.username,
             data: (conv.state && conv.state.data) || {},
@@ -4508,9 +5029,17 @@ async function handleApi(req, res, url) {
     if (req.method === 'DELETE' && parts[2]) {
       const lead = db.leads.find((l) => l.id === parts[2]);
       if (!inScope(lead, workspace)) return sendJson(res, 404, { ok: false, error: 'Lead não encontrado.' });
-      db.leads = db.leads.filter((l) => l.id !== lead.id);
+      const conv = db.conversations.find((c) => c.id === lead.conversationId);
+      const removed = deletePersonData(workspace, {
+        phone: lead.whatsapp, email: lead.email, username: lead.username,
+        instagramId: conv && conv.channel === 'instagram' ? conv.userId : '' },
+        lead.conversationId ? [lead.conversationId] : []);
+      audit(user, 'privacy.lead_deleted',
+        `Lead excluído a pedido em "${workspace.name}" ` +
+        `(${removed.contacts} contato(s) e ${removed.conversations} conversa(s) vinculados também apagados).`,
+        workspace.id);
       saveDb();
-      return sendJson(res, 200, { ok: true });
+      return sendJson(res, 200, { ok: true, removed });
     }
     if (req.method === 'POST' && parts[2] && parts[3] === 'whatsapp') {
       const lead = db.leads.find((l) => l.id === parts[2]);
@@ -4520,6 +5049,10 @@ async function handleApi(req, res, url) {
       if (!message) return sendJson(res, 400, { ok: false, error: 'Escreva a mensagem para enviar no WhatsApp.' });
       const digits = String(lead.whatsapp || '').replace(/\D/g, '');
       if (!digits) return sendJson(res, 400, { ok: false, error: 'Este lead não tem WhatsApp coletado.' });
+      if (lead.optOut || isOptedOut(workspace.id, { phone: digits, email: lead.email })) {
+        return sendJson(res, 403, { ok: false,
+          error: 'Esta pessoa pediu para parar de receber mensagens (opt-out). Envio bloqueado.' });
+      }
       const wa = getIntegrations(workspace).whatsapp;
       if (!wa.phoneNumberId || !wa.token) {
         return sendJson(res, 400, { ok: false,
@@ -5305,6 +5838,12 @@ const PAGE = `<!doctype html>
     background:#fffbeb;border:1px solid #fde68a;color:#92400e}
   .banner.ok{background:#f0fdf4;border-color:#bbf7d0;color:#166534}
   .banner.err{background:#fef2f2;border-color:#fecaca;color:#991b1b}
+  .cookie-banner{position:fixed;left:16px;right:16px;bottom:16px;z-index:200;max-width:640px;
+    margin:0 auto;background:var(--panel);color:var(--text);border:1px solid var(--line);
+    border-radius:14px;padding:16px 18px;box-shadow:0 18px 40px rgba(15,23,42,.28);
+    display:flex;gap:14px;align-items:center;flex-wrap:wrap}
+  .cookie-banner p{margin:0;flex:1;min-width:220px;font-size:14px;line-height:1.55;color:var(--muted)}
+  .cookie-banner[hidden]{display:none}
   #toast{position:fixed;right:18px;bottom:18px;z-index:60;background:var(--ink);
     color:#fff;font-weight:700;border-radius:12px;padding:13px 17px;box-shadow:0 10px 30px rgba(16,24,40,.25);
     opacity:0;transform:translateY(10px);pointer-events:none;transition:all .25s ease;max-width:min(420px,90vw)}
@@ -5865,7 +6404,7 @@ const PAGE = `<!doctype html>
       <p style="text-align:center;margin:14px 0 0"><a href="#" onclick="forgotPassword(event)" style="color:#0e7490;font-weight:700;text-decoration:none">Esqueci minha senha</a>
       · <a href="/cadastro" style="color:#0e7490;font-weight:700;text-decoration:none">Criar conta</a></p>
       <p id="forgotMsg" class="muted" style="text-align:center;line-height:1.6"></p>
-      <div class="login-links"><a href="/privacidade">Privacidade</a> · <a href="/termos">Termos de Uso</a> · <a href="/exclusao-de-dados">Exclusão de dados</a></div>
+      <div class="login-links"><a href="/privacidade">Privacidade</a> · <a href="/termos">Termos de Uso</a> · <a href="/compartilhamento-de-dados">Compartilhamento de dados</a> · <a href="/exclusao-de-dados">Exclusão de dados</a></div>
       <div class="signature">TECHNE DIGITAL · SEJA NOTADO. SEJA LEMBRADO.</div>
     </div>
   </div>
@@ -5900,6 +6439,10 @@ const PAGE = `<!doctype html>
     <div id="banner"></div>
     <main id="app">Carregando…</main>
   </div>
+</div>
+<div class="cookie-banner" id="cookieBanner" hidden>
+  <p>Usamos apenas o cookie essencial de sessão (para manter seu login) e preferências guardadas no seu navegador. Sem rastreamento publicitário. Saiba mais em <a href="/privacidade">Privacidade</a> e <a href="/compartilhamento-de-dados">Compartilhamento de dados</a>.</p>
+  <button class="btn small" onclick="acceptCookies()">Entendi</button>
 </div>
 <div id="toast"></div>
 <div id="alertStack"></div>
@@ -6702,7 +7245,8 @@ async function viewLeads(el){
         +'onclick="openLead(\\''+l.id+'\\')" '
         +'style="background:var(--surface,#fff);border:1px solid var(--border,#e2e8f0);border-radius:12px;padding:12px;margin-bottom:10px;cursor:grab;box-shadow:0 1px 3px rgba(15,23,42,.08)">'
         +'<div style="font-weight:800;margin-bottom:4px">'+esc(l.nome||l.username||'Sem nome')+'</div>'
-        +'<div style="font-size:12.5px;margin-bottom:6px"><span class="tag">'+esc(channelLabel(l.channel))+'</span></div>'
+        +'<div style="font-size:12.5px;margin-bottom:6px"><span class="tag">'+esc(channelLabel(l.channel))+'</span>'
+        +(l.optOut?' <span class="badge off">Opt-out</span>':'')+'</div>'
         +(l.interesse?'<div class="muted" style="font-size:13px;line-height:1.45">'+esc(String(l.interesse).slice(0,90))+'</div>':'')
         +(l.whatsapp?'<div style="font-size:13px;margin-top:6px">📱 '+esc(l.whatsapp)+'</div>':'')
         +(l.email?'<div style="font-size:13px">✉ '+esc(l.email)+'</div>':'')
@@ -6729,7 +7273,11 @@ function openLead(id){
   var data=Object.assign({},(l.conversation&&l.conversation.data)||{},l.data||{});
   var rows=[['Nome',l.nome],['Usuário',l.username],['Rede de origem',channelLabel(l.channel)],
     ['WhatsApp',l.whatsapp],['E-mail',l.email],['Interesse',l.interesse],
-    ['Campanha',l.campaignName],['Tags',(l.tags||[]).join(', ')],
+    ['Campanha',l.campaignName],['Origem',l.origin||l.campaignName||channelLabel(l.channel)],
+    ['Consentimento',l.optOut
+      ?'Opt-out — pediu para parar'+(l.optOutAt?' em '+fmtDate(l.optOutAt):'')+' (disparos bloqueados)'
+      :'Conversa iniciada pelo contato'],
+    ['Tags',(l.tags||[]).join(', ')],
     ['Chegou em',fmtDate(l.createdAt)],['Atualizado em',fmtDate(l.updatedAt)]];
   Object.keys(data).forEach(function(k){
     if(!rows.some(function(r){return r[0].toLowerCase()===k.toLowerCase()}))rows.push([k,data[k]]);
@@ -6751,7 +7299,7 @@ function openLead(id){
     +'<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">'
     +'<button class="btn small" onclick="saveLeadNotes(\\''+l.id+'\\')">Salvar anotações</button>'
     +(l.whatsapp?'<button class="btn ghost small" data-lead-id="'+l.id+'" data-lead-name="'+esc(l.nome||'')+'" onclick="sendLeadWhatsapp(this,'+(state.waConfigured?'true':'false')+')">Enviar WhatsApp</button>':'')
-    +'<button class="btn danger small" onclick="deleteLead(\\''+l.id+'\\')">Excluir lead</button></div>'
+    +'<button class="btn danger small" onclick="deleteLead(\\''+l.id+'\\')">Excluir lead e conversa</button></div>'
     +(msgs.length?'<h3 style="margin:20px 0 8px">Histórico da conversa</h3><div style="display:flex;flex-direction:column;gap:8px;max-height:320px;overflow:auto">'
       +msgs.map(function(m){return '<div style="align-self:'+(m.from==='user'?'flex-start':'flex-end')
         +';max-width:85%;background:'+(m.from==='user'?'var(--surface-2,#eef1f5)':'#dcfce7')
@@ -6770,7 +7318,11 @@ async function saveLeadNotes(id){
   try{await api(scoped('/api/leads/'+id),{method:'PUT',body:JSON.stringify({notes:document.getElementById('leadNotes').value})});
     toast('Anotações salvas.');}catch(e){toast(e.message)}
 }
-async function deleteLead(id){if(confirm('Excluir este lead?')){await api(scoped('/api/leads/'+id),{method:'DELETE'});render()}}
+async function deleteLead(id){
+  if(!confirm('Excluir este lead e os dados vinculados (contato e conversa dessa pessoa)? Isso atende a um pedido de exclusão e não tem volta.'))return;
+  try{await api(scoped('/api/leads/'+id),{method:'DELETE'});closeLead();toast('Lead e conversa excluídos.');render()}
+  catch(e){toast(e.message)}
+}
 async function sendLeadWhatsapp(btn,configured){
   if(!configured){
     toast('Conecte o WhatsApp em Integrações para enviar mensagens aos leads.');
@@ -8091,7 +8643,8 @@ async function viewBroadcasts(el){
     +(c.contacts.length?'<table><tr><th>Nome</th><th>WhatsApp</th><th>E-mail</th><th>Tags</th><th></th></tr>'
       +c.contacts.slice(0,50).map(function(x){
         return '<tr><td><strong>'+esc(x.name||'—')+'</strong></td><td>'+esc(x.phone||'—')+'</td><td>'+esc(x.email||'—')+'</td>'
-          +'<td>'+(x.tags||[]).map(function(t){return '<span class="badge neutral">'+esc(t)+'</span>'}).join(' ')+'</td>'
+          +'<td>'+(x.tags||[]).map(function(t){return '<span class="badge neutral">'+esc(t)+'</span>'}).join(' ')
+          +(x.optIn===false?' <span class="badge off">Opt-out</span>':'')+'</td>'
           +'<td><button class="btn danger small" onclick="deleteContact(\\''+x.id+'\\')">Excluir</button></td></tr>';
       }).join('')+'</table>'+(c.total>50?'<p class="muted">Mostrando 50 de '+c.total+' contatos.</p>':'')
       :'<p class="muted">Nenhum contato ainda. Importe sua lista para começar.</p>')
@@ -8163,7 +8716,7 @@ async function importContacts(){
   }catch(e){msg.textContent=e.message}
 }
 async function deleteContact(id){
-  if(!confirm('Excluir este contato?'))return;
+  if(!confirm('Excluir este contato e os dados vinculados (lead e conversas dessa pessoa)? Isso atende a um pedido de exclusão e não tem volta.'))return;
   try{await api(scoped('/api/contacts/'+id),{method:'DELETE'});render()}catch(e){toast(e.message)}
 }
 async function createBroadcast(){
@@ -8262,13 +8815,17 @@ async function viewContacts(el){
     +'<option value="">Todas as tags</option>'
     +d.tags.map(function(t){return '<option value="'+esc(t)+'"'+(contactFilter.tag===t?' selected':'')+'>'+esc(t)+'</option>'}).join('')
     +'</select></div></div>'
-    +(list.length?'<table><tr><th>Nome</th><th>WhatsApp</th><th>E-mail</th><th>Tags</th><th>Origem</th><th></th></tr>'
+    +(list.length?'<div style="overflow-x:auto"><table><tr><th>Nome</th><th>WhatsApp</th><th>E-mail</th><th>Tags</th><th>Origem</th><th>Consentimento</th><th></th></tr>'
       +list.slice(0,200).map(function(c){
         return '<tr><td><strong>'+esc(c.name||'—')+'</strong></td><td>'+esc(c.phone||'—')+'</td><td>'+esc(c.email||'—')+'</td>'
           +'<td>'+(c.tags||[]).map(function(t){return '<span class="badge neutral">'+esc(t)+'</span>'}).join(' ')+'</td>'
           +'<td>'+esc(c.source||'—')+'</td>'
+          +'<td>'+(c.optIn===false||c.consentStatus==='opt-out'
+              ?'<span class="badge off">Opt-out'+(c.optOutAt?' · '+fmtDate(c.optOutAt):'')+'</span>'
+              :'<span class="badge on">Autorizado</span>'
+               +(c.consentAt?'<div class="muted" style="font-size:12px">'+fmtDate(c.consentAt)+'</div>':''))+'</td>'
           +'<td><button class="btn danger small" onclick="deleteContact(\\''+c.id+'\\')">Excluir</button></td></tr>';
-      }).join('')+'</table>'
+      }).join('')+'</table></div>'
       :'<p class="muted">Nenhum contato encontrado com esse filtro.</p>')
     +'</div>';
 }
@@ -8317,6 +8874,7 @@ async function viewClients(el){
         +'<span class="badge '+(ig.status==='connected'?'on':'neutral')+'">⬢ '+(ig.status==='connected'?'Instagram conectado':'Sem Instagram')+'</span>'
         +(c.billingBlock?'<span class="badge off">⏸ Automações pausadas ('+esc(c.billingBlock.status)+')</span>':'')
         +(c.manualUnlockUntil&&new Date(c.manualUnlockUntil)>new Date()?'<span class="badge warn">Liberado manual até '+fmtDate(c.manualUnlockUntil)+'</span>':'')
+        +(c.deletionRequested?'<span class="badge off">🗑 Exclusão solicitada em '+fmtDate(c.deletionRequested.at)+'</span>':'')
         +'</div></div>'
         +'<div style="display:flex;gap:9px;flex-wrap:wrap;margin-top:14px">'
         +'<button class="btn ghost small" onclick="openClient(\\''+c.id+'\\')">Abrir espaço</button>'
@@ -8326,8 +8884,28 @@ async function viewClients(el){
         +(c.isAdminWorkspace?'':(c.manualBlock
           ?'<button class="btn ghost small" data-id="'+c.id+'" onclick="manualBlockClient(this.dataset.id,false)">Remover bloqueio manual</button>'
           :'<button class="btn danger small" data-id="'+c.id+'" onclick="manualBlockClient(this.dataset.id,true)">Bloquear automações</button>'))
+        +(c.deletionRequested
+          ?'<button class="btn danger small" data-id="'+c.id+'" data-name="'+esc(c.name)+'" onclick="confirmDeleteWorkspace(this)">Confirmar exclusão definitiva</button>'
+           +'<button class="btn ghost small" data-id="'+c.id+'" onclick="cancelDeleteRequestAdmin(this.dataset.id)">Cancelar pedido de exclusão</button>'
+          :'')
         +'</div></div>';
     }).join('');
+}
+async function confirmDeleteWorkspace(btn){
+  var confirmText=prompt('Excluir DEFINITIVAMENTE o workspace "'+btn.dataset.name+'" e todos os dados dele? '
+    +'Isso não tem volta. Digite EXCLUIR para confirmar:');
+  if(confirmText!=='EXCLUIR')return;
+  try{
+    var d=await api('/api/admin/clients/'+btn.dataset.id+'/delete-workspace',
+      {method:'POST',body:JSON.stringify({confirm:confirmText})});
+    toast(d.message);render();
+  }catch(e){toast(e.message)}
+}
+async function cancelDeleteRequestAdmin(id){
+  try{
+    await api('/api/admin/clients/'+id+'/delete-request/cancel',{method:'POST',body:'{}'});
+    toast('Pedido de exclusão cancelado.');render();
+  }catch(e){toast(e.message)}
 }
 async function createClient(){
   try{
@@ -8388,16 +8966,115 @@ function viewSettings(el){
     +'<label>Nova senha</label><input type="password" id="newPassword" autocomplete="new-password" placeholder="Mínimo 10 caracteres, com letra e número">'
     +'<button class="btn" onclick="changePassword()">Salvar nova senha</button></div></div>'
     +'<div id="securityCard" style="margin-top:16px"></div>'
-    +(u.role==='admin'?'<div id="systemCard" style="margin-top:16px"></div><div id="smtpCard" style="margin-top:16px"></div>':'');
+    +'<div id="privacyCard" style="margin-top:16px"></div>'
+    +(u.role==='admin'?'<div id="systemCard" style="margin-top:16px"></div><div id="smtpCard" style="margin-top:16px"></div><div id="emailTemplatesCard" style="margin-top:16px"></div>':'');
   loadSecurityCard();
-  if(u.role==='admin'){loadSystemCard();loadSmtpCard();}
+  loadPrivacyCard();
+  if(u.role==='admin'){loadSystemCard();loadSmtpCard();loadEmailTemplatesCard();}
+}
+async function loadPrivacyCard(){
+  var el=document.getElementById('privacyCard');if(!el)return;
+  try{
+    var d=await api(scoped('/api/privacy/status'));
+    var consent=d.consent;
+    var html='<div class="card"><h2>Privacidade e seus dados</h2>'
+      +'<p class="muted" style="line-height:1.65">Termos e Política de Privacidade vigentes: '
+      +'<strong>versão '+esc(d.termsVersion||'')+'</strong>'
+      +(consent&&consent.termsAcceptedAt
+        ? ' · seu aceite registrado em '+fmtDate(consent.termsAcceptedAt)
+          +' (versão '+esc(consent.termsVersion||'')+')'
+        : '')
+      +'. Veja <a href="/privacidade" target="_blank" rel="noopener">Privacidade</a>, '
+      +'<a href="/compartilhamento-de-dados" target="_blank" rel="noopener">Compartilhamento de dados</a> e '
+      +'<a href="/exclusao-de-dados" target="_blank" rel="noopener">Exclusão de dados</a>.</p>'
+      +'<h3 style="margin:18px 0 6px">Exportar dados</h3>'
+      +'<p class="muted" style="line-height:1.65">Baixe um JSON com campanhas, leads, contatos, conversas, '
+      +'agendamentos, pedidos e assinatura deste espaço. Segredos e tokens nunca são incluídos.</p>'
+      +'<button class="btn ghost" onclick="exportWorkspaceData()">Exportar dados do workspace (JSON)</button>';
+    if(!d.isAdminWorkspace){
+      html+='<h3 style="margin:22px 0 6px">Excluir conta e dados</h3>';
+      if(d.deletionRequested){
+        html+='<div class="banner err">Exclusão solicitada em '+fmtDate(d.deletionRequested.at)
+          +'. A Techne foi avisada e confirmará a exclusão definitiva do workspace e dos dados.</div>'
+          +'<button class="btn ghost" onclick="cancelDeletionRequest()">Cancelar solicitação de exclusão</button>';
+      }else{
+        html+='<p class="muted" style="line-height:1.65">Solicite a exclusão definitiva deste espaço e de todos '
+          +'os dados dele. A Techne confirma antes de apagar. Exporte seus dados antes, se quiser guardar uma cópia.</p>'
+          +'<label>Digite EXCLUIR para confirmar</label>'
+          +'<input id="deleteConfirm" autocomplete="off" placeholder="EXCLUIR">'
+          +'<button class="btn danger" onclick="requestDeletion()">Solicitar exclusão da conta e dos dados</button>';
+      }
+    }
+    html+='</div>';
+    el.innerHTML=html;
+  }catch(e){el.innerHTML=''}
+}
+function exportWorkspaceData(){window.location.href=scoped('/api/privacy/export')}
+async function requestDeletion(){
+  var confirmText=document.getElementById('deleteConfirm').value.trim();
+  if(confirmText!=='EXCLUIR'){toast('Digite EXCLUIR para confirmar a solicitação.');return}
+  try{
+    var d=await api(scoped('/api/privacy/delete-request'),
+      {method:'POST',body:JSON.stringify({confirm:confirmText})});
+    toast(d.message);loadPrivacyCard();
+  }catch(e){toast(e.message)}
+}
+async function cancelDeletionRequest(){
+  try{
+    await api(scoped('/api/privacy/delete-request/cancel'),{method:'POST',body:'{}'});
+    toast('Solicitação de exclusão cancelada.');loadPrivacyCard();
+  }catch(e){toast(e.message)}
+}
+var EMAIL_TEMPLATE_LABELS={passwordReset:'Recuperação de senha',welcome:'Boas-vindas / novo inscrito',
+  paymentConfirmed:'Pagamento confirmado',paymentOverdue:'Pagamento atrasado'};
+async function loadEmailTemplatesCard(){
+  var el=document.getElementById('emailTemplatesCard');if(!el)return;
+  try{
+    var d=await api('/api/admin/smtp/templates');
+    var html='<div class="card"><h2>Modelos de e-mail</h2>'
+      +'<p class="muted" style="line-height:1.65">Textos dos e-mails automáticos. Variáveis disponíveis: '
+      +'<code>{nome}</code> <code>{empresa}</code> <code>{link}</code> <code>{valor}</code> '
+      +'<code>{vencimento}</code>. O envio vai em HTML e texto puro. Sem SMTP configurado, '
+      +'o envio é pulado com registro no log e nada quebra.</p>';
+    Object.keys(EMAIL_TEMPLATE_LABELS).forEach(function(key){
+      var tpl=d.templates[key]||{subject:'',body:''};
+      html+='<details class="email-template" data-template-key="'+key+'" style="margin-top:14px">'
+        +'<summary style="cursor:pointer;font-weight:800">'+EMAIL_TEMPLATE_LABELS[key]+'</summary>'
+        +'<label style="margin-top:12px">Assunto</label>'
+        +'<input class="email-template-subject" id="tplSubject-'+key+'" value="'+esc(tpl.subject)+'">'
+        +'<label>Corpo do e-mail</label>'
+        +'<textarea class="email-template-body" id="tplBody-'+key+'" rows="8">'+esc(tpl.body)+'</textarea>'
+        +'<button class="btn ghost small" data-key="'+key+'" onclick="testEmailTemplate(this.dataset.key)">'
+        +'Enviar teste deste modelo para mim</button></details>';
+    });
+    html+='<div style="margin-top:16px"><button class="btn" onclick="saveEmailTemplates()">'
+      +'Salvar modelos de e-mail</button></div></div>';
+    el.innerHTML=html;
+  }catch(e){el.innerHTML=''}
+}
+async function saveEmailTemplates(){
+  var templates={};
+  Object.keys(EMAIL_TEMPLATE_LABELS).forEach(function(key){
+    templates[key]={subject:document.getElementById('tplSubject-'+key).value,
+      body:document.getElementById('tplBody-'+key).value};
+  });
+  try{
+    await api('/api/admin/smtp/templates',{method:'PUT',body:JSON.stringify({templates:templates})});
+    toast('Modelos de e-mail salvos.');loadEmailTemplatesCard();
+  }catch(e){toast(e.message)}
+}
+async function testEmailTemplate(key){
+  try{
+    await api('/api/admin/smtp/templates/test',{method:'POST',body:JSON.stringify({key:key})});
+    toast('E-mail de teste enviado para você.');
+  }catch(e){toast(e.message)}
 }
 async function loadSmtpCard(){
   var el=document.getElementById('smtpCard');if(!el)return;
   try{
     var d=await api('/api/admin/smtp');var sm=d.smtp;
     el.innerHTML='<div class="card"><h2>E-mail da plataforma (SMTP)</h2>'
-      +'<p class="muted" style="line-height:1.6">Usado para recuperação de senha e avisos. Banco de dados atual: <strong>'
+      +'<p class="muted" style="line-height:1.6">Usado para recuperação de senha, boas-vindas e avisos de pagamento (modelos editáveis abaixo). Banco de dados atual: <strong>'
       +(d.database==='postgres'?'Postgres':'arquivo JSON — atenção: configure DATABASE_URL')+'</strong>.</p>'
       +'<div class="row"><div><label>Servidor SMTP</label><input id="smtpHost" value="'+esc(sm.host)+'" placeholder="ex.: smtp.hostinger.com"></div>'
       +'<div><label>Porta</label><input id="smtpPort" type="number" value="'+esc(sm.port)+'"></div></div>'
@@ -8580,7 +9257,10 @@ async function loadSystemCard(){
       +'<div class="row"><div><label>E-mail do encarregado de privacidade</label><input id="cfgDpoEmail" type="email" value="'+esc((d.privacy||{}).dpoEmail||'')+'" placeholder="privacidade@suaempresa.com.br"></div>'
       +'<div><label>Razão social (políticas)</label><input id="cfgLegalName" value="'+esc((d.privacy||{}).legalName||'')+'"></div></div>'
       +'<label>CNPJ (políticas)</label><input id="cfgCnpj" value="'+esc((d.privacy||{}).cnpj||'')+'" placeholder="00.000.000/0001-00">'
-      +'<p class="muted" style="line-height:1.65">O e-mail do encarregado passa a aparecer nas páginas de Privacidade, Termos e Exclusão de Dados. Razão social/CNPJ ficam guardados para a revisão das políticas.</p>'
+      +'<div class="row"><div><label>Versão dos Termos/Privacidade</label><input id="cfgTermsVersion" value="'+esc((d.privacy||{}).termsVersion||'')+'" placeholder="2026-12-20"></div>'
+      +'<div><label>Retenção de conversas (dias sem atualização)</label><input id="cfgRetentionConv" type="number" min="1" max="3650" value="'+esc((d.privacy||{}).retentionConversationDays||30)+'"></div>'
+      +'<div><label>Exclusão após encerramento (dias)</label><input id="cfgRetentionAfter" type="number" min="0" max="3650" value="'+esc((d.privacy||{}).retentionAfterCancellationDays!=null?(d.privacy||{}).retentionAfterCancellationDays:30)+'"></div></div>'
+      +'<p class="muted" style="line-height:1.65">O e-mail do encarregado, a razão social e o CNPJ só aparecem nas páginas de Privacidade, Termos, Compartilhamento e Exclusão de Dados se forem preenchidos aqui. A versão e as retenções alimentam essas páginas e o registro de aceite no cadastro.</p>'
       +'<button class="btn" onclick="saveSystemSettings()">Salvar configurações</button>'
       +'</div>';
   }catch(e){el.innerHTML=''}
@@ -8631,11 +9311,25 @@ async function saveSystemSettings(){
       requireClient2fa:document.getElementById('cfgRequireClient2fa').checked,
       dpoEmail:document.getElementById('cfgDpoEmail').value,
       legalName:document.getElementById('cfgLegalName').value,
-      cnpj:document.getElementById('cfgCnpj').value})});
+      cnpj:document.getElementById('cfgCnpj').value,
+      termsVersion:document.getElementById('cfgTermsVersion').value,
+      retentionConversationDays:Number(document.getElementById('cfgRetentionConv').value)||30,
+      retentionAfterCancellationDays:Number(document.getElementById('cfgRetentionAfter').value)||0})});
     toast('Configurações salvas.');loadSystemCard();
   }catch(e){toast(e.message)}
 }
 
+function acceptCookies(){
+  try{localStorage.setItem('techne-cookie-consent',
+    JSON.stringify({at:new Date().toISOString(),version:1}))}catch(e){}
+  var b=document.getElementById('cookieBanner');if(b)b.hidden=true;
+}
+function initCookieBanner(){
+  var ok=false;
+  try{ok=!!localStorage.getItem('techne-cookie-consent')}catch(e){}
+  if(!ok){var b=document.getElementById('cookieBanner');if(b)b.hidden=false;}
+}
+initCookieBanner();
 boot();
 </script>
 </body>
@@ -8654,83 +9348,234 @@ header h1{margin:8px 0 0;font-size:30px;color:#fff}
 main{max-width:820px;margin:0 auto;padding:32px 24px 64px}
 h2{color:#14213d;margin:32px 0 8px;font-size:20px}p,li{color:#334155}a{color:#0e7490}
 .meta{color:#66788c;font-size:14px}footer{max-width:820px;margin:0 auto;padding:0 24px 40px;color:#66788c;font-size:13px;letter-spacing:.14em}
+.table-wrap{overflow-x:auto;margin:16px 0;border:1px solid #e3e8ef;border-radius:12px;background:#fff}
+table{border-collapse:collapse;width:100%;min-width:640px;font-size:14px}
+th,td{text-align:left;padding:11px 12px;border-bottom:1px solid #e3e8ef;vertical-align:top;color:#334155}
+th{background:#eef2f6;color:#14213d;font-size:12px;letter-spacing:.06em;text-transform:uppercase}
+tr:last-child td{border-bottom:0}
+.cookie-banner{position:fixed;left:16px;right:16px;bottom:16px;z-index:50;max-width:640px;margin:0 auto;background:#14213d;color:#e6edf7;border-radius:14px;padding:16px 18px;box-shadow:0 18px 40px rgba(15,23,42,.35);display:flex;gap:14px;align-items:center;flex-wrap:wrap}
+.cookie-banner p{color:#cbd5e1;margin:0;flex:1;min-width:220px;font-size:14px}
+.cookie-banner a{color:#67e8f9}
+.cookie-banner button{background:#0e7490;color:#fff;border:0;border-radius:10px;padding:10px 18px;font-weight:800;cursor:pointer}
 </style>`;
-function withPrivacyContact(page) {
+function privacySettings() {
+  ensureStateShape();
+  return db.settings.privacy;
+}
+function legalContactEmail() {
   const email = db && db.settings && db.settings.privacy && db.settings.privacy.dpoEmail;
-  if (!email) return page;
-  return page.split('marcelo@technedigital.com.br').join(email);
+  return email || 'marcelo@technedigital.com.br';
 }
+function legalIdentityHtml() {
+  const pr = privacySettings();
+  const parts = [];
+  if (pr.legalName) parts.push(escapeHtmlServer(pr.legalName));
+  if (pr.cnpj) parts.push('CNPJ ' + escapeHtmlServer(pr.cnpj));
+  return parts.length ? `<p class="meta">${parts.join(' · ')}</p>` : '';
+}
+function legalContactHtml() {
+  const pr = privacySettings();
+  const email = legalContactEmail();
+  const label = pr.dpoEmail
+    ? 'Encarregado de privacidade (DPO)'
+    : 'Canal de privacidade';
+  return `<p><strong>${label}:</strong> <a href="mailto:${email}">${email}</a></p>`;
+}
+function legalVersionHtml() {
+  return `<p class="meta"><strong>Versão ${escapeHtmlServer(privacySettings().termsVersion)}</strong></p>` +
+    legalIdentityHtml();
+}
+/* Tabela de compartilhamento: dado -> finalidade -> com quem -> retenção.
+ * Retenções vêm das configurações do admin (Minha conta, super admin). */
+function sharingTableHtml() {
+  const pr = privacySettings();
+  const sec = db.settings.security || {};
+  const convDays = pr.retentionConversationDays;
+  const afterDays = pr.retentionAfterCancellationDays;
+  const backupDays = sec.backupRetentionDays || 14;
+  const auditEvents = sec.auditRetention || 5000;
+  const rows = [
+    ['Conta e acesso da empresa cliente (nome, e-mail, senha só como hash, 2FA, sessões, IP e dispositivo nos registros de acesso/auditoria)',
+     'Operar a conta, autenticar usuários e manter a segurança',
+     'Provedor de hospedagem da plataforma; Google, somente se o usuário entrar com login Google',
+     `Enquanto a conta estiver ativa; auditoria guarda os últimos ${auditEvents} eventos; exclusão em até ${afterDays} dias após o encerramento, ressalvada obrigação legal`],
+    ['Instagram: conta conectada (identificador, usuário e token de acesso), mensagens do direct e comentários',
+     'Executar automações e fluxos, responder quem interagiu, organizar caixa de entrada e leads, agendar/publicar posts e Reels',
+     'Meta (Instagram/Facebook), para operar a integração; provedor de IA configurado, se o agente estiver ligado',
+     `Conversas são recicladas após ${convDays} dias sem atualização; leads e agendamentos enquanto a empresa mantiver; token removido ao desconectar/excluir`],
+    ['WhatsApp: número, nome de perfil e mensagens; templates e disparos',
+     'Atendimento pelo WhatsApp oficial, agente de IA, follow-up e campanhas para quem autorizou (com opt-out por "PARE"/"SAIR")',
+     'Meta (WhatsApp Cloud API); provedor de IA configurado, se o agente estiver ligado',
+     `Conversas após ${convDays} dias sem atualização; contatos enquanto a empresa mantiver; registro mínimo de opt-out enquanto necessário para bloquear disparos`],
+    ['Messenger: identificador e mensagens',
+     'Atendimento e agente de IA no Messenger da empresa',
+     'Meta (Messenger); provedor de IA configurado, se o agente estiver ligado',
+     `Conversas após ${convDays} dias sem atualização; leads enquanto a empresa mantiver`],
+    ['Dados informados pelo lead/contato (nome, WhatsApp, e-mail, interesse, tags, origem e consentimento/opt-out)',
+     'A empresa dona da conta continuar o atendimento e organizar o funil de leads e contatos',
+     'Somente a empresa cliente dona daquele espaço; CRMs/integrações que ela mesma conectar (abaixo)',
+     'Enquanto a empresa mantiver o lead/contato; exclusão a pedido na ficha do lead ou em Contatos apaga lead, contato e conversas vinculados'],
+    ['Disparos/campanhas (lista de contatos, tags, mensagem/template, resultado do envio)',
+     'Enviar campanhas autorizadas no WhatsApp/Instagram e medir o resultado',
+     'Meta, para entregar a mensagem no canal escolhido',
+     'Histórico da campanha enquanto a conta estiver ativa; quem responde "PARE"/"SAIR" é bloqueado automaticamente'],
+    ['Assinatura da plataforma e cobrança Pix (empresa, CPF/CNPJ informado, e-mail, plano, valores, vencimentos e status)',
+     'Cobrar a assinatura mensal, ativar/pausar a conta e enviar avisos de pagamento',
+     'Asaas (instituição de pagamento); dados de cartão/Pix são tratados pelo Asaas, não guardamos número de cartão',
+     'Pelo prazo exigido por obrigação legal/fiscal; demais dados em até ' + afterDays + ' dias após o encerramento'],
+    ['Vendas pelo chat com Pix (produto, valor, pedido, status e dados do comprador informados na conversa)',
+     'Gerar a cobrança Pix na conta Asaas da própria empresa cliente e confirmar o pagamento',
+     'Asaas, usando a chave configurada pela empresa cliente',
+     'Pedidos enquanto a conta estiver ativa, ressalvada obrigação legal/fiscal'],
+    ['Inteligência artificial (conteúdo das mensagens e do contexto da conversa, instruções e base de conhecimento da empresa, pedidos de criativos/legendas)',
+     'Responder com o agente de IA, classificar intenções e gerar criativos/legendas quando a empresa usa esses recursos',
+     'Provedor de IA configurado na plataforma: Google (Gemini), OpenAI ou Anthropic (Claude). Não vendemos dados nem usamos as mensagens para treinar modelos próprios; o provedor trata conforme os termos dele',
+     `Sem cópia separada além da conversa (reciclada após ${convDays} dias) e de metadados de uso/custo por empresa`],
+    ['CRMs e integrações conectados pelo cliente (nome, WhatsApp, e-mail, tags e origem do lead; eventos de conversa/lead)',
+     'Enviar o lead para o sistema que a própria empresa escolheu e configurou',
+     'Somente os sistemas conectados pelo cliente, como RD Station, Mailchimp, ActiveCampaign, Leadlovers, Google Sheets, Zapier, webhook próprio e agenda (Google Agenda/Calendly)',
+     'Na plataforma, conforme leads/conversas acima; no sistema de destino, conforme a política dele e as instruções da empresa cliente'],
+    ['Agendamentos e mídia (legenda, arquivo/link da mídia, métricas de publicação)',
+     'Publicar posts/Reels, publicação cruzada na Página do Facebook vinculada e mostrar desempenho',
+     'Meta (Instagram/Facebook)',
+     'Enquanto a conta estiver ativa; mídia removida na exclusão do espaço'],
+    ['E-mails transacionais (nome, e-mail, empresa, valores e vencimento nos avisos)',
+     'Recuperação de senha, boas-vindas e avisos de pagamento confirmado/atrasado',
+     'Provedor de e-mail (SMTP) configurado pela administração da plataforma',
+     'Registros de envio/auditoria conforme a retenção de auditoria acima'],
+    ['Hospedagem, banco de dados e backups (todos os dados acima, com segredos criptografados em repouso)',
+     'Hospedar e operar a plataforma com segurança e recuperação em caso de falha',
+     'Provedor de infraestrutura/servidor contratado para hospedar a plataforma',
+     `Backups automáticos guardados por até ${backupDays} dias; após a exclusão, os dados somem dos backups nesse prazo`],
+    ['Cookies e preferências locais (cookie de sessão essencial; tema/menu guardados no navegador)',
+     'Manter o login e as preferências de uso. Não usamos cookies de publicidade nem rastreamento de terceiros',
+     'Ninguém: ficam no seu navegador e no servidor da plataforma',
+     'Sessão expira em até 7 dias ou ao sair/revogar; preferências até você limpar o navegador'],
+  ];
+  return '<div class="table-wrap"><table><thead><tr><th>Dado</th><th>Finalidade</th>' +
+    '<th>Com quem compartilha</th><th>Por quanto tempo guarda</th></tr></thead><tbody>' +
+    rows.map((r) => '<tr>' + r.map((c) => `<td>${c}</td>`).join('') + '</tr>').join('') +
+    '</tbody></table></div>';
+}
+const COOKIE_BANNER_HTML = `<div class="cookie-banner" id="cookieBanner" hidden>
+<p>Usamos apenas o cookie essencial de sessão (para manter seu login) e preferências guardadas no seu navegador. Sem rastreamento publicitário. Saiba mais em <a href="/privacidade">Privacidade</a> e <a href="/compartilhamento-de-dados">Compartilhamento de dados</a>.</p>
+<button type="button" onclick="acceptCookies()">Entendi</button></div>
+<script>
+function acceptCookies(){try{localStorage.setItem('techne-cookie-consent',JSON.stringify({at:new Date().toISOString(),version:1}))}catch(e){}
+  var b=document.getElementById('cookieBanner');if(b)b.hidden=true;}
+(function(){var ok=false;try{ok=!!localStorage.getItem('techne-cookie-consent')}catch(e){}
+  if(!ok){var b=document.getElementById('cookieBanner');if(b)b.hidden=false;}})();
+</script>`;
 function legalPage(title, bodyHtml) {
-  return `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title} — Techne Automações</title>${LEGAL_STYLE}</head><body><header><div class="brand">TECHNE DIGITAL</div><h1>${title}</h1></header><main>${bodyHtml}</main><footer><p style="letter-spacing:0;font-size:13.5px"><a href="/privacidade">Privacidade</a> · <a href="/termos">Termos de Uso</a> · <a href="/exclusao-de-dados">Exclusão de dados</a></p>TECHNE AUTOMAÇÕES · TECHNE DIGITAL</footer></body></html>`;
+  return `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title} — Techne Automações</title>${LEGAL_STYLE}</head><body><header><div class="brand">TECHNE DIGITAL</div><h1>${title}</h1></header><main>${bodyHtml}</main><footer><p style="letter-spacing:0;font-size:13.5px"><a href="/privacidade">Privacidade</a> · <a href="/termos">Termos de Uso</a> · <a href="/compartilhamento-de-dados">Compartilhamento de dados</a> · <a href="/exclusao-de-dados">Exclusão de dados</a></p>TECHNE AUTOMAÇÕES · TECHNE DIGITAL</footer>${COOKIE_BANNER_HTML}</body></html>`;
 }
-const PRIVACY_PAGE = legalPage('Política de Privacidade', `
-<p class="meta"><strong>Última atualização: 15 de dezembro de 2026</strong></p>
-<p>A Techne Automações é uma plataforma da Techne Digital que permite a empresas automatizar o atendimento no Instagram: respostas automáticas a palavras-chave no direct e em comentários, coleta de dados de contato com consentimento e organização dos leads gerados.</p>
-<h2>Quais dados tratamos</h2>
-<ul>
-<li><strong>Dados da conta conectada:</strong> quando uma empresa conecta o Instagram dela à plataforma, recebemos da Meta o identificador e o nome de usuário da conta profissional e um token de acesso, guardado de forma restrita e nunca exibido na interface. Usamos esse token apenas para operar as automações daquela empresa.</li>
-<li><strong>Mensagens e comentários:</strong> recebemos, via webhook da Meta, as mensagens e os comentários dirigidos à conta conectada, para identificar a palavra-chave, executar o fluxo configurado pela empresa e registrar a conversa na caixa de entrada dela.</li>
-<li><strong>Dados informados pelo lead:</strong> durante a conversa automatizada, a pessoa pode informar nome, WhatsApp e e-mail. Esses dados ficam disponíveis apenas para a empresa dona da conta do Instagram que ela contatou.</li>
-<li><strong>Dados de acesso à plataforma:</strong> nome, e-mail e senha (guardada somente como hash) dos usuários cadastrados pela Techne Digital ou pela empresa cliente, além de registros de auditoria (logins, conexões e alterações administrativas).</li>
-</ul>
-<h2>Como usamos os dados</h2>
-<p>Usamos os dados exclusivamente para: executar as automações configuradas pela empresa, responder às pessoas que interagiram com a conta dela, organizar leads e conversas, manter a segurança da plataforma e cumprir obrigações legais. Não vendemos dados pessoais e não usamos as mensagens para publicidade própria nem para treinar modelos de inteligência artificial.</p>
+function privacyPageHtml() {
+  return legalPage('Política de Privacidade', `
+${legalVersionHtml()}
+<p>A <strong>Techne Automações</strong> é a plataforma da Techne Digital que permite a empresas automatizar o atendimento no <strong>Instagram (direct e comentários), WhatsApp e Messenger</strong>, capturar e organizar leads e contatos, fazer disparos autorizados, agendar publicações, vender pelo chat com Pix e conectar CRMs e outras integrações.</p>
+<h2>Quem é quem (LGPD)</h2>
+<p>Os dados das pessoas que interagem com a conta de uma empresa cliente (leads e contatos dela) têm essa <strong>empresa como controladora</strong>: é ela quem decide as finalidades e responde pelos pedidos dessas pessoas. A <strong>Techne Digital atua como operadora</strong> desses dados, tratando-os somente para viabilizar o serviço contratado. Já os dados da conta da própria empresa cliente na plataforma (usuários, cobrança e registros de segurança) são tratados pela Techne Digital como controladora.</p>
+<h2>Quais dados tratamos e para quê</h2>
+<p>A tabela completa — dado, finalidade, com quem compartilhamos e por quanto tempo guardamos — está em <a href="/compartilhamento-de-dados">Compartilhamento de dados</a> e faz parte desta política. Em resumo: dados da conta e de acesso; contas conectadas e tokens (guardados de forma restrita e criptografados em repouso, nunca exibidos na interface); mensagens e comentários recebidos via Meta; dados informados pelo lead (nome, WhatsApp, e-mail); contatos, tags, origem e consentimento/opt-out; campanhas e disparos; agendamentos e mídia; pedidos e cobrança via Asaas; conteúdo enviado ao provedor de IA quando o agente/criativos estão ligados; e registros de auditoria e acesso.</p>
+<h2>Como usamos</h2>
+<p>Usamos os dados exclusivamente para executar as automações configuradas pela empresa, responder às pessoas que interagiram com as contas dela, organizar leads, contatos e conversas, enviar campanhas somente para quem autorizou, processar a assinatura e as vendas pelo chat, manter a segurança da plataforma e cumprir obrigações legais. <strong>Não vendemos dados pessoais</strong>, não usamos as mensagens para publicidade própria e não as usamos para treinar modelos de inteligência artificial.</p>
+<h2>Consentimento e opt-out</h2>
+<p>No cadastro, a empresa cliente aceita expressamente os Termos de Uso e esta Política, com registro de data, versão e IP. Para as pessoas atendidas, a empresa cliente é responsável pela base legal do contato; quem responder <strong>"PARE"</strong> ou <strong>"SAIR"</strong> no WhatsApp ou no Instagram é marcado como opt-out e <strong>bloqueado automaticamente para disparos</strong>, com a origem e o consentimento visíveis no contato.</p>
 <h2>Compartilhamento</h2>
-<p>Os dados de cada empresa ficam isolados no espaço dela e só são acessíveis aos usuários autorizados daquela empresa e à administração da Techne Digital. Compartilhamos dados apenas com a Meta (para operar a integração com o Instagram), com provedores de infraestrutura necessários para hospedar a plataforma e quando exigido por lei ou ordem de autoridade competente.</p>
-<h2>Retenção e exclusão</h2>
-<p>Mantemos os dados enquanto a empresa usar a plataforma. Ao encerrar o uso, ou mediante solicitação, excluímos os dados pessoais tratados, ressalvados os que precisarmos manter por obrigação legal. As instruções estão na página de <a href="/exclusao-de-dados">Exclusão de Dados</a>.</p>
+<p>Compartilhamos dados apenas com os operadores necessários para o serviço funcionar — Meta (Instagram, WhatsApp e Messenger), Asaas (cobrança Pix/assinatura), o provedor de IA configurado (Google Gemini, OpenAI ou Anthropic Claude), os CRMs e integrações que o próprio cliente conectar, o provedor de e-mail transacional e a hospedagem — além de quando exigido por lei ou ordem de autoridade competente. Detalhes e retenções na <a href="/compartilhamento-de-dados">tabela de compartilhamento</a>. Alguns desses provedores podem tratar dados fora do Brasil, conforme as políticas deles.</p>
+<h2>Retenção, exportação e exclusão</h2>
+<p>Guardamos os dados pelos prazos da tabela de compartilhamento (configuráveis pela administração e refletidos nela). O dono da conta pode, em <strong>Minha conta</strong>, <strong>exportar os dados do workspace em JSON</strong> (campanhas, leads, contatos, conversas, agendamentos, pedidos e assinatura, sem segredos/tokens) e <strong>solicitar a exclusão da conta e dos dados</strong>, confirmada pela administração. Lead e contato podem ser excluídos a pedido na ficha do lead ou em Contatos, apagando também as conversas vinculadas. Instruções completas em <a href="/exclusao-de-dados">Exclusão de Dados</a>.</p>
 <h2>Direitos do titular</h2>
-<p>Nos termos da LGPD, você pode solicitar acesso, correção, anonimização ou exclusão dos seus dados, bem como informações sobre o tratamento, pelo e-mail <a href="mailto:marcelo@technedigital.com.br">marcelo@technedigital.com.br</a>. Se os dados foram coletados pela conta de uma empresa cliente, encaminharemos o pedido a ela, que é a controladora daqueles dados.</p>
+<p>Nos termos da LGPD, você pode solicitar confirmação, acesso, correção, anonimização, portabilidade ou exclusão dos seus dados, bem como informações sobre o compartilhamento, pelo canal abaixo. Se os dados foram coletados pela conta de uma empresa cliente, encaminharemos o pedido a ela, que é a controladora daqueles dados, e apoiaremos o atendimento.</p>
 <h2>Segurança</h2>
-<p>Senhas são guardadas apenas como hash, sessões são assinadas, tokens do Instagram nunca são exibidos e os eventos recebidos da Meta são validados por assinatura criptográfica. O acesso é restrito por empresa (multi-tenant).</p>
+<p>Senhas são guardadas apenas como hash, com verificação em duas etapas (2FA) disponível e sessões revogáveis. Tokens e chaves de integração são criptografados em repouso e nunca exibidos. Os eventos da Meta são validados, o acesso é isolado por empresa (multi-tenant) com papéis de dono, atendente e somente leitura, e ações relevantes ficam registradas em auditoria com IP e dispositivo.</p>
+<h2>Cookies</h2>
+<p>Usamos apenas o cookie essencial de sessão, para manter o login, e preferências guardadas no próprio navegador (tema e menu). Não usamos cookies de publicidade nem rastreamento de terceiros.</p>
 <h2>Alterações</h2>
-<p>Podemos atualizar esta política; a data no topo indica a versão vigente. Mudanças relevantes serão comunicadas aos clientes da plataforma.</p>
-<p><strong>Contato:</strong> <a href="mailto:marcelo@technedigital.com.br">marcelo@technedigital.com.br</a></p>`);
-const DELETION_PAGE = legalPage('Exclusão de Dados', `
-<p>Se você interagiu com uma conta do Instagram que usa a Techne Automações, ou se é cliente da plataforma, pode pedir a exclusão dos seus dados pessoais a qualquer momento:</p>
+<p>Podemos atualizar esta política; a versão no topo indica a vigente. Mudanças relevantes serão comunicadas aos clientes da plataforma e podem exigir novo aceite.</p>
+${legalContactHtml()}`);
+}
+function sharingPageHtml() {
+  return legalPage('Compartilhamento de dados', `
+${legalVersionHtml()}
+<p>Esta página detalha, para a <strong>Techne Automações</strong>, quais dados pessoais são tratados, para qual finalidade, com quem são compartilhados e por quanto tempo são guardados. Ela complementa a <a href="/privacidade">Política de Privacidade</a>.</p>
+<p>A empresa cliente é a <strong>controladora</strong> dos dados dos leads e contatos dela; a Techne Digital é <strong>operadora</strong> desses dados e controladora apenas dos dados da conta e da cobrança da própria empresa cliente. <strong>Não vendemos dados pessoais.</strong></p>
+${sharingTableHtml()}
+<h2>Operadores e integrações</h2>
+<ul>
+<li><strong>Meta</strong> (Instagram, WhatsApp Cloud API, Messenger e Página do Facebook vinculada): entrega e recebimento de mensagens e comentários, publicação agendada e métricas.</li>
+<li><strong>Asaas</strong>: assinatura da plataforma e cobranças Pix das vendas pelo chat (na conta Asaas da empresa cliente). Não guardamos número de cartão.</li>
+<li><strong>Provedores de IA</strong> — Google (Gemini), OpenAI ou Anthropic (Claude), conforme a configuração: respostas do agente, classificação de intenções e geração de criativos/legendas. Só recebem conteúdo quando esses recursos estão ligados.</li>
+<li><strong>CRMs e integrações do cliente</strong> — RD Station, Mailchimp, ActiveCampaign, Leadlovers, Google Sheets, Zapier, webhook próprio e agenda (Google Agenda/Calendly): só recebem dados se a empresa cliente conectar e configurar; ela pode desconectar a qualquer momento em Integrações.</li>
+<li><strong>Hospedagem e e-mail</strong>: servidor/banco de dados que hospeda a plataforma (com backups de retenção limitada) e provedor SMTP dos e-mails transacionais.</li>
+</ul>
+<p>Alguns provedores podem tratar dados fora do Brasil, conforme as políticas e salvaguardas deles. Compartilhamentos por obrigação legal ou ordem de autoridade competente podem ocorrer independentemente desta tabela.</p>
+<h2>Como controlar</h2>
+<p>A empresa cliente controla, no painel, quais contas e integrações estão conectadas, quem tem acesso ao espaço dela (dono, atendente ou somente leitura), a exportação dos dados e a solicitação de exclusão. Pessoas atendidas podem pedir opt-out respondendo "PARE"/"SAIR" e exercer os direitos da LGPD conforme a <a href="/privacidade">Política de Privacidade</a> e a página de <a href="/exclusao-de-dados">Exclusão de Dados</a>.</p>
+${legalContactHtml()}`);
+}
+function deletionPageHtml() {
+  const pr = privacySettings();
+  const email = legalContactEmail();
+  return legalPage('Exclusão de Dados', `
+${legalVersionHtml()}
+<p>Você pode pedir a exclusão dos seus dados pessoais a qualquer momento, pelos caminhos abaixo.</p>
+<h2>Se você é cliente da plataforma (dono da conta)</h2>
 <ol>
-<li>Envie um e-mail para <a href="mailto:marcelo@technedigital.com.br">marcelo@technedigital.com.br</a> com o assunto <strong>"Exclusão de dados"</strong>, informando o seu nome de usuário do Instagram e, se souber, a empresa com a qual você interagiu.</li>
-<li>Confirmaremos o recebimento e poderemos pedir uma verificação simples de identidade para evitar exclusões indevidas.</li>
-<li>Excluiremos os dados pessoais associados (mensagens registradas, nome, WhatsApp e e-mail informados e demais registros) e confirmaremos a conclusão pelo mesmo e-mail.</li>
+<li>Entre na plataforma e vá em <strong>Minha conta → Privacidade e seus dados</strong>.</li>
+<li>Se quiser guardar uma cópia, use <strong>Exportar dados do workspace (JSON)</strong> antes de excluir.</li>
+<li>Para excluir, digite <strong>EXCLUIR</strong> e confirme a solicitação. A administração da Techne é avisada e confirma a exclusão definitiva do workspace e dos dados dele (campanhas, leads, contatos, conversas, agendamentos, pedidos, usuários e tokens). Enquanto a confirmação não acontece, você pode cancelar o pedido na mesma tela.</li>
 </ol>
-<p>Empresas clientes que encerram o uso da plataforma também podem solicitar, pelo mesmo e-mail, a exclusão completa do espaço delas, incluindo a desconexão da conta do Instagram e a remoção do token de acesso guardado.</p>
+<h2>Se você interagiu com uma empresa que usa a plataforma</h2>
+<ol>
+<li>Peça a exclusão diretamente à empresa com a qual você interagiu (ela é a controladora dos seus dados) ou envie um e-mail para <a href="mailto:${email}">${email}</a> com o assunto <strong>"Exclusão de dados"</strong>, informando seu nome de usuário do Instagram, número de WhatsApp ou e-mail e, se souber, a empresa com a qual interagiu. Encaminharemos o pedido a ela e apoiaremos o atendimento.</li>
+<li>Na plataforma, a empresa exclui a pessoa na <strong>ficha do lead</strong> ou em <strong>Contatos</strong>: somem lead, contato e conversas vinculados, com registro em auditoria.</li>
+<li>Para apenas parar de receber campanhas, responda <strong>"PARE"</strong> ou <strong>"SAIR"</strong> no WhatsApp ou no Instagram: o opt-out é registrado e os disparos para você são bloqueados automaticamente.</li>
+</ol>
+<h2>Prazos e exceções</h2>
+<p>Confirmamos o recebimento do pedido e podemos pedir uma verificação simples de identidade para evitar exclusões indevidas. Após a confirmação, a exclusão é executada na plataforma; cópias em backup expiram dentro do prazo de retenção de backups informado na <a href="/compartilhamento-de-dados">tabela de compartilhamento</a>. Dados que precisarmos manter por obrigação legal ou fiscal (por exemplo, registros de cobrança) são mantidos somente pelo prazo exigido e depois excluídos. Registros mínimos de auditoria da exclusão podem ser mantidos para comprovar o atendimento.</p>
 <p>Você também pode revogar o acesso do aplicativo diretamente no Instagram, em <strong>Configurações → Apps e sites</strong>, o que interrompe imediatamente as automações daquela conta.</p>
-<p>Veja também a nossa <a href="/privacidade">Política de Privacidade</a>.</p>`);
-
-const TERMS_PAGE = legalPage('Termos de Uso', `
-<p class="meta"><strong>Última atualização: 16 de dezembro de 2026</strong></p>
-<p>Estes Termos regulam o uso da <strong>Techne Automações</strong>, plataforma da Techne Digital que permite a empresas automatizar o atendimento no Instagram e no WhatsApp, agendar publicações, capturar e organizar leads e conectar integrações. Ao acessar a plataforma, você concorda com estes Termos.</p>
+<p>Veja também a <a href="/privacidade">Política de Privacidade</a> e o <a href="/compartilhamento-de-dados">Compartilhamento de dados</a>.</p>
+${legalContactHtml()}`);
+}
+function termsPageHtml() {
+  return legalPage('Termos de Uso', `
+${legalVersionHtml()}
+<p>Estes Termos regulam o uso da <strong>Techne Automações</strong>, plataforma da Techne Digital que permite a empresas automatizar o atendimento no Instagram, WhatsApp e Messenger, agendar publicações, capturar e organizar leads e contatos, fazer disparos autorizados, vender pelo chat com Pix e conectar integrações e CRMs. Ao criar a conta, você aceita expressamente estes Termos e a <a href="/privacidade">Política de Privacidade</a>, com registro de data, versão e IP do aceite.</p>
 <h2>O serviço</h2>
 <ul>
-<li>Automações de respostas a palavras-chave no direct e em comentários do Instagram, com fluxos de conversa e coleta de dados de contato com consentimento;</li>
-<li>Agendamento e publicação de posts e Reels na conta do Instagram conectada pela empresa;</li>
-<li>Envio de mensagens pelo WhatsApp oficial (Meta Cloud API) e respostas com agente de inteligência artificial, quando configurados;</li>
-<li>Caixa de entrada, gestão de leads, integrações e webhook para outros sistemas da empresa.</li>
+<li>Automações de respostas a palavras-chave no direct e em comentários do Instagram, no WhatsApp oficial e no Messenger, com fluxos de conversa, agente de inteligência artificial e coleta de dados de contato;</li>
+<li>Caixa de entrada, gestão de leads e contatos, follow-up, horário de atendimento e papéis de acesso (dono, atendente e somente leitura);</li>
+<li>Disparos/campanhas para contatos que autorizaram, com bloqueio automático de quem responder "PARE" ou "SAIR";</li>
+<li>Agendamento e publicação de posts e Reels na conta conectada, com publicação cruzada na Página do Facebook vinculada e análise de desempenho;</li>
+<li>Vendas pelo chat com cobrança Pix via Asaas da própria empresa e integrações com CRMs e outros sistemas conectados pelo cliente.</li>
 </ul>
-<p>O funcionamento depende das APIs oficiais da Meta e da disponibilidade das plataformas dela. Recursos podem exigir permissões aprovadas pela Meta (App Review) e a conta conectada precisa ser profissional e estar em conformidade com as políticas da Meta.</p>
-<h2>Conta e responsabilidades</h2>
+<p>O funcionamento depende das APIs oficiais da Meta e da disponibilidade das plataformas dela e dos demais provedores (Asaas, provedores de IA e CRMs conectados). Recursos podem exigir permissões aprovadas pela Meta (App Review) e as contas conectadas precisam estar em conformidade com as políticas da Meta. Respostas geradas por IA podem conter erros: a empresa cliente é responsável por revisar instruções, base de conhecimento e o atendimento prestado em nome dela.</p>
+<h2>Conta, assinatura e responsabilidades</h2>
 <ul>
-<li>Cada empresa cliente tem um espaço isolado, com usuários e senhas próprios. Você é responsável por manter suas credenciais em sigilo e por tudo o que for feito com o seu acesso.</li>
-<li>Você é responsável pelo conteúdo das mensagens, campanhas e publicações configuradas no seu espaço, bem como por ter base legal para tratar os dados dos seus leads.</li>
-<li>A Techne Digital pode suspender acessos em caso de uso indevido, risco à segurança ou descumprimento destes Termos ou das políticas da Meta.</li>
+<li>Cada empresa cliente tem um espaço isolado, com usuários e senhas próprios. Você é responsável por manter suas credenciais em sigilo, ativar a verificação em duas etapas e por tudo o que for feito com o seu acesso.</li>
+<li>A assinatura é mensal, cobrada via Asaas (Pix, boleto ou cartão, conforme a fatura). Pagamento em atraso pode pausar as automações até a regularização, conforme avisos na plataforma e por e-mail.</li>
+<li>Você é responsável pelo conteúdo das mensagens, campanhas, disparos e publicações configurados no seu espaço, pelas chaves e integrações que conectar (incluindo a sua conta Asaas de vendas) e por ter base legal para tratar os dados dos seus leads e contatos.</li>
+<li>A Techne Digital pode suspender acessos em caso de uso indevido, risco à segurança, inadimplência ou descumprimento destes Termos ou das políticas da Meta.</li>
 </ul>
 <h2>Uso aceitável</h2>
 <p>É proibido usar a plataforma para:</p>
 <ul>
-<li>Enviar spam, mensagens em massa não solicitadas ou abordar pessoas que não interagiram com a sua conta;</li>
+<li>Enviar spam, mensagens em massa não solicitadas, abordar pessoas que não autorizaram ou insistir com quem pediu opt-out ("PARE"/"SAIR");</li>
 <li>Conteúdo ilegal, enganoso, discriminatório ou que viole direitos de terceiros;</li>
 <li>Tentar acessar dados de outras empresas, burlar limites de segurança ou prejudicar a operação da plataforma;</li>
-<li>Descumprir as políticas da Meta para Instagram e WhatsApp, incluindo as regras de janela de atendimento e de templates.</li>
+<li>Descumprir as políticas da Meta para Instagram, WhatsApp e Messenger, incluindo as regras de janela de atendimento e de templates.</li>
 </ul>
 <h2>Dados e privacidade</h2>
-<p>O tratamento de dados pessoais segue a nossa <a href="/privacidade">Política de Privacidade</a> e as instruções de <a href="/exclusao-de-dados">Exclusão de Dados</a>. Os dados coletados pelas automações de cada empresa pertencem àquela empresa, que é a controladora deles; a Techne Digital atua como operadora para viabilizar o serviço.</p>
+<p>O tratamento de dados pessoais segue a <a href="/privacidade">Política de Privacidade</a>, a tabela de <a href="/compartilhamento-de-dados">Compartilhamento de dados</a> e as instruções de <a href="/exclusao-de-dados">Exclusão de Dados</a>. Os dados coletados pelas automações de cada empresa pertencem àquela empresa, que é a controladora deles; a Techne Digital atua como operadora para viabilizar o serviço. O dono da conta pode exportar os dados do workspace e solicitar a exclusão da conta em Minha conta.</p>
 <h2>Disponibilidade e limites</h2>
-<p>Trabalhamos para manter a plataforma disponível e as automações funcionando, mas não garantimos operação ininterrupta: manutenções, falhas de provedores e mudanças ou indisponibilidades das APIs da Meta podem afetar respostas e publicações agendadas. Publicações agendadas que falharem serão registradas com o motivo no painel para nova tentativa. Na máxima extensão permitida em lei, a Techne Digital não responde por lucros cessantes ou danos indiretos decorrentes do uso ou da indisponibilidade do serviço.</p>
+<p>Trabalhamos para manter a plataforma disponível e as automações funcionando, mas não garantimos operação ininterrupta: manutenções, falhas de provedores e mudanças ou indisponibilidades das APIs da Meta e de terceiros podem afetar respostas e publicações agendadas. Publicações agendadas que falharem serão registradas com o motivo no painel para nova tentativa. Na máxima extensão permitida em lei, a Techne Digital não responde por lucros cessantes ou danos indiretos decorrentes do uso ou da indisponibilidade do serviço.</p>
 <h2>Cancelamento e encerramento</h2>
-<p>Você pode encerrar o uso a qualquer momento solicitando pelo e-mail de contato. Com o encerramento, as automações param, a conta conectada é desconectada e os dados do seu espaço são excluídos conforme a Política de Privacidade, ressalvadas obrigações legais de retenção. Podemos encerrar ou alterar o serviço com aviso prévio razoável aos clientes ativos.</p>
+<p>Você pode cancelar a assinatura e encerrar o uso a qualquer momento pela plataforma ou pelo canal de contato. Com o encerramento, as automações param, as contas conectadas são desconectadas e os dados do seu espaço são excluídos conforme a Política de Privacidade e a tabela de compartilhamento, ressalvadas obrigações legais de retenção. Podemos encerrar ou alterar o serviço com aviso prévio razoável aos clientes ativos.</p>
 <h2>Alterações destes Termos</h2>
-<p>Podemos atualizar estes Termos; a data no topo indica a versão vigente. Mudanças relevantes serão comunicadas aos clientes da plataforma, e o uso continuado após a comunicação significa concordância com a nova versão.</p>
-<p><strong>Contato:</strong> <a href="mailto:marcelo@technedigital.com.br">marcelo@technedigital.com.br</a></p>`);
+<p>Podemos atualizar estes Termos; a versão no topo indica a vigente. Mudanças relevantes serão comunicadas aos clientes da plataforma e podem exigir novo aceite registrado.</p>
+${legalContactHtml()}`);
+}
 
 const RESET_PAGE = `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -8778,6 +9623,9 @@ button{width:100%;margin-top:20px;padding:13px;border:0;border-radius:10px;backg
 <label>CPF ou CNPJ (para a cobrança)</label><input id="cpfCnpj" placeholder="Somente números">
 <label>Senha</label><input id="password" type="password" placeholder="Mínimo 10 caracteres, com letra e número">
 <label>Plano</label><select id="planId" style="width:100%;padding:12px;border:1px solid #cfd9e4;border-radius:10px;font-size:15px;background:#fff"></select>
+<label style="display:flex;gap:10px;align-items:flex-start;font-weight:600;line-height:1.55;margin-top:18px;cursor:pointer">
+<input type="checkbox" id="acceptTerms" style="width:auto;margin-top:3px">
+<span>Li e aceito os <a href="/termos" target="_blank" rel="noopener">Termos de Uso</a> e a <a href="/privacidade" target="_blank" rel="noopener">Política de Privacidade</a>, incluindo o <a href="/compartilhamento-de-dados" target="_blank" rel="noopener">compartilhamento de dados</a> descrito neles.</span></label>
 <button onclick="signup()">Criar conta e ir para o pagamento</button><div id="msg"></div>
 <p style="text-align:center"><a href="/" style="color:#0e7490;font-weight:700;text-decoration:none">Já tenho conta</a></p></div>
 <script>
@@ -8793,10 +9641,14 @@ button{width:100%;margin-top:20px;padding:13px;border:0;border-radius:10px;backg
   }).catch(function(){});
 })();
 async function signup(){
-  var msg=document.getElementById('msg');msg.textContent='Criando sua conta...';
+  var msg=document.getElementById('msg');
+  if(!document.getElementById('acceptTerms').checked){
+    msg.textContent='Para criar a conta, aceite os Termos de Uso e a Política de Privacidade.';return}
+  msg.textContent='Criando sua conta...';
   var body={company:document.getElementById('company').value,name:document.getElementById('name').value,
     email:document.getElementById('email').value,cpfCnpj:document.getElementById('cpfCnpj').value,
     password:document.getElementById('password').value,
+    acceptTerms:true,
     planId:document.getElementById('planId').value};
   var r=await fetch('/api/signup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   var d=await r.json().catch(function(){return{}});
@@ -8830,15 +9682,19 @@ async function handleRequest(req, res) {
     if (url.pathname === '/auth/instagram/callback') return await handleInstagramCallback(req, res, url);
     if (url.pathname === '/privacidade' || url.pathname === '/privacidade/') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      return res.end(withPrivacyContact(PRIVACY_PAGE));
+      return res.end(privacyPageHtml());
     }
     if (url.pathname === '/termos' || url.pathname === '/termos/') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      return res.end(withPrivacyContact(TERMS_PAGE));
+      return res.end(termsPageHtml());
+    }
+    if (url.pathname === '/compartilhamento-de-dados' || url.pathname === '/compartilhamento-de-dados/') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(sharingPageHtml());
     }
     if (url.pathname === '/exclusao-de-dados' || url.pathname === '/exclusao-de-dados/') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      return res.end(withPrivacyContact(DELETION_PAGE));
+      return res.end(deletionPageHtml());
     }
     if ((url.pathname === '/webhook/whatsapp' || url.pathname === '/webhook/messenger')) {
       if (req.method === 'GET') {
