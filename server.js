@@ -3813,20 +3813,49 @@ async function handleApi(req, res, url) {
         .find((p) => p.id === String(body.planId || ''));
       const planValue = chosenPlan ? Number(chosenPlan.value) : (Number(b.planValue) || 147);
       const planName = chosenPlan ? chosenPlan.name : (b.planName || 'Techne Automações');
-      const subRes = await asaasFetch('/subscriptions', { method: 'POST', body: {
-        customer: cust.data.id, billingType: 'UNDEFINED', value: planValue,
-        nextDueDate: due, cycle: 'MONTHLY', description: planName,
-        externalReference: ws.id } });
-      if (!subRes.ok) return sendJson(res, 502, { ok: false, error: asaasError(subRes.data, subRes.status) });
-      const pays = await asaasFetch(`/subscriptions/${encodeURIComponent(subRes.data.id)}/payments`);
-      const first = pays.ok && Array.isArray(pays.data.data) ? pays.data.data[0] : null;
+      // Forma de pagamento escolhida pelo cliente. Cartão usa o Checkout
+      // recorrente do Asaas (chargeTypes RECURRENT só aceita CREDIT_CARD);
+      // Pix/boleto usam assinatura com billingType definido. Nunca UNDEFINED:
+      // em sandbox a fatura UNDEFINED só ofereceu boleto.
+      const paymentMethod = ['CREDIT_CARD', 'PIX', 'BOLETO'].includes(String(body.paymentMethod || ''))
+        ? String(body.paymentMethod) : 'CREDIT_CARD';
+      let checkoutUrl = ''; let subscriptionId = ''; let checkoutId = ''; let first = null;
+      if (paymentMethod === 'CREDIT_CARD') {
+        const co = await asaasFetch('/checkouts', { method: 'POST', body: {
+          billingTypes: ['CREDIT_CARD'], chargeTypes: ['RECURRENT'],
+          minutesToExpire: 1440, externalReference: ws.id, customer: cust.data.id,
+          callback: { successUrl: appBaseUrl() + '/?checkout=sucesso',
+            cancelUrl: appBaseUrl() + '/cadastro?checkout=cancelado',
+            expiredUrl: appBaseUrl() + '/cadastro?checkout=expirado' },
+          items: [{ name: planName.slice(0, 30),
+            description: ('Assinatura mensal ' + planName).slice(0, 200),
+            quantity: 1, value: planValue }],
+          subscription: { cycle: 'MONTHLY', nextDueDate: due + ' 12:00:00' } } });
+        if (!co.ok || !(co.data.link || co.data.url)) {
+          console.error('[asaas] checkout recusado http=' + co.status);
+          return sendJson(res, 502, { ok: false,
+            error: 'Não consegui abrir o pagamento com cartão no Asaas: ' +
+              asaasError(co.data, co.status) + ' Tente Pix ou boleto, ou fale com a Techne.' });
+        }
+        checkoutId = co.data.id || ''; checkoutUrl = co.data.link || co.data.url;
+      } else {
+        const subRes = await asaasFetch('/subscriptions', { method: 'POST', body: {
+          customer: cust.data.id, billingType: paymentMethod, value: planValue,
+          nextDueDate: due, cycle: 'MONTHLY', description: planName,
+          externalReference: ws.id } });
+        if (!subRes.ok) return sendJson(res, 502, { ok: false, error: asaasError(subRes.data, subRes.status) });
+        subscriptionId = subRes.data.id;
+        const pays = await asaasFetch(`/subscriptions/${encodeURIComponent(subscriptionId)}/payments`);
+        first = pays.ok && Array.isArray(pays.data.data) ? pays.data.data[0] : null;
+        checkoutUrl = first ? first.invoiceUrl : '';
+      }
       db.workspaces.push(ws);
       db.users.push(clientUser);
       db.campaigns.push(...starterCampaigns(ws.id, company));
       if (!Array.isArray(db.subscriptions)) db.subscriptions = [];
       db.subscriptions.unshift({ workspaceId: ws.id, customerId: cust.data.id,
-        subscriptionId: subRes.data.id, status: 'pending', value: planValue, planName,
-        cycle: 'MONTHLY', nextDueDate: subRes.data.nextDueDate || due,
+        subscriptionId, checkoutId, checkoutUrl, paymentMethod, status: 'pending',
+        value: planValue, planName, cycle: 'MONTHLY', nextDueDate: due,
         lastPaymentStatus: first ? first.status : '', createdAt: now(), updatedAt: now() });
       if (first) upsertPaymentRecord(ws.id, first, 'PAYMENT_CREATED');
       audit(null, 'billing.signup', `Cadastro de "${company}" aguardando pagamento (assinatura mensal).`, ws.id);
@@ -3836,7 +3865,7 @@ async function handleApi(req, res, url) {
       saveDb();
       void sendTemplateMail('welcome', valid.email,
         { nome: valid.name, empresa: company, link: appBaseUrl() + '/' });
-      return sendJson(res, 201, { ok: true, checkoutUrl: first ? first.invoiceUrl : '',
+      return sendJson(res, 201, { ok: true, checkoutUrl,
         message: 'Cadastro criado! Conclua o pagamento para ativar sua conta.' });
     } catch (err) {
       console.error('[asaas] signup:', err.message);
@@ -4803,6 +4832,16 @@ async function handleApi(req, res, url) {
       if (!b.apiKey) return sendJson(res, 400, { ok: false, error: 'Configure a chave do Asaas primeiro.' });
       let updated = 0;
       for (const sub of db.subscriptions || []) {
+        if (!sub.subscriptionId && sub.checkoutId) {
+          try {
+            const co = await asaasFetch(`/checkouts/${encodeURIComponent(sub.checkoutId)}`);
+            if (co.ok && co.data) {
+              const sid = co.data.subscription || (co.data.subscriptionData || {}).id || '';
+              if (sid) sub.subscriptionId = sid;
+              if (String(co.data.status || '').toUpperCase() === 'PAID') sub.checkoutPaidAt = sub.checkoutPaidAt || now();
+            }
+          } catch { /* segue */ }
+        }
         if (!sub.subscriptionId) continue;
         try {
           const r = await asaasFetch(`/subscriptions/${encodeURIComponent(sub.subscriptionId)}/payments`);
@@ -8744,7 +8783,7 @@ async function viewBilling(el){
     +'<label>Token do webhook</label><input id="billWebhookToken" type="password" autocomplete="off" placeholder="'
     +(b.hasWebhookToken?'Token configurado — deixe vazio para manter':'Crie um token e use o mesmo no webhook do Asaas')+'">'
     +'<p class="muted" style="line-height:1.6">No painel do Asaas, em <strong>Integrações → Webhooks</strong>, cadastre esta URL com o mesmo token:<br><code>'+esc(b.webhookUrl)+'</code><br>'
-    +'Eventos: cobranças e assinaturas (pagamento criado, confirmado, recebido, vencido). Página de cadastro: <code>/cadastro</code></p>'
+    +'Eventos: CHECKOUT_PAID, CHECKOUT_CANCELED, CHECKOUT_EXPIRED, SUBSCRIPTION_CREATED, SUBSCRIPTION_DELETED, SUBSCRIPTION_INACTIVATED, PAYMENT_CREATED, PAYMENT_CONFIRMED, PAYMENT_RECEIVED, PAYMENT_OVERDUE, PAYMENT_REFUNDED. Página de cadastro: <code>/cadastro</code></p>'
     +(wa.hasApiKey
       ? '<div style="border:1px solid var(--border,#dbe3ee);border-radius:12px;padding:14px;margin:14px 0">'
         +'<strong>Reaproveitar a chave já preenchida</strong>'
@@ -10023,6 +10062,10 @@ button{width:100%;margin-top:20px;padding:13px;border:0;border-radius:10px;backg
 <label>CPF ou CNPJ (para a cobrança)</label><input id="cpfCnpj" placeholder="Somente números">
 <label>Senha</label><input id="password" type="password" placeholder="Mínimo 10 caracteres, com letra e número">
 <label>Plano</label><select id="planId" style="width:100%;padding:12px;border:1px solid #cfd9e4;border-radius:10px;font-size:15px;background:#fff"></select>
+<label>Forma de pagamento da assinatura</label><select id="paymentMethod" style="width:100%;padding:12px;border:1px solid #cfd9e4;border-radius:10px;font-size:15px;background:#fff">
+<option value="CREDIT_CARD">Cartão de crédito (renova sozinho todo mês)</option>
+<option value="PIX">Pix (nova cobrança todo mês)</option>
+<option value="BOLETO">Boleto (nova cobrança todo mês)</option></select>
 <label style="display:flex;gap:10px;align-items:flex-start;font-weight:600;line-height:1.55;margin-top:18px;cursor:pointer">
 <input type="checkbox" id="acceptTerms" style="width:auto;margin-top:3px">
 <span>Li e aceito os <a href="/termos" target="_blank" rel="noopener">Termos de Uso</a> e a <a href="/privacidade" target="_blank" rel="noopener">Política de Privacidade</a>, incluindo o <a href="/compartilhamento-de-dados" target="_blank" rel="noopener">compartilhamento de dados</a> descrito neles.</span></label>
@@ -10049,7 +10092,8 @@ async function signup(){
     email:document.getElementById('email').value,cpfCnpj:document.getElementById('cpfCnpj').value,
     password:document.getElementById('password').value,
     acceptTerms:true,
-    planId:document.getElementById('planId').value};
+    planId:document.getElementById('planId').value,
+    paymentMethod:document.getElementById('paymentMethod').value};
   var r=await fetch('/api/signup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   var d=await r.json().catch(function(){return{}});
   if(r.ok&&d.checkoutUrl){msg.textContent='Conta criada! Redirecionando para o pagamento seguro do Asaas...';location.href=d.checkoutUrl;}
@@ -10156,10 +10200,16 @@ async function handleRequest(req, res) {
       const event = payload.event || '';
       const payment = payload.payment || null;
       const subscription = payload.subscription || null;
+      const checkout = payload.checkout || null;
       let ws = null;
       const extRef = (payment && payment.externalReference) ||
-        (subscription && subscription.externalReference) || '';
+        (subscription && subscription.externalReference) ||
+        (checkout && checkout.externalReference) || '';
       if (extRef) ws = db.workspaces.find((w) => w.id === extRef) || null;
+      if (!ws && checkout && checkout.id) {
+        const sub0 = (db.subscriptions || []).find((x) => x.checkoutId === checkout.id);
+        if (sub0) ws = db.workspaces.find((w) => w.id === sub0.workspaceId) || null;
+      }
       if (!ws && payment && payment.subscription) {
         const sub = (db.subscriptions || []).find((x) => x.subscriptionId === payment.subscription);
         if (sub) ws = db.workspaces.find((w) => w.id === sub.workspaceId) || null;
@@ -10168,7 +10218,35 @@ async function handleRequest(req, res) {
         const sub = (db.subscriptions || []).find((x) => x.subscriptionId === subscription.id);
         if (sub) ws = db.workspaces.find((w) => w.id === sub.workspaceId) || null;
       }
+      if (!ws) {
+        const custId = (payment && payment.customer) || (subscription && subscription.customer) ||
+          (checkout && checkout.customer) || '';
+        if (custId) {
+          const sub0 = (db.subscriptions || []).find((x) => x.customerId === custId);
+          if (sub0) ws = db.workspaces.find((w) => w.id === sub0.workspaceId) || null;
+        }
+      }
+      if (ws && (checkout || subscription)) {
+        const sub = (db.subscriptions || []).find((x) => x.workspaceId === ws.id);
+        if (sub) {
+          if (checkout && checkout.id) sub.checkoutId = sub.checkoutId || checkout.id;
+          if (event === 'CHECKOUT_PAID') { sub.checkoutPaidAt = now(); sub.lastPaymentStatus = 'CHECKOUT_PAID'; }
+          if (event === 'CHECKOUT_CANCELED') sub.checkoutCancelledAt = now();
+          if (event === 'CHECKOUT_EXPIRED') sub.checkoutExpiredAt = now();
+          if (subscription && subscription.id) {
+            sub.subscriptionId = subscription.id;
+            if (subscription.customer) sub.customerId = subscription.customer;
+            if (subscription.nextDueDate) sub.nextDueDate = subscription.nextDueDate;
+            if (subscription.billingType) sub.paymentMethod = subscription.billingType;
+          }
+          sub.updatedAt = now();
+        }
+      }
       if (payment && payment.id) {
+        if (ws && payment.subscription) {
+          const sub = (db.subscriptions || []).find((x) => x.workspaceId === ws.id);
+          if (sub && !sub.subscriptionId) sub.subscriptionId = payment.subscription;
+        }
         upsertPaymentRecord(ws ? ws.id : '', payment, event);
         applyPaymentStatus(ws, payment, event);
       }
