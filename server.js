@@ -3192,6 +3192,7 @@ function applyPaymentStatus(workspace, payment, event) {
   if (paid) {
     sub.status = 'active';
     sub.pastDueSince = null;
+    workspace.pendingPayment = false;
     if (!workspace.active) {
       workspace.active = true;
       audit(null, 'billing.activated', `Pagamento confirmado: "${workspace.name}" ativado.`, workspace.id);
@@ -3246,106 +3247,188 @@ function activateWorkspaceBilling(workspace, sub, reason) {
 let billingSyncRunning = false;
 let billingSyncLastAt = 0;
 /* Rede de segurança: webhook pode não chegar (URL/token/eventos no Asaas)
- * ou chegar sem vínculo completo (checkout cria cliente/assinatura novos).
- * Consulta só assinaturas não ativas, no máximo a cada 2 min no automático. */
-async function syncBillingSubscriptions(reason, force) {
-  const b = billingSettings();
-  if (!b.apiKey || billingSyncRunning) return { updated: 0, activated: 0, skipped: true };
-  const nowMs = Date.now();
-  if (!force && nowMs - billingSyncLastAt < 2 * 60 * 1000) {
-    return { updated: 0, activated: 0, skipped: true };
+ * ou chegar sem vínculo completo. Caso real 20/12: checkout com
+ * customerData cria cliente/assinatura NOVOS no Asaas; o pagamento fica
+ * sob esse cliente novo, sem externalReference do workspace, e consultar
+ * só checkout/cliente original não acha nada. Por isso a busca também usa
+ * e-mail do dono, checkoutSession da assinatura/pagamento e listas
+ * recentes de assinaturas/pagamentos. Cada verificação grava diagnóstico
+ * visível no Financeiro (lastSyncAt/lastSyncResult/lastSyncError). */
+async function syncOneSubscription(sub, ws) {
+  const notes = []; const errors = []; let updated = 0;
+  const wasActive = sub.status === 'active' && ws.active && !ws.pendingPayment;
+  const paidStatuses = ['CONFIRMED', 'RECEIVED', 'RECEIVED_IN_CASH'];
+  try {
+    if (sub.checkoutPaidAt && sub.status !== 'active') {
+      activateWorkspaceBilling(ws, sub, 'checkout pago');
+      notes.push('checkout já constava pago');
+    }
+    if (sub.checkoutId) {
+      const co = await asaasFetch(`/checkouts/${encodeURIComponent(sub.checkoutId)}`);
+      if (co.ok && co.data) {
+        const d = co.data;
+        sub.checkoutStatus = String(d.status || sub.checkoutStatus || '');
+        const sid = (typeof d.subscription === 'string' && d.subscription) ||
+          (d.subscription && d.subscription.id) || (d.subscriptionData || {}).id || '';
+        if (sid) sub.subscriptionId = sid;
+        const cid = (typeof d.customer === 'string' && d.customer) ||
+          (d.customer && d.customer.id) || (d.customerData || {}).id || '';
+        if (cid && !sub.customerId) sub.customerId = cid;
+        notes.push('checkout ' + (sub.checkoutStatus || 'sem status'));
+        if (String(d.status || '').toUpperCase() === 'PAID') {
+          sub.checkoutPaidAt = sub.checkoutPaidAt || now();
+          sub.lastPaymentStatus = 'CHECKOUT_PAID';
+          activateWorkspaceBilling(ws, sub, 'checkout pago');
+        }
+      } else {
+        errors.push('consulta ao checkout HTTP ' + co.status);
+      }
+    }
+    // Clientes candidatos: o do cadastro + todos com o e-mail do dono
+    // (o checkout com customerData cria outro cliente com o mesmo e-mail).
+    const customerIds = new Set(sub.customerId ? [sub.customerId] : []);
+    const owner = workspaceOwnerUser(ws);
+    const ownerEmail = owner && owner.email ? cleanEmail(owner.email) : '';
+    if (ownerEmail) {
+      const r = await asaasFetch(`/customers?email=${encodeURIComponent(ownerEmail)}&limit=20`);
+      if (r.ok && Array.isArray(r.data.data)) {
+        for (const c of r.data.data) if (c && c.id) customerIds.add(c.id);
+      } else if (!r.ok) errors.push('busca de cliente por e-mail HTTP ' + r.status);
+    }
+    // Assinaturas: por cliente + recentes casando checkoutSession/extRef.
+    const subCandidates = new Map();
+    const collectSubs = (list) => {
+      for (const x of list || []) if (x && x.id) subCandidates.set(x.id, x);
+    };
+    for (const cid of customerIds) {
+      const r = await asaasFetch(`/subscriptions?customer=${encodeURIComponent(cid)}&limit=20`);
+      if (r.ok) collectSubs(r.data.data);
+    }
+    {
+      const r = await asaasFetch('/subscriptions?limit=100');
+      if (r.ok) collectSubs(r.data.data);
+      else errors.push('lista de assinaturas HTTP ' + r.status);
+    }
+    let matchedSub = null;
+    for (const x of subCandidates.values()) {
+      const byCheckout = sub.checkoutId &&
+        (x.checkoutSession === sub.checkoutId || x.checkoutId === sub.checkoutId);
+      const byRef = x.externalReference === ws.id;
+      const byId = sub.subscriptionId && x.id === sub.subscriptionId;
+      const byCustomer = x.customer && customerIds.has(x.customer) &&
+        (!sub.subscriptionId || x.id === sub.subscriptionId);
+      if (byCheckout || byRef || byId || byCustomer) { matchedSub = x; break; }
+    }
+    if (matchedSub) {
+      sub.subscriptionId = matchedSub.id;
+      if (matchedSub.customer) { sub.customerId = matchedSub.customer; customerIds.add(matchedSub.customer); }
+      if (matchedSub.nextDueDate) sub.nextDueDate = matchedSub.nextDueDate;
+      notes.push('assinatura localizada no Asaas (' + (matchedSub.status || 'sem status') + ')');
+      // Assinatura nascida do nosso checkout só existe após o pagamento.
+      if (sub.checkoutId && matchedSub.checkoutSession === sub.checkoutId) {
+        sub.checkoutPaidAt = sub.checkoutPaidAt || now();
+        activateWorkspaceBilling(ws, sub, 'assinatura do checkout localizada');
+      }
+    }
+    // Pagamentos: por assinatura, por clientes candidatos, externalReference
+    // e recentes casando checkoutSession/assinatura/cliente.
+    const payments = new Map();
+    const collect = (list) => {
+      for (const pay of list || []) if (pay && pay.id) payments.set(pay.id, pay);
+    };
+    if (sub.subscriptionId) {
+      const r = await asaasFetch(`/subscriptions/${encodeURIComponent(sub.subscriptionId)}/payments`);
+      if (r.ok) collect(r.data.data); else errors.push('faturas da assinatura HTTP ' + r.status);
+    }
+    for (const cid of customerIds) {
+      const r = await asaasFetch(`/payments?customer=${encodeURIComponent(cid)}&limit=20`);
+      if (r.ok) collect(r.data.data);
+    }
+    {
+      const r = await asaasFetch(`/payments?externalReference=${encodeURIComponent(ws.id)}&limit=20`);
+      if (r.ok) collect(r.data.data);
+      const recent = await asaasFetch('/payments?limit=100');
+      if (recent.ok) collect(recent.data.data);
+    }
+    let paidFound = false;
+    for (const payment of payments.values()) {
+      const relevant =
+        payment.externalReference === ws.id ||
+        (sub.checkoutId && payment.checkoutSession === sub.checkoutId) ||
+        (sub.subscriptionId && payment.subscription === sub.subscriptionId) ||
+        (payment.customer && customerIds.has(payment.customer) &&
+          (!payment.subscription || !sub.subscriptionId ||
+            payment.subscription === sub.subscriptionId));
+      if (!relevant) continue;
+      if (payment.subscription && !sub.subscriptionId) sub.subscriptionId = payment.subscription;
+      if (payment.customer && !sub.customerId) sub.customerId = payment.customer;
+      upsertPaymentRecord(ws.id, payment, 'SYNC');
+      applyPaymentStatus(ws, payment, '');
+      updated += 1;
+      if (paidStatuses.includes(payment.status)) paidFound = true;
+    }
+    if (paidFound) {
+      activateWorkspaceBilling(ws, sub, 'pagamento confirmado na sincronização');
+      notes.push('pagamento confirmado localizado');
+    }
+    if (sub.checkoutPaidAt && sub.status !== 'active') {
+      activateWorkspaceBilling(ws, sub, 'checkout pago');
+    }
+    if (sub.status === 'active') { ws.active = true; ws.pendingPayment = false; }
+  } catch (err) {
+    errors.push(String(err.message || err).slice(0, 160));
+    console.error(`[asaas] sync workspace=${ws.slug}:`, err.message);
   }
-  const pending = (db.subscriptions || []).filter((sub) =>
-    sub && sub.status !== 'active' && sub.status !== 'cancelled' &&
-    (sub.checkoutId || sub.subscriptionId || sub.customerId)).slice(0, 50);
-  if (!pending.length) { billingSyncLastAt = nowMs; return { updated: 0, activated: 0 }; }
+  sub.updatedAt = now();
+  sub.lastSyncAt = now();
+  const isActive = sub.status === 'active' && ws.active;
+  sub.lastSyncResult = isActive
+    ? 'Aprovado/ativo — pagamento confirmado no Asaas.'
+    : 'Ainda sem pagamento confirmado localizado' +
+      (notes.length ? ' (' + notes.join('; ') + ')' : '') + '.';
+  sub.lastSyncError = (!isActive && errors.length) ? errors.join('; ') : '';
+  return { updated, activated: !wasActive && isActive ? 1 : 0,
+    workspaceId: ws.id, workspaceName: ws.name, status: sub.status,
+    workspaceActive: Boolean(ws.active), message: sub.lastSyncResult,
+    error: sub.lastSyncError };
+}
+async function syncBillingSubscriptions(reason, force, onlyWorkspaceId) {
+  const b = billingSettings();
+  if (!b.apiKey) return { updated: 0, activated: 0, skipped: true, details: [],
+    message: 'Configure a chave do Asaas no Financeiro primeiro.' };
+  if (billingSyncRunning) return { updated: 0, activated: 0, skipped: true, details: [],
+    message: 'Já existe uma verificação em andamento; aguarde alguns segundos.' };
+  const nowMs = Date.now();
+  if (!force && !onlyWorkspaceId && nowMs - billingSyncLastAt < 2 * 60 * 1000) {
+    return { updated: 0, activated: 0, skipped: true, details: [] };
+  }
+  const pending = (db.subscriptions || []).filter((sub) => {
+    if (!sub) return false;
+    if (onlyWorkspaceId) return sub.workspaceId === onlyWorkspaceId;
+    if (sub.status === 'cancelled') return false;
+    const ws = db.workspaces.find((w) => w.id === sub.workspaceId);
+    return sub.status !== 'active' || !ws || !ws.active || ws.pendingPayment;
+  }).slice(0, 50);
   billingSyncRunning = true;
   billingSyncLastAt = nowMs;
-  let updated = 0; let activated = 0;
+  let updated = 0; let activated = 0; const details = [];
   try {
     for (const sub of pending) {
       const ws = db.workspaces.find((w) => w.id === sub.workspaceId);
       if (!ws) continue;
-      const wasActive = sub.status === 'active' && ws.active;
-      try {
-        if (sub.checkoutPaidAt && sub.status !== 'active') {
-          activateWorkspaceBilling(ws, sub, 'checkout pago');
-        }
-        if (sub.checkoutId) {
-          const co = await asaasFetch(`/checkouts/${encodeURIComponent(sub.checkoutId)}`);
-          if (co.ok && co.data) {
-            const d = co.data;
-            const sid = d.subscription || (d.subscriptionData || {}).id ||
-              (d.subscription && d.subscription.id) || '';
-            if (sid && typeof sid === 'string') sub.subscriptionId = sid;
-            const cid = d.customer || (d.customerData || {}).id || '';
-            if (cid && typeof cid === 'string' && !sub.customerId) sub.customerId = cid;
-            if (String(d.status || '').toUpperCase() === 'PAID') {
-              sub.checkoutPaidAt = sub.checkoutPaidAt || now();
-              sub.lastPaymentStatus = 'CHECKOUT_PAID';
-              activateWorkspaceBilling(ws, sub, 'checkout pago');
-            }
-          } else {
-            console.log(`[asaas] sync checkout http=${co.status} workspace=${ws.slug}`);
-          }
-        }
-        if (!sub.subscriptionId && sub.customerId) {
-          const r = await asaasFetch(
-            `/subscriptions?customer=${encodeURIComponent(sub.customerId)}&limit=20`);
-          const list = r.ok && Array.isArray(r.data.data) ? r.data.data : [];
-          const match = list.find((x) => x.externalReference === ws.id) || list[0];
-          if (match && match.id) {
-            sub.subscriptionId = match.id;
-            if (match.customer) sub.customerId = match.customer;
-            if (match.nextDueDate) sub.nextDueDate = match.nextDueDate;
-          }
-        }
-        const payments = new Map();
-        const collect = (list) => {
-          for (const pay of list || []) if (pay && pay.id) payments.set(pay.id, pay);
-        };
-        if (sub.subscriptionId) {
-          const r = await asaasFetch(
-            `/subscriptions/${encodeURIComponent(sub.subscriptionId)}/payments`);
-          if (r.ok) collect(r.data.data);
-        }
-        if (sub.customerId) {
-          const r = await asaasFetch(
-            `/payments?customer=${encodeURIComponent(sub.customerId)}&limit=20`);
-          if (r.ok) collect(r.data.data);
-        }
-        {
-          const r = await asaasFetch(
-            `/payments?externalReference=${encodeURIComponent(ws.id)}&limit=20`);
-          if (r.ok) collect(r.data.data);
-        }
-        for (const payment of payments.values()) {
-          if (payment.subscription && sub.subscriptionId &&
-              payment.subscription !== sub.subscriptionId &&
-              payment.externalReference !== ws.id) continue;
-          if (payment.subscription && !sub.subscriptionId) {
-            sub.subscriptionId = payment.subscription;
-          }
-          if (payment.customer && !sub.customerId) sub.customerId = payment.customer;
-          upsertPaymentRecord(ws.id, payment, 'SYNC');
-          applyPaymentStatus(ws, payment, '');
-          updated += 1;
-        }
-        if (sub.checkoutPaidAt && sub.status !== 'active') {
-          activateWorkspaceBilling(ws, sub, 'checkout pago');
-        }
-        sub.updatedAt = now();
-        if (!wasActive && sub.status === 'active' && ws.active) activated += 1;
-      } catch (err) {
-        console.error(`[asaas] sync workspace=${ws.slug}:`, err.message);
-      }
+      const r = await syncOneSubscription(sub, ws);
+      updated += r.updated; activated += r.activated; details.push(r);
     }
+    if (!db.settings) db.settings = {};
+    db.settings.billingSync = { at: now(), reason: reason || 'auto',
+      checked: details.length, updated, activated,
+      environment: b.environment || 'sandbox' };
     saveDb();
-    console.log(`[asaas] sync (${reason || 'auto'}) pendentes=${pending.length} faturas=${updated} ativadas=${activated}`);
+    console.log(`[asaas] sync (${reason || 'auto'}) verificadas=${details.length} faturas=${updated} ativadas=${activated}`);
   } finally {
     billingSyncRunning = false;
   }
-  return { updated, activated };
+  return { updated, activated, details };
 }
 
 /* Modelos de imagem (criativos): '' = automático = melhor disponível na API
@@ -4951,6 +5034,7 @@ async function handleApi(req, res, url) {
               IMAGE_DEFAULT_MODEL[creativeAiSettings().provider] || IMAGE_DEFAULT_MODEL.gemini,
             hasApiKey: Boolean(creativeAiSettings().apiKey), useAgentToken: Boolean(creativeAiSettings().useAgentToken) },
           baseAiPosts: Boolean(b.baseAiPosts),
+          lastSync: (db.settings && db.settings.billingSync) || null,
           workspaceAsaas: { workspaceName: workspace.name,
             environment: getIntegrations(workspace).asaas.environment || 'sandbox',
             hasApiKey: Boolean(getIntegrations(workspace).asaas.apiKey),
@@ -5040,7 +5124,27 @@ async function handleApi(req, res, url) {
     if (req.method === 'POST' && parts[3] === 'sync') {
       if (!b.apiKey) return sendJson(res, 400, { ok: false, error: 'Configure a chave do Asaas primeiro.' });
       const r = await syncBillingSubscriptions('manual', true);
-      return sendJson(res, 200, { ok: true, updated: r.updated, activated: r.activated });
+      return sendJson(res, 200, { ok: true, updated: r.updated, activated: r.activated,
+        details: r.details || [], message: r.message || '' });
+    }
+    if (req.method === 'POST' && parts[3] === 'verify') {
+      if (!b.apiKey) return sendJson(res, 400, { ok: false, error: 'Configure a chave do Asaas primeiro.' });
+      const body = await readBody(req).catch(() => ({}));
+      const targetWs = db.workspaces.find((w) => w.id === String(body.workspaceId || ''));
+      const targetSub = targetWs &&
+        (db.subscriptions || []).find((x) => x.workspaceId === targetWs.id);
+      if (!targetWs || !targetSub) {
+        return sendJson(res, 404, { ok: false, error: 'Assinatura não encontrada.' });
+      }
+      const r = await syncBillingSubscriptions('verificar-agora', true, targetWs.id);
+      const detail = (r.details || [])[0] || {};
+      const isActive = targetSub.status === 'active' && targetWs.active;
+      return sendJson(res, 200, { ok: true, activated: r.activated,
+        status: targetSub.status, workspaceActive: Boolean(targetWs.active),
+        message: isActive
+          ? 'Pagamento confirmado: "' + targetWs.name + '" está aprovado e ativo.'
+          : (detail.message || r.message || 'Ainda sem pagamento confirmado no Asaas.') +
+            (detail.error ? ' Diagnóstico: ' + detail.error : '') });
     }
     return sendJson(res, 404, { ok: false, error: 'Rota não encontrada.' });
   }
@@ -9142,7 +9246,7 @@ function money(v){return 'R$ '+Number(v||0).toLocaleString('pt-BR',{minimumFract
 function payStatusBadge(st){
   var map={PENDING:['Aguardando pagamento','off'],CONFIRMED:['Confirmado','on'],RECEIVED:['Recebido','on'],
     RECEIVED_IN_CASH:['Recebido','on'],OVERDUE:['Vencido','off'],REFUNDED:['Estornado','off'],
-    active:['Ativa','on'],pending:['Aguardando pagamento','off'],past_due:['Em atraso','off'],cancelled:['Cancelada','off']};
+    active:['Aprovado / Ativo','on'],pending:['Aguardando pagamento','warn'],past_due:['Em atraso','off'],cancelled:['Cancelada','off'],refunded:['Estornada','off']};
   var m=map[st]||[st||'—','neutral'];
   return '<span class="badge '+m[1]+'">● '+esc(m[0])+'</span>';
 }
@@ -9224,14 +9328,23 @@ async function viewBilling(el){
     +'<button class="btn ghost" onclick="syncBilling()">Sincronizar faturas</button></div></div>'
 
     +'<div class="card" style="margin-bottom:16px"><h2>Assinaturas</h2>'
+    +(b.lastSync?'<p class="muted">Última sincronização com o Asaas: '+esc(new Date(b.lastSync.at).toLocaleString('pt-BR'))
+      +' · '+esc(b.lastSync.checked)+' assinatura(s) verificada(s), '+esc(b.lastSync.activated)+' ativada(s) ('+esc(b.lastSync.environment)+').</p>'
+      :'<p class="muted">Sincronização automática ligada: pagamento confirmado ativa a conta sozinho; se algo ficar pendente, use “Verificar pagamento agora”.</p>')
     +(d.subscriptions.length?'<div style="overflow-x:auto"><table><tr><th>Cliente</th><th>Status</th><th>Valor</th><th>Próximo vencimento</th><th>Última fatura</th><th>Automações</th><th>Ações</th></tr>'
       +d.subscriptions.map(function(x){
-        return '<tr><td><strong>'+esc(x.workspaceName)+'</strong></td><td>'+payStatusBadge(x.status)+'</td>'
+        var statusBadge=(x.status==='active'&&x.workspaceActive)?payStatusBadge('active')
+          :(x.status==='active'?'<span class="badge off">● Desativado</span>':payStatusBadge(x.status));
+        var diag=x.lastSyncAt?'<div class="muted" style="font-size:12px;margin-top:4px;max-width:280px">Verificado em '
+          +esc(new Date(x.lastSyncAt).toLocaleString('pt-BR'))+': '+esc(x.lastSyncResult||'')
+          +(x.lastSyncError?'<br>Diagnóstico: '+esc(x.lastSyncError):'')+'</div>':'';
+        return '<tr><td><strong>'+esc(x.workspaceName)+'</strong></td><td>'+statusBadge+diag+'</td>'
           +'<td>'+money(x.value)+'/mês</td><td>'+esc(x.nextDueDate||'—')+'</td>'
           +'<td>'+payStatusBadge(x.lastPaymentStatus)+'</td>'
           +'<td>'+(x.billingBlock?'<span class="badge off">⏸ Pausadas</span>'
             :(x.manualUnlockUntil&&new Date(x.manualUnlockUntil)>new Date()?'<span class="badge warn">Liberado manual</span>':'<span class="badge on">● Rodando</span>'))+'</td>'
-          +'<td style="white-space:nowrap"><button class="btn ghost small" data-id="'+x.workspaceId+'" onclick="manualUnlockClient(this.dataset.id)">Liberar 7 dias</button> '
+          +'<td style="white-space:nowrap"><button class="btn small" data-id="'+x.workspaceId+'" onclick="verifyBillingPayment(this)">Verificar pagamento agora</button> '
+          +'<button class="btn ghost small" data-id="'+x.workspaceId+'" onclick="manualUnlockClient(this.dataset.id)">Liberar 7 dias</button> '
           +(x.manualBlock?'<button class="btn ghost small" data-id="'+x.workspaceId+'" onclick="manualBlockClient(this.dataset.id,false)">Desbloquear</button>'
             :'<button class="btn danger small" data-id="'+x.workspaceId+'" onclick="manualBlockClient(this.dataset.id,true)">Bloquear</button>')
           +'</td></tr>';
@@ -9331,8 +9444,14 @@ async function copyBillingAsaas(){
 }
 async function syncBilling(){
   try{var d=await api('/api/admin/billing/sync',{method:'POST',body:'{}'});
-    toast('Sincronizado: '+d.updated+' fatura(s) conferida(s).');render()}
+    toast('Sincronizado: '+d.updated+' fatura(s) conferida(s), '+(d.activated||0)+' assinatura(s) ativada(s).');render()}
   catch(e){toast(e.message)}
+}
+async function verifyBillingPayment(btn){
+  var id=btn.dataset.id;btn.disabled=true;btn.textContent='Verificando no Asaas…';
+  try{var d=await api('/api/admin/billing/verify',{method:'POST',body:JSON.stringify({workspaceId:id})});
+    toast(d.message);render()}
+  catch(e){toast(e.message);btn.disabled=false;btn.textContent='Verificar pagamento agora'}
 }
 
 
