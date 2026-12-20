@@ -3797,6 +3797,27 @@ async function handleApi(req, res, url) {
       return sendJson(res, 400, { ok: false,
         error: 'Informe seu WhatsApp com DDD e o 9 na frente: 11 dígitos no total (ex.: 38 98877-6655).' });
     }
+    // Endereço de cobrança: o checkout do Asaas exige address (e usa
+    // addressNumber/province/postalCode). Cidade/UF ficam guardados no
+    // workspace; no customerData a cidade é código IBGE, então quem
+    // identifica a cidade para o Asaas é o CEP.
+    const addrIn = (body.address && typeof body.address === 'object') ? body.address : body;
+    const address = {
+      postalCode: String(addrIn.postalCode || addrIn.cep || '').replace(/\D/g, ''),
+      street: String(addrIn.street || addrIn.address || '').trim().slice(0, 160),
+      number: String(addrIn.number || addrIn.addressNumber || '').trim().slice(0, 20),
+      complement: String(addrIn.complement || '').trim().slice(0, 120),
+      province: String(addrIn.province || addrIn.neighborhood || addrIn.bairro || '').trim().slice(0, 120),
+      city: String(addrIn.city || addrIn.cidade || '').trim().slice(0, 120),
+      state: String(addrIn.state || addrIn.uf || '').trim().toUpperCase().slice(0, 2),
+    };
+    const UFS = ['AC','AL','AP','AM','BA','CE','DF','ES','GO','MA','MT','MS','MG','PA','PB','PR','PE','PI','RJ','RN','RS','RO','RR','SC','SP','SE','TO'];
+    if (address.postalCode.length !== 8) return sendJson(res, 400, { ok: false, error: 'Informe o CEP com 8 dígitos (ex.: 30110-010).' });
+    if (address.street.length < 3) return sendJson(res, 400, { ok: false, error: 'Informe o endereço (rua/avenida) para a cobrança.' });
+    if (!address.number) return sendJson(res, 400, { ok: false, error: 'Informe o número do endereço (ou S/N).' });
+    if (address.province.length < 2) return sendJson(res, 400, { ok: false, error: 'Informe o bairro.' });
+    if (address.city.length < 2) return sendJson(res, 400, { ok: false, error: 'Informe a cidade.' });
+    if (!UFS.includes(address.state)) return sendJson(res, 400, { ok: false, error: 'Selecione a UF do endereço.' });
     let slug = slugify(company);
     if (db.workspaces.some((w) => w.slug === slug)) slug = slug + '-' + crypto.randomBytes(2).toString('hex');
     ensureStateShape();
@@ -3806,7 +3827,7 @@ async function handleApi(req, res, url) {
       ip: clientIp(req), userAgent: summarizeUserAgent(req.headers['user-agent']) };
     const ws = { id: uid('ws'), name: company, slug, active: false, pendingPayment: true,
       isAdminWorkspace: false, createdAt: now(), instagram: emptyInstagram(),
-      integrations: emptyIntegrations(), contactPhone: phone, consent: { ...consent, acceptedBy: valid.email } };
+      integrations: emptyIntegrations(), contactPhone: phone, address, consent: { ...consent, acceptedBy: valid.email } };
     const { salt, passwordHash } = hashPassword(valid.password);
     const clientUser = { id: uid('user'), workspaceId: ws.id, role: 'client', name: valid.name,
       email: valid.email, salt, passwordHash, active: true, mustChangePassword: false,
@@ -3814,6 +3835,9 @@ async function handleApi(req, res, url) {
     try {
       const cust = await asaasFetch('/customers', { method: 'POST', body: {
         name: company, email: valid.email, cpfCnpj, phone, mobilePhone: phone,
+        address: address.street, addressNumber: address.number,
+        complement: address.complement || undefined, province: address.province,
+        postalCode: address.postalCode,
         externalReference: ws.id, notificationDisabled: false } });
       if (!cust.ok) return sendJson(res, 422, { ok: false, error: 'O Asaas recusou o cadastro para cobrança: ' + asaasError(cust.data, cust.status) });
       const due = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
@@ -3848,7 +3872,10 @@ async function handleApi(req, res, url) {
             ' erro=' + asaasError(co.data, co.status));
           co = await asaasFetch('/checkouts', { method: 'POST',
             body: { ...checkoutBody, customerData: { name: company,
-              cpfCnpj, email: valid.email, phone, phoneNumber: phone } } });
+              cpfCnpj, email: valid.email, phone, phoneNumber: phone,
+              address: address.street, addressNumber: address.number,
+              complement: address.complement || undefined,
+              province: address.province, postalCode: address.postalCode } } });
         }
         if (!co.ok || !(co.data.link || co.data.url)) {
           console.error('[asaas] checkout recusado http=' + co.status +
@@ -10075,7 +10102,12 @@ h1{font-size:23px;margin:0 0 8px}p{color:#5b6b7d;line-height:1.6}
 label{display:block;font-weight:700;font-size:13px;margin:14px 0 6px}
 input{width:100%;padding:12px;border:1px solid #cfd9e4;border-radius:10px;font-size:15px}
 button{width:100%;margin-top:20px;padding:13px;border:0;border-radius:10px;background:#0e7490;color:#fff;font-weight:800;font-size:15px;cursor:pointer}
-#msg{margin-top:14px;font-size:14px;line-height:1.6}</style></head><body>
+#msg{margin-top:14px;font-size:14px;line-height:1.6}
+select{width:100%;padding:12px;border:1px solid #cfd9e4;border-radius:10px;font-size:15px;background:#fff}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.row3{display:grid;grid-template-columns:2fr 1fr;gap:12px}
+@media(max-width:520px){.row,.row3{grid-template-columns:1fr}}
+</style></head><body>
 <div class="card"><h1>Criar sua conta</h1>
 <p>Automatize o Instagram da sua empresa: atendimento, leads e postagens programadas. Assinatura mensal, cancele quando quiser.</p>
 <label>Nome da empresa</label><input id="company" placeholder="Ex.: Clínica Sorriso">
@@ -10083,6 +10115,13 @@ button{width:100%;margin-top:20px;padding:13px;border:0;border-radius:10px;backg
 <label>E-mail</label><input id="email" type="email" placeholder="voce@empresa.com.br">
 <label>WhatsApp (com DDD)</label><input id="phone" type="tel" inputmode="tel" autocomplete="tel" placeholder="Ex.: (38) 98877-6655" maxlength="15">
 <label>CPF ou CNPJ (para a cobrança)</label><input id="cpfCnpj" placeholder="Somente números">
+<div class="row"><div><label>CEP</label><input id="postalCode" inputmode="numeric" autocomplete="postal-code" placeholder="Ex.: 30110-010" maxlength="9"></div>
+<div><label>Bairro</label><input id="province" autocomplete="address-line3" placeholder="Bairro"></div></div>
+<label>Endereço</label><input id="street" autocomplete="street-address" placeholder="Rua/avenida">
+<div class="row3"><div><label>Complemento (opcional)</label><input id="complement" placeholder="Sala, bloco..."></div>
+<div><label>Número</label><input id="addressNumber" placeholder="Ex.: 123"></div></div>
+<div class="row3"><div><label>Cidade</label><input id="city" autocomplete="address-level2" placeholder="Cidade"></div>
+<div><label>UF</label><select id="state"><option value="">Selecione</option><option value="AC">AC</option><option value="AL">AL</option><option value="AP">AP</option><option value="AM">AM</option><option value="BA">BA</option><option value="CE">CE</option><option value="DF">DF</option><option value="ES">ES</option><option value="GO">GO</option><option value="MA">MA</option><option value="MT">MT</option><option value="MS">MS</option><option value="MG">MG</option><option value="PA">PA</option><option value="PB">PB</option><option value="PR">PR</option><option value="PE">PE</option><option value="PI">PI</option><option value="RJ">RJ</option><option value="RN">RN</option><option value="RS">RS</option><option value="RO">RO</option><option value="RR">RR</option><option value="SC">SC</option><option value="SP">SP</option><option value="SE">SE</option><option value="TO">TO</option></select></div></div>
 <label>Senha</label><input id="password" type="password" placeholder="Mínimo 10 caracteres, com letra e número">
 <label>Plano</label><select id="planId" style="width:100%;padding:12px;border:1px solid #cfd9e4;border-radius:10px;font-size:15px;background:#fff"></select>
 <label>Forma de pagamento da assinatura</label><select id="paymentMethod" style="width:100%;padding:12px;border:1px solid #cfd9e4;border-radius:10px;font-size:15px;background:#fff">
@@ -10117,16 +10156,33 @@ function formatPhone(v){var d=phoneDigits(v);if(!d)return '';
 document.getElementById('phone').addEventListener('input',function(e){
   e.target.value=formatPhone(e.target.value);
 });
+document.getElementById('postalCode').addEventListener('input',function(e){
+  var d=e.target.value.replace(/\D/g,'').slice(0,8);
+  e.target.value=d.length>5?d.slice(0,5)+'-'+d.slice(5):d;
+});
 async function signup(){
   var msg=document.getElementById('msg');
   var phoneNum=phoneDigits(document.getElementById('phone').value);
   if(!/^[1-9][0-9](9[0-9]{8}|[0-9]{8})$/.test(phoneNum)){
     msg.textContent='Informe seu WhatsApp com DDD e o 9 na frente: 11 dígitos no total (ex.: 38 98877-6655).';return}
+  var cep=document.getElementById('postalCode').value.replace(/\D/g,'');
+  if(cep.length!==8){msg.textContent='Informe o CEP com 8 dígitos (ex.: 30110-010).';return}
+  if(document.getElementById('street').value.trim().length<3){msg.textContent='Informe o endereço (rua/avenida) para a cobrança.';return}
+  if(!document.getElementById('addressNumber').value.trim()){msg.textContent='Informe o número do endereço (ou S/N).';return}
+  if(document.getElementById('province').value.trim().length<2){msg.textContent='Informe o bairro.';return}
+  if(document.getElementById('city').value.trim().length<2){msg.textContent='Informe a cidade.';return}
+  if(!document.getElementById('state').value){msg.textContent='Selecione a UF do endereço.';return}
   if(!document.getElementById('acceptTerms').checked){
     msg.textContent='Para criar a conta, aceite os Termos de Uso e a Política de Privacidade.';return}
   msg.textContent='Criando sua conta...';
   var body={company:document.getElementById('company').value,name:document.getElementById('name').value,
     email:document.getElementById('email').value,phone:phoneNum,cpfCnpj:document.getElementById('cpfCnpj').value,
+    address:{postalCode:cep,street:document.getElementById('street').value.trim(),
+      number:document.getElementById('addressNumber').value.trim(),
+      complement:document.getElementById('complement').value.trim(),
+      province:document.getElementById('province').value.trim(),
+      city:document.getElementById('city').value.trim(),
+      state:document.getElementById('state').value},
     password:document.getElementById('password').value,
     acceptTerms:true,
     planId:document.getElementById('planId').value,
