@@ -19,6 +19,8 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { URL } = require('url');
+const { AsyncLocalStorage } = require('async_hooks');
+const auditContext = new AsyncLocalStorage();
 
 /* ================================================================== */
 /* 1. Configuração e utilidades                                        */
@@ -255,7 +257,9 @@ function seedDb() {
     audit: [],
     sessions: [],
     accessLog: [],
-    settings: { security: { requireAdmin2fa: false } },
+    settings: { security: { requireAdmin2fa: false, requireClient2fa: false,
+      auditRetention: 5000, backupRetentionDays: 14 },
+      privacy: { dpoEmail: '', legalName: '', cnpj: '' } },
   };
 }
 
@@ -272,7 +276,7 @@ async function pgPersist() {
     await pgPool.query(
       'INSERT INTO techne_state (id, data, updated_at) VALUES (1, $1::jsonb, now()) ' +
       'ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()',
-      [JSON.stringify(db)]);
+      [JSON.stringify(stateForStorage())]);
   } catch (err) {
     console.error('[postgres] falha ao salvar:', err.message);
   } finally {
@@ -295,7 +299,7 @@ async function initPostgres() {
       'id int PRIMARY KEY, data jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT now())');
     const { rows } = await pgPool.query('SELECT data FROM techne_state WHERE id = 1');
     if (rows.length && rows[0].data && rows[0].data.version === 2) {
-      db = rows[0].data;
+      db = decryptStateInPlace(rows[0].data);
       if (!Array.isArray(db.schedules)) db.schedules = [];
       if (!Array.isArray(db.media)) db.media = [];
       if (!db.settings || typeof db.settings !== 'object') db.settings = {};
@@ -331,7 +335,7 @@ function loadDb() {
   let parsed = null;
   try { parsed = JSON.parse(fs.readFileSync(DB_FILE, 'utf8')); } catch { /* primeira execução */ }
   if (parsed && parsed.version === 2 && Array.isArray(parsed.workspaces)) {
-    db = parsed;
+    db = decryptStateInPlace(parsed);
   } else if (parsed && Array.isArray(parsed.campaigns)) {
     // Migração do MVP single-tenant: tudo vira o workspace da Techne.
     db = seedDb();
@@ -367,7 +371,7 @@ function saveDb() {
   schedulePgSave();
   fs.mkdirSync(DATA_DIR, { recursive: true });
   const tmp = DB_FILE + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(db, null, 2), { mode: 0o600 });
+  fs.writeFileSync(tmp, JSON.stringify(stateForStorage(), null, 2), { mode: 0o600 });
   fs.renameSync(tmp, DB_FILE);
 }
 
@@ -376,6 +380,69 @@ function saveDb() {
 /* 2.5 Estado, backup, segurança (2FA/sessões) e bloqueio inadimplente */
 /* ================================================================== */
 
+
+/* ----- Criptografia em repouso dos segredos guardados no estado -----
+ * Em memória o estado segue em texto claro (código atual não muda); ao
+ * persistir (Postgres, arquivo JSON e backup) os campos secretos vão
+ * cifrados com AES-256-GCM. Na leitura, valores cifrados são abertos e
+ * valores antigos em texto claro são aceitos e cifrados na próxima
+ * gravação (migração transparente). Chave: ENCRYPTION_KEY ou
+ * SESSION_SECRET do servidor — precisa ser estável; sem nenhuma das
+ * duas, NÃO cifra (para não trancar os segredos com chave derivada
+ * mutável) e o painel admin avisa. Se a chave mudar, o valor cifrado é
+ * preservado como está (não é apagado) até a chave certa voltar. */
+const SECRET_KEYS = new Set(['accessToken', 'apiKey', 'apiToken', 'webhookToken',
+  'googleClientSecret', 'calendlyToken', 'token', 'pass', 'secret', 'pendingSecret']);
+function encryptionKey() {
+  const material = (process.env.ENCRYPTION_KEY || '').trim() || SESSION_SECRET;
+  if (!material) return null;
+  return crypto.createHash('sha256').update('techne-automacoes:v1:' + material).digest();
+}
+function encryptionStatus() { return encryptionKey() ? 'ativa' : 'sem-chave'; }
+function encryptSecretValue(value) {
+  const key = encryptionKey();
+  if (!key || !value || String(value).startsWith('enc:v1:')) return value;
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(String(value), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return 'enc:v1:' + iv.toString('base64url') + ':' + tag.toString('base64url') +
+    ':' + encrypted.toString('base64url');
+}
+function decryptSecretValue(value) {
+  if (!value || !String(value).startsWith('enc:v1:')) return value;
+  const key = encryptionKey();
+  if (!key) return value;
+  try {
+    const [, , ivB64, tagB64, dataB64] = String(value).split(':');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivB64, 'base64url'));
+    decipher.setAuthTag(Buffer.from(tagB64, 'base64url'));
+    return Buffer.concat([decipher.update(Buffer.from(dataB64, 'base64url')), decipher.final()]).toString('utf8');
+  } catch {
+    console.error('[criptografia] segredo não abriu com a chave atual (ENCRYPTION_KEY/SESSION_SECRET mudou?). Valor preservado cifrado.');
+    return value;
+  }
+}
+function transformSecrets(node, fn) {
+  if (!node || typeof node !== 'object') return;
+  if (Array.isArray(node)) { for (const item of node) transformSecrets(item, fn); return; }
+  for (const [key, value] of Object.entries(node)) {
+    if (typeof value === 'string' && value && SECRET_KEYS.has(key)) node[key] = fn(value);
+    else if (value && typeof value === 'object') transformSecrets(value, fn);
+  }
+}
+/* Cópia do estado pronta para persistir (segredos cifrados). */
+function stateForStorage() {
+  const copy = JSON.parse(JSON.stringify(db));
+  transformSecrets(copy, encryptSecretValue);
+  return copy;
+}
+/* Abre os segredos de um estado recém-lido (Postgres/JSON/backup). */
+function decryptStateInPlace(state) {
+  if (state && typeof state === 'object') transformSecrets(state, decryptSecretValue);
+  return state;
+}
+
 function ensureStateShape() {
   if (!db || typeof db !== 'object') return;
   if (!Array.isArray(db.sessions)) db.sessions = [];
@@ -383,7 +450,18 @@ function ensureStateShape() {
   if (!Array.isArray(db.subscriptions)) db.subscriptions = [];
   if (!db.settings || typeof db.settings !== 'object') db.settings = {};
   if (!db.settings.security || typeof db.settings.security !== 'object') db.settings.security = {};
-  if (typeof db.settings.security.requireAdmin2fa !== 'boolean') db.settings.security.requireAdmin2fa = false;
+  const sec = db.settings.security;
+  if (typeof sec.requireAdmin2fa !== 'boolean') sec.requireAdmin2fa = false;
+  if (typeof sec.requireClient2fa !== 'boolean') sec.requireClient2fa = false;
+  if (!Number.isFinite(sec.auditRetention)) sec.auditRetention = 5000;
+  if (!Number.isFinite(sec.backupRetentionDays)) sec.backupRetentionDays = 14;
+  if (!db.settings.privacy || typeof db.settings.privacy !== 'object') db.settings.privacy = {};
+  for (const k of ['dpoEmail', 'legalName', 'cnpj']) {
+    if (typeof db.settings.privacy[k] !== 'string') db.settings.privacy[k] = '';
+  }
+  for (const u of db.users || []) {
+    if (u.role === 'client' && !['owner', 'attendant', 'viewer'].includes(u.clientRole)) u.clientRole = 'owner';
+  }
 }
 function databaseKind() { return pgPool ? 'postgres' : 'json'; }
 
@@ -402,7 +480,9 @@ function listBackups() {
   } catch { return []; }
 }
 function pruneBackups() {
-  const cutoff = Date.now() - BACKUP_RETENTION_MS;
+  const days = db && db.settings && db.settings.security &&
+    Number(db.settings.security.backupRetentionDays);
+  const cutoff = Date.now() - (Number.isFinite(days) && days >= 1 ? days : 14) * 24 * 3600 * 1000;
   for (const b of listBackups()) {
     if (b.mtime < cutoff) { try { fs.unlinkSync(path.join(BACKUP_DIR, b.name)); } catch { /* ignora */ } }
   }
@@ -415,7 +495,7 @@ function createBackup(reason) {
   let name = `techne-backup-${stamp}${suffix}.json`;
   let i = 1;
   while (fs.existsSync(path.join(BACKUP_DIR, name))) { name = `techne-backup-${stamp}${suffix}-${i}.json`; i += 1; }
-  const content = JSON.stringify(db, null, 2);
+  const content = JSON.stringify(stateForStorage(), null, 2);
   fs.writeFileSync(path.join(BACKUP_DIR, name), content, { mode: 0o600 });
   pruneBackups();
   const st = fs.statSync(path.join(BACKUP_DIR, name));
@@ -437,7 +517,7 @@ function validateBackupData(parsed) {
 async function restoreBackupData(parsed, actor) {
   if (!validateBackupData(parsed)) throw new Error('Arquivo de backup inválido (não parece um backup da Techne Automações).');
   createBackup('pre-restauracao'); // rede de segurança antes de trocar o estado
-  db = parsed;
+  db = decryptStateInPlace(parsed);
   ensureStateShape();
   if (!Array.isArray(db.schedules)) db.schedules = [];
   if (!Array.isArray(db.media)) db.media = [];
@@ -475,7 +555,7 @@ function recordAccess(req, { email, userId, ok, reason }) {
     userId: userId || null, ok: Boolean(ok), reason: String(reason || '').slice(0, 80),
     ip: req ? clientIp(req) : '', userAgent: req ? summarizeUserAgent(req.headers['user-agent']) : '',
   });
-  db.accessLog = db.accessLog.slice(0, 500);
+  db.accessLog = db.accessLog.slice(0, 2000);
 }
 
 /* ----- Sessões registradas e revogáveis ----- */
@@ -563,8 +643,14 @@ function verifySecondFactor(user, code) {
 }
 function mustSetup2fa(user) {
   ensureStateShape();
-  return Boolean(user && user.role === 'admin' &&
-    db.settings.security.requireAdmin2fa && !(user.totp && user.totp.enabled));
+  if (!user || (user.totp && user.totp.enabled)) return false;
+  if (user.role === 'admin') return Boolean(db.settings.security.requireAdmin2fa);
+  return Boolean(db.settings.security.requireClient2fa &&
+    (user.clientRole || 'owner') === 'owner');
+}
+function clientRoleOf(user) {
+  if (!user || user.role === 'admin') return 'admin';
+  return ['owner', 'attendant', 'viewer'].includes(user.clientRole) ? user.clientRole : 'owner';
 }
 
 /* ----- Bloqueio por inadimplência / manual ----- */
@@ -717,14 +803,19 @@ function ensureAdminUser() {
 /* ================================================================== */
 
 function audit(user, action, detail, workspaceId) {
+  const ctx = auditContext.getStore() || {};
   db.audit.unshift({
     id: uid('audit'), at: now(),
     userId: user ? user.id : null,
     userEmail: user ? user.email : 'sistema',
     workspaceId: workspaceId || (user ? user.workspaceId : null),
     action, detail: String(detail || '').slice(0, 300),
+    ip: ctx.ip || '', userAgent: ctx.userAgent || '',
   });
-  db.audit = db.audit.slice(0, 500);
+  const retention = db.settings && db.settings.security &&
+    Number(db.settings.security.auditRetention);
+  db.audit = db.audit.slice(0, Number.isFinite(retention)
+    ? Math.min(20000, Math.max(500, retention)) : 5000);
 }
 
 /* Alertas em tempo real: eventos por workspace para o sino/cartões do painel. */
@@ -780,6 +871,7 @@ function publicWorkspace(ws) {
 function publicUser(user) {
   return {
     id: user.id, name: user.name, email: user.email, role: user.role,
+    clientRole: user.role === 'admin' ? 'admin' : clientRoleOf(user),
     workspaceId: user.workspaceId, active: user.active !== false,
     mustChangePassword: Boolean(user.mustChangePassword),
     totpEnabled: Boolean(user.totp && user.totp.enabled),
@@ -3383,6 +3475,33 @@ async function handleApi(req, res, url) {
   const workspace = resolveWorkspace(req, url, user);
   if (!workspace) return sendJson(res, 404, { ok: false, error: 'Workspace não encontrado.' });
   ensureStateShape();
+  if (user.role !== 'admin') {
+    const role = clientRoleOf(user);
+    const ownAccount = ['me', 'security', 'change-password'].includes(resource);
+    if (role === 'viewer' && !ownAccount && req.method !== 'GET') {
+      return sendJson(res, 403, { ok: false,
+        error: 'Seu acesso é somente leitura. Fale com o dono da conta para fazer alterações.' });
+    }
+    if (role === 'attendant' && !ownAccount) {
+      const allowed = {
+        dashboard: ['GET'], campaigns: ['GET'], conversations: ['GET', 'PUT', 'POST'],
+        leads: ['GET', 'PUT'], contacts: ['GET'], events: ['GET', 'POST'],
+        simulator: ['POST'], integrations: ['GET'], settings: ['GET'],
+        schedules: ['GET'], instagram: ['GET'],
+      };
+      if (!allowed[resource] || !allowed[resource].includes(req.method) ||
+          (resource === 'leads' && req.method === 'PUT' && !parts[2])) {
+        return sendJson(res, 403, { ok: false,
+          error: 'Seu acesso de atendente é para caixa de entrada e leads. Financeiro, disparos e configurações ficam com o dono da conta.' });
+      }
+    }
+    if (role !== 'owner' && resource === 'subscription' && req.method !== 'GET') {
+      return sendJson(res, 403, { ok: false, error: 'Assinatura só pode ser alterada pelo dono da conta.' });
+    }
+    if (role === 'attendant' && resource === 'subscription') {
+      return sendJson(res, 403, { ok: false, error: 'Financeiro fica com o dono da conta.' });
+    }
+  }
   if (mustSetup2fa(user) && !['me', 'security', 'change-password'].includes(resource)) {
     return sendJson(res, 403, { ok: false, mustSetup2fa: true,
       error: 'Ative a verificação em duas etapas em Minha conta para continuar (exigência de segurança do admin).' });
@@ -3483,9 +3602,31 @@ async function handleApi(req, res, url) {
   if (resource === 'admin' && (parts[2] === 'system' || parts[2] === 'backup')) {
     if (user.role !== 'admin') return sendJson(res, 403, { ok: false, error: 'Apenas o super admin.' });
     if (parts[2] === 'system' && req.method === 'GET') {
-      return sendJson(res, 200, { database: databaseKind(),
+      return sendJson(res, 200, { database: databaseKind(), encryption: encryptionStatus(),
         backups: listBackups().map(({ name, size, at }) => ({ name, size, at })),
-        accessLog: db.accessLog.slice(0, 100) });
+        accessLog: db.accessLog.slice(0, 100),
+        security: { ...db.settings.security }, privacy: { ...db.settings.privacy } });
+    }
+    if (parts[2] === 'system' && parts[3] === 'settings' && req.method === 'POST') {
+      const body = await readBody(req);
+      const sec = db.settings.security;
+      if (body.auditRetention != null) {
+        sec.auditRetention = Math.min(20000, Math.max(500, Number(body.auditRetention) || 5000));
+      }
+      if (body.backupRetentionDays != null) {
+        sec.backupRetentionDays = Math.min(365, Math.max(1, Number(body.backupRetentionDays) || 14));
+      }
+      if (typeof body.requireClient2fa === 'boolean') sec.requireClient2fa = body.requireClient2fa;
+      if (body.dpoEmail != null) {
+        const email = cleanEmail(body.dpoEmail);
+        if (email && !isEmail(email)) return sendJson(res, 400, { ok: false, error: 'E-mail do encarregado inválido.' });
+        db.settings.privacy.dpoEmail = email;
+      }
+      if (body.legalName != null) db.settings.privacy.legalName = String(body.legalName).trim().slice(0, 160);
+      if (body.cnpj != null) db.settings.privacy.cnpj = String(body.cnpj).replace(/[^\d./-]/g, '').slice(0, 24);
+      audit(user, 'system.settings_updated', 'Configurações de segurança/privacidade atualizadas pelo admin.');
+      saveDb();
+      return sendJson(res, 200, { ok: true, security: { ...sec }, privacy: { ...db.settings.privacy } });
     }
     if (parts[2] === 'backup' && parts[3] === 'download' && req.method === 'GET') {
       const backup = createBackup('manual');
@@ -4110,6 +4251,7 @@ async function handleApi(req, res, url) {
       workspace: publicWorkspace(workspace),
       workspaces: user.role === 'admin' ? db.workspaces.map(publicWorkspace) : undefined,
       database: user.role === 'admin' ? databaseKind() : undefined,
+      encryption: user.role === 'admin' ? encryptionStatus() : undefined,
       billingBlock: user.role === 'admin' ? null : workspaceBlockInfo(workspace),
       mustSetup2fa: mustSetup2fa(user),
     });
@@ -4201,11 +4343,15 @@ async function handleApi(req, res, url) {
         return sendJson(res, 200, { client: publicWorkspace(ws) });
       }
       if (req.method === 'POST' && parts[4] === 'users') {
-        const valid = validateNewUser(await readBody(req));
+        const rawBody = await readBody(req);
+        req._parsedBodyRole = rawBody.clientRole;
+        const valid = validateNewUser(rawBody);
         if (valid.error) return sendJson(res, 400, { ok: false, error: valid.error });
         const { salt, passwordHash } = hashPassword(valid.password);
+        const bodyRole = req._parsedBodyRole;
         const newUser = {
           id: uid('user'), workspaceId: ws.id, role: ws.isAdminWorkspace ? 'admin' : 'client',
+          clientRole: ['owner', 'attendant', 'viewer'].includes(bodyRole) ? bodyRole : 'owner',
           name: valid.name, email: valid.email, salt, passwordHash, active: true,
           mustChangePassword: true, createdAt: now(), lastLoginAt: null,
         };
@@ -4215,10 +4361,58 @@ async function handleApi(req, res, url) {
         return sendJson(res, 201, { user: publicUser(newUser) });
       }
     }
-    if (parts[2] === 'audit' && req.method === 'GET') {
+    if (parts[2] === 'users' && parts[3] && req.method === 'PATCH') {
+      const target = db.users.find((u) => u.id === parts[3]);
+      if (!target) return sendJson(res, 404, { ok: false, error: 'Usuário não encontrado.' });
+      const body = await readBody(req);
+      if (body.clientRole != null) {
+        if (target.role === 'admin') return sendJson(res, 400, { ok: false, error: 'Super admin não tem papel de cliente.' });
+        if (!['owner', 'attendant', 'viewer'].includes(body.clientRole)) {
+          return sendJson(res, 400, { ok: false, error: 'Papel inválido (owner, attendant ou viewer).' });
+        }
+        target.clientRole = body.clientRole;
+        audit(user, 'admin.user_role', `Papel de ${target.email} alterado para ${body.clientRole}.`, target.workspaceId);
+      }
+      if (typeof body.active === 'boolean' && target.id !== user.id) {
+        target.active = body.active;
+        if (!body.active) {
+          for (const rec of db.sessions || []) {
+            if (rec.userId === target.id && !rec.revokedAt) rec.revokedAt = now();
+          }
+        }
+        audit(user, body.active ? 'admin.user_activated' : 'admin.user_deactivated',
+          `Usuário ${target.email} ${body.active ? 'ativado' : 'desativado'}.`, target.workspaceId);
+      }
+      saveDb();
+      return sendJson(res, 200, { user: publicUser(target) });
+    }
+    if (parts[2] === 'audit' && parts[3] === 'export' && req.method === 'GET') {
       ensureStateShape();
-      return sendJson(res, 200, { audit: db.audit.slice(0, 200),
-        accessLog: db.accessLog.slice(0, 100), database: databaseKind() });
+      const format = url.searchParams.get('format') === 'json' ? 'json' : 'csv';
+      audit(user, 'admin.audit_exported', `Auditoria exportada (${format}) pelo administrador.`);
+      saveDb();
+      const stamp = new Date().toISOString().slice(0, 10);
+      if (format === 'json') {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8',
+          'Content-Disposition': `attachment; filename="techne-auditoria-${stamp}.json"`,
+          'X-Content-Type-Options': 'nosniff' });
+        return res.end(JSON.stringify({ exportedAt: now(), audit: db.audit, accessLog: db.accessLog }, null, 2));
+      }
+      const csvCell = (v) => '"' + String(v == null ? '' : v).replace(/"/g, '""') + '"';
+      const rows = [['tipo', 'quando', 'quem', 'acao_ou_resultado', 'detalhe', 'ip', 'dispositivo', 'workspaceId']];
+      for (const a of db.audit) rows.push(['evento', a.at, a.userEmail, a.action, a.detail, a.ip || '', a.userAgent || '', a.workspaceId || '']);
+      for (const a of db.accessLog) rows.push(['acesso', a.at, a.email, a.ok ? 'login_ok' : 'login_recusado', a.reason || '', a.ip || '', a.userAgent || '', '']);
+      res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Disposition': `attachment; filename="techne-auditoria-${stamp}.csv"`,
+        'X-Content-Type-Options': 'nosniff' });
+      return res.end('\uFEFF' + rows.map((r) => r.map(csvCell).join(';')).join('\r\n'));
+    }
+    if (parts[2] === 'audit' && req.method === 'GET' && !parts[3]) {
+      ensureStateShape();
+      return sendJson(res, 200, { audit: db.audit.slice(0, 200), auditTotal: db.audit.length,
+        auditRetention: db.settings.security.auditRetention,
+        accessLog: db.accessLog.slice(0, 100), database: databaseKind(),
+        encryption: encryptionStatus() });
     }
     return sendJson(res, 404, { ok: false, error: 'Rota não encontrada.' });
   }
@@ -4506,7 +4700,6 @@ async function handleApi(req, res, url) {
         webhookPath: '/webhook/instagram',
         webhookFields: WEBHOOK_FIELDS,
         verifyTokenConfigured: Boolean(META_VERIFY_TOKEN),
-        verifyToken: user.role === 'admin' ? (META_VERIFY_TOKEN || null) : undefined,
       });
     }
     if (req.method === 'POST' && parts[2] === 'manual') {
@@ -4677,7 +4870,10 @@ async function handleApi(req, res, url) {
     const isAdminUser = user.role === 'admin';
     if (req.method === 'GET' && !parts[2]) {
       const pub = publicIntegrations(workspace);
-      return sendJson(res, 200, { integrations: isAdminUser ? pub : { asaas: pub.asaas, quickReplies: pub.quickReplies } });
+      const limited = clientRoleOf(user) === 'owner'
+        ? { asaas: pub.asaas, quickReplies: pub.quickReplies }
+        : { quickReplies: pub.quickReplies };
+      return sendJson(res, 200, { integrations: isAdminUser ? pub : limited });
     }
     if (!isAdminUser && !(req.method === 'PUT' && !parts[2]) &&
         !(req.method === 'POST' && parts[2] === 'asaas' && parts[3] === 'test')) {
@@ -6005,8 +6201,12 @@ async function enableBrowserNotifications(){
 }
 function renderChrome(){
   var isAdmin=state.me.user.role==='admin';
+  var clientRole=state.me.user.clientRole||'owner';
+  var roleSections={attendant:['dashboard','inbox','leads','simulator','settings'],
+    viewer:['dashboard','campaigns','inbox','leads','schedules','subscription','settings']};
   document.getElementById('nav').innerHTML=SECTIONS
     .filter(function(s){return !s[3]||isAdmin})
+    .filter(function(s){return isAdmin||!roleSections[clientRole]||roleSections[clientRole].indexOf(s[0])>=0})
     .map(function(s){
       return '<button class="nav-item '+(state.section===s[0]?'active':'')+'" onclick="go(\\''+s[0]+'\\')">'
         +'<span class="ico">'+s[2]+'</span>'+s[1]+'</button>';
@@ -6689,9 +6889,7 @@ async function viewInstagram(el){
     +(s.meta?'<p class="muted" style="line-height:1.6">App Meta: <code>'+esc(s.meta.appId||'não configurado')+'</code> · Configuração de login: <code>'+esc(s.meta.configId||'não configurada')+'</code><br>Redirect URI: <code>'+esc(s.meta.redirectUri||'não configurada')+'</code></p>':'')
     +((s.metaMissingVars&&s.metaMissingVars.length)?'<p class="muted">Variáveis faltando no servidor: <span class="warn">'+esc(s.metaMissingVars.join(', '))+'</span></p>':'')
     +'<label>URL do webhook</label><p><code>'+esc(webhookUrl)+'</code></p>'
-    +(s.verifyToken
-      ? '<label>Verify token</label><p><code>'+esc(s.verifyToken)+'</code></p>'
-      : '<p class="muted">Verify token: '+(s.verifyTokenConfigured?'configurado no servidor.':'<span class="warn">META_VERIFY_TOKEN não definido no servidor.</span>')+'</p>')
+    +'<p class="muted">Verify token: '+(s.verifyTokenConfigured?'configurado no servidor (valor não exibido por segurança).':'<span class="warn">META_VERIFY_TOKEN não definido no servidor.</span>')+'</p>'
     +'<p class="muted" style="line-height:1.6">Login unificado da Meta com a configuração personalizada do app. Permissões: <code>instagram_basic</code>, <code>instagram_manage_messages</code> e <code>instagram_manage_comments</code>.</p>'
     +'</div></div>':'');
 }
@@ -8096,8 +8294,24 @@ async function viewClients(el){
           : 'Instagram não conectado')
         +' · '+c.counters.campaignsActive+'/'+c.counters.campaigns+' campanhas ativas'
         +' · '+c.counters.leads+' leads · '+c.counters.conversations+' conversas</p>'
-        +'<p class="muted" style="margin:6px 0 0">'+c.users.map(function(u){
-            return esc(u.name)+' &lt;'+esc(u.email)+'&gt;'+(u.mustChangePassword?' (senha temporária)':'')}).join('<br>')+'</p>'
+        +'<div style="margin:8px 0 0">'+c.users.map(function(u){
+            var roleLabel={owner:'Dono',attendant:'Atendente',viewer:'Somente leitura',admin:'Super admin'}[u.clientRole||'owner'];
+            return '<p class="muted" style="margin:4px 0;display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span>'
+              +esc(u.name)+' &lt;'+esc(u.email)+'&gt;'+(u.mustChangePassword?' (senha temporária)':'')
+              +(u.active===false?' (desativado)':'')+'</span>'
+              +(u.clientRole==='admin'?'<span class="badge neutral">Super admin</span>'
+                :'<select data-user-id="'+u.id+'" onchange="setUserRole(this)" style="width:auto;padding:5px 8px" aria-label="Papel de '+esc(u.name)+'">'
+                  +[['owner','Dono'],['attendant','Atendente'],['viewer','Somente leitura']].map(function(o){
+                    return '<option value="'+o[0]+'"'+((u.clientRole||'owner')===o[0]?' selected':'')+'>'+o[1]+'</option>'}).join('')
+                  +'</select>')
+              +'</p>'}).join('')+'</div>'
+        +(c.isAdminWorkspace?'':'<details style="margin-top:10px"><summary style="cursor:pointer;font-weight:700">Adicionar usuário a este cliente</summary>'
+          +'<div class="row" style="margin-top:10px"><div><label>Nome</label><input id="addName-'+c.id+'"></div>'
+          +'<div><label>E-mail</label><input id="addEmail-'+c.id+'" type="email"></div></div>'
+          +'<div class="row"><div><label>Senha temporária</label><input id="addPassword-'+c.id+'" type="text" placeholder="Mínimo 10 caracteres, com letra e número"></div>'
+          +'<div><label>Papel</label><select id="addRole-'+c.id+'"><option value="attendant">Atendente (inbox e leads)</option>'
+          +'<option value="viewer">Somente leitura</option><option value="owner">Dono</option></select></div></div>'
+          +'<button class="btn ghost small" data-id="'+c.id+'" onclick="addClientUser(this.dataset.id)">Adicionar usuário</button></details>')
         +'</div><div style="flex:0 0 auto;display:flex;flex-direction:column;gap:8px;align-items:flex-end">'
         +'<span class="badge '+(c.active?'on':'off')+'">● '+(c.active?'Ativo':'Desativado')+'</span>'
         +'<span class="badge '+(ig.status==='connected'?'on':'neutral')+'">⬢ '+(ig.status==='connected'?'Instagram conectado':'Sem Instagram')+'</span>'
@@ -8136,6 +8350,10 @@ async function viewAudit(el){
   el.innerHTML='<h1>Trilha de <span class="grad">auditoria</span></h1>'
     +'<p class="subtitle">Logins, cadastros, conexões e ativações — visível só para o administrador.</p>'
     +(d.database==='json'?'<div class="banner err">Banco em <strong>arquivo JSON</strong> (sem Postgres). Configure DATABASE_URL no servidor.</div>':'')
+    +(d.encryption==='sem-chave'?'<div class="banner err">Segredos <strong>sem criptografia em repouso</strong>: defina ENCRYPTION_KEY (ou SESSION_SECRET) no servidor.</div>':'')
+    +'<p class="muted">Guardando os últimos '+(d.auditRetention||5000)+' eventos ('+(d.auditTotal||0)+' no momento), com IP e dispositivo.</p>'
+    +'<p style="display:flex;gap:9px;flex-wrap:wrap"><button class="btn ghost" onclick="exportAudit(this.dataset.f)" data-f="csv">Exportar auditoria (CSV)</button>'
+    +'<button class="btn ghost" onclick="exportAudit(this.dataset.f)" data-f="json">Exportar auditoria (JSON)</button></p>'
     +'<div class="card" style="margin-bottom:16px"><h2>Acessos recentes (login)</h2>'
     +(access.length?'<div style="overflow-x:auto"><table><tr><th>Quando</th><th>E-mail</th><th>Resultado</th><th>IP</th><th>Dispositivo</th></tr>'
       +access.map(function(a){
@@ -8146,10 +8364,11 @@ async function viewAudit(el){
       :'<p class="muted">Nenhum acesso registrado ainda.</p>')
     +'</div>'
     +'<div class="card"><h2>Eventos</h2>'
-    +(d.audit.length?'<table><tr><th>Quando</th><th>Quem</th><th>Ação</th><th>Detalhe</th></tr>'
+    +(d.audit.length?'<div style="overflow-x:auto"><table><tr><th>Quando</th><th>Quem</th><th>Ação</th><th>Detalhe</th><th>IP</th><th>Dispositivo</th></tr>'
       +d.audit.map(function(a){
         return '<tr><td class="muted">'+fmtDate(a.at)+'</td><td>'+esc(a.userEmail)+'</td>'
-          +'<td><code>'+esc(a.action)+'</code></td><td>'+esc(a.detail)+'</td></tr>'}).join('')+'</table>'
+          +'<td><code>'+esc(a.action)+'</code></td><td>'+esc(a.detail)+'</td>'
+          +'<td class="muted">'+esc(a.ip||'—')+'</td><td class="muted">'+esc(a.userAgent||'—')+'</td></tr>'}).join('')+'</table></div>'
       :'<div class="empty"><div class="big">☰</div><p>Nenhum registro ainda.</p></div>')
     +'</div>';
 }
@@ -8159,7 +8378,8 @@ function viewSettings(el){
     +'<p class="subtitle">Seus dados de acesso à plataforma.</p>'
     +'<div class="row"><div class="card"><h2>Perfil</h2>'
     +'<p><strong>'+esc(u.name)+'</strong><br><span class="muted">'+esc(u.email)+'</span></p>'
-    +'<p><span class="badge neutral">'+(u.role==='admin'?'Super admin Techne':'Cliente')+'</span> '
+    +'<p><span class="badge neutral">'+(u.role==='admin'?'Super admin Techne'
+      :({owner:'Dono da conta',attendant:'Atendente',viewer:'Somente leitura'}[u.clientRole||'owner']))+'</span> '
     +'<span class="badge neutral">'+esc(state.me.workspace.name)+'</span></p>'
     +'<p class="muted">Último acesso: '+fmtDate(u.lastLoginAt)+'</p></div>'
     +'<div class="card"><h2>Trocar senha</h2>'
@@ -8333,7 +8553,10 @@ async function loadSystemCard(){
       +(d.database==='postgres'
         ?'<p><span class="badge on">● Postgres</span> <span class="muted">dados no banco, com cópia JSON no volume.</span></p>'
         :'<div class="banner err">Banco em <strong>arquivo JSON</strong> (sem Postgres). Configure <strong>DATABASE_URL</strong> no servidor para não depender só do volume.</div>')
-      +'<p class="muted" style="line-height:1.65">Backup automático diário no servidor (retenção de 14 dias). '
+      +(d.encryption==='ativa'
+        ?'<p><span class="badge on">● Segredos criptografados</span> <span class="muted">tokens e chaves guardados com AES-256-GCM (chave do servidor).</span></p>'
+        :'<div class="banner err">Segredos <strong>sem criptografia em repouso</strong>: defina <strong>ENCRYPTION_KEY</strong> (ou SESSION_SECRET) nas variáveis do servidor e reinicie. A chave precisa ficar estável — se mudar, os segredos antigos não abrem.</div>')
+      +'<p class="muted" style="line-height:1.65">Backup automático diário no servidor (retenção configurável abaixo). '
       +'O arquivo contém todos os dados e segredos da plataforma — guarde em lugar seguro e nunca compartilhe.</p>'
       +'<p><button class="btn" onclick="downloadBackup()">Baixar backup agora</button></p>'
       +'<h3 style="margin:20px 0 6px">Backups no servidor</h3>'
@@ -8348,6 +8571,17 @@ async function loadSystemCard(){
       +'<label>Arquivo de backup (.json)</label><input type="file" id="restoreFile" accept=".json,application/json">'
       +'<button class="btn danger" onclick="restoreBackupFile()">Restaurar arquivo enviado</button>'
       +'<p class="muted" style="line-height:1.65">Restaurar substitui todos os dados atuais. Antes, o sistema guarda automaticamente um backup do estado atual (pré-restauração).</p>'
+      +'<h3 style="margin:22px 0 6px">Segurança e privacidade (configurável)</h3>'
+      +'<div class="row"><div><label>Retenção da auditoria (eventos)</label><input id="cfgAuditRetention" type="number" min="500" max="20000" value="'+esc((d.security||{}).auditRetention||5000)+'"></div>'
+      +'<div><label>Retenção de backups (dias)</label><input id="cfgBackupDays" type="number" min="1" max="365" value="'+esc((d.security||{}).backupRetentionDays||14)+'"></div></div>'
+      +'<label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin:10px 0">'
+      +'<input type="checkbox" id="cfgRequireClient2fa" style="width:auto;margin:0"'+((d.security||{}).requireClient2fa?' checked':'')
+      +'> Exigir 2FA também dos donos de contas clientes</label>'
+      +'<div class="row"><div><label>E-mail do encarregado de privacidade</label><input id="cfgDpoEmail" type="email" value="'+esc((d.privacy||{}).dpoEmail||'')+'" placeholder="privacidade@suaempresa.com.br"></div>'
+      +'<div><label>Razão social (políticas)</label><input id="cfgLegalName" value="'+esc((d.privacy||{}).legalName||'')+'"></div></div>'
+      +'<label>CNPJ (políticas)</label><input id="cfgCnpj" value="'+esc((d.privacy||{}).cnpj||'')+'" placeholder="00.000.000/0001-00">'
+      +'<p class="muted" style="line-height:1.65">O e-mail do encarregado passa a aparecer nas páginas de Privacidade, Termos e Exclusão de Dados. Razão social/CNPJ ficam guardados para a revisão das políticas.</p>'
+      +'<button class="btn" onclick="saveSystemSettings()">Salvar configurações</button>'
       +'</div>';
   }catch(e){el.innerHTML=''}
 }
@@ -8372,6 +8606,36 @@ async function restoreBackupFile(){
   }catch(e){toast(e.message)}
 }
 
+function exportAudit(format){window.location.href='/api/admin/audit/export?format='+format}
+async function setUserRole(sel){
+  try{
+    await api('/api/admin/users/'+sel.dataset.userId,{method:'PATCH',body:JSON.stringify({clientRole:sel.value})});
+    toast('Papel atualizado.');render();
+  }catch(e){toast(e.message);render()}
+}
+async function addClientUser(wsId){
+  try{
+    await api('/api/admin/clients/'+wsId+'/users',{method:'POST',body:JSON.stringify({
+      name:document.getElementById('addName-'+wsId).value,
+      email:document.getElementById('addEmail-'+wsId).value,
+      password:document.getElementById('addPassword-'+wsId).value,
+      clientRole:document.getElementById('addRole-'+wsId).value})});
+    toast('Usuário adicionado. Ele troca a senha no primeiro acesso.');render();
+  }catch(e){toast(e.message)}
+}
+async function saveSystemSettings(){
+  try{
+    await api('/api/admin/system/settings',{method:'POST',body:JSON.stringify({
+      auditRetention:Number(document.getElementById('cfgAuditRetention').value)||5000,
+      backupRetentionDays:Number(document.getElementById('cfgBackupDays').value)||14,
+      requireClient2fa:document.getElementById('cfgRequireClient2fa').checked,
+      dpoEmail:document.getElementById('cfgDpoEmail').value,
+      legalName:document.getElementById('cfgLegalName').value,
+      cnpj:document.getElementById('cfgCnpj').value})});
+    toast('Configurações salvas.');loadSystemCard();
+  }catch(e){toast(e.message)}
+}
+
 boot();
 </script>
 </body>
@@ -8391,6 +8655,11 @@ main{max-width:820px;margin:0 auto;padding:32px 24px 64px}
 h2{color:#14213d;margin:32px 0 8px;font-size:20px}p,li{color:#334155}a{color:#0e7490}
 .meta{color:#66788c;font-size:14px}footer{max-width:820px;margin:0 auto;padding:0 24px 40px;color:#66788c;font-size:13px;letter-spacing:.14em}
 </style>`;
+function withPrivacyContact(page) {
+  const email = db && db.settings && db.settings.privacy && db.settings.privacy.dpoEmail;
+  if (!email) return page;
+  return page.split('marcelo@technedigital.com.br').join(email);
+}
 function legalPage(title, bodyHtml) {
   return `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title} — Techne Automações</title>${LEGAL_STYLE}</head><body><header><div class="brand">TECHNE DIGITAL</div><h1>${title}</h1></header><main>${bodyHtml}</main><footer><p style="letter-spacing:0;font-size:13.5px"><a href="/privacidade">Privacidade</a> · <a href="/termos">Termos de Uso</a> · <a href="/exclusao-de-dados">Exclusão de dados</a></p>TECHNE AUTOMAÇÕES · TECHNE DIGITAL</footer></body></html>`;
 }
@@ -8542,7 +8811,12 @@ let dbReady = (async () => {
   if (!fromPg) loadDb();
 })();
 
-const server = http.createServer(async (req, res) => {
+const server = http.createServer((req, res) => {
+  auditContext.run({ ip: clientIp(req),
+    userAgent: summarizeUserAgent(req.headers['user-agent']) },
+  () => { void handleRequest(req, res); });
+});
+async function handleRequest(req, res) {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   try {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -8556,15 +8830,15 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/auth/instagram/callback') return await handleInstagramCallback(req, res, url);
     if (url.pathname === '/privacidade' || url.pathname === '/privacidade/') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      return res.end(PRIVACY_PAGE);
+      return res.end(withPrivacyContact(PRIVACY_PAGE));
     }
     if (url.pathname === '/termos' || url.pathname === '/termos/') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      return res.end(TERMS_PAGE);
+      return res.end(withPrivacyContact(TERMS_PAGE));
     }
     if (url.pathname === '/exclusao-de-dados' || url.pathname === '/exclusao-de-dados/') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      return res.end(DELETION_PAGE);
+      return res.end(withPrivacyContact(DELETION_PAGE));
     }
     if ((url.pathname === '/webhook/whatsapp' || url.pathname === '/webhook/messenger')) {
       if (req.method === 'GET') {
@@ -8734,7 +9008,7 @@ const server = http.createServer(async (req, res) => {
     console.error('[server] erro:', err.message);
     if (!res.headersSent) sendJson(res, 500, { error: 'Erro interno.' });
   }
-});
+}
 
 dbReady.then(() => server.listen(PORT, () => {
   runScheduler(); // retoma agendamentos vencidos ao subir
