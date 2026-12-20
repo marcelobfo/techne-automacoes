@@ -253,6 +253,9 @@ function seedDb() {
     schedules: [],
     media: [],
     audit: [],
+    sessions: [],
+    accessLog: [],
+    settings: { security: { requireAdmin2fa: false } },
   };
 }
 
@@ -309,6 +312,7 @@ async function initPostgres() {
   if (!Array.isArray(db.events)) db.events = [];
   if (!db.settings.social) db.settings.social = { googleClientId: '', googleClientSecret: '' };
   if (!db.settings.creativeAi) db.settings.creativeAi = { provider: 'gemini', apiKey: '', model: '', useAgentToken: true };
+      ensureStateShape();
       ensureAdminUser();
       console.log('[postgres] dados carregados do Postgres.');
     } else {
@@ -356,6 +360,7 @@ function loadDb() {
   if (!Array.isArray(db.events)) db.events = [];
   if (!db.settings.social) db.settings.social = { googleClientId: '', googleClientSecret: '' };
   if (!db.settings.creativeAi) db.settings.creativeAi = { provider: 'gemini', apiKey: '', model: '', useAgentToken: true };
+  ensureStateShape();
   ensureAdminUser();
 }
 function saveDb() {
@@ -365,6 +370,233 @@ function saveDb() {
   fs.writeFileSync(tmp, JSON.stringify(db, null, 2), { mode: 0o600 });
   fs.renameSync(tmp, DB_FILE);
 }
+
+
+/* ================================================================== */
+/* 2.5 Estado, backup, segurança (2FA/sessões) e bloqueio inadimplente */
+/* ================================================================== */
+
+function ensureStateShape() {
+  if (!db || typeof db !== 'object') return;
+  if (!Array.isArray(db.sessions)) db.sessions = [];
+  if (!Array.isArray(db.accessLog)) db.accessLog = [];
+  if (!Array.isArray(db.subscriptions)) db.subscriptions = [];
+  if (!db.settings || typeof db.settings !== 'object') db.settings = {};
+  if (!db.settings.security || typeof db.settings.security !== 'object') db.settings.security = {};
+  if (typeof db.settings.security.requireAdmin2fa !== 'boolean') db.settings.security.requireAdmin2fa = false;
+}
+function databaseKind() { return pgPool ? 'postgres' : 'json'; }
+
+/* ----- Backup automático em DATA_DIR/backups (retenção 14 dias) ----- */
+const BACKUP_DIR = path.join(DATA_DIR, 'backups');
+const BACKUP_RETENTION_MS = 14 * 24 * 3600 * 1000;
+function listBackups() {
+  try {
+    return fs.readdirSync(BACKUP_DIR)
+      .filter((n) => /^techne-backup-[\w.-]+\.json$/.test(n))
+      .map((name) => {
+        const st = fs.statSync(path.join(BACKUP_DIR, name));
+        return { name, size: st.size, at: st.mtime.toISOString(), mtime: st.mtimeMs };
+      })
+      .sort((a, b) => b.mtime - a.mtime);
+  } catch { return []; }
+}
+function pruneBackups() {
+  const cutoff = Date.now() - BACKUP_RETENTION_MS;
+  for (const b of listBackups()) {
+    if (b.mtime < cutoff) { try { fs.unlinkSync(path.join(BACKUP_DIR, b.name)); } catch { /* ignora */ } }
+  }
+}
+function createBackup(reason) {
+  ensureStateShape();
+  fs.mkdirSync(BACKUP_DIR, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
+  const suffix = reason ? '-' + String(reason).replace(/[^\w-]/g, '').slice(0, 24) : '';
+  let name = `techne-backup-${stamp}${suffix}.json`;
+  let i = 1;
+  while (fs.existsSync(path.join(BACKUP_DIR, name))) { name = `techne-backup-${stamp}${suffix}-${i}.json`; i += 1; }
+  const content = JSON.stringify(db, null, 2);
+  fs.writeFileSync(path.join(BACKUP_DIR, name), content, { mode: 0o600 });
+  pruneBackups();
+  const st = fs.statSync(path.join(BACKUP_DIR, name));
+  console.log(`[backup] criado ${name} (${st.size} bytes)`);
+  return { name, size: st.size, at: st.mtime.toISOString(), content };
+}
+function maybeDailyBackup() {
+  try {
+    const list = listBackups();
+    if (!list.length || Date.now() - list[0].mtime > 24 * 3600 * 1000) createBackup('automatico');
+    else pruneBackups();
+  } catch (err) { console.error('[backup] falha:', err.message); }
+}
+function validateBackupData(parsed) {
+  return Boolean(parsed && typeof parsed === 'object' && parsed.version === 2 &&
+    Array.isArray(parsed.workspaces) && Array.isArray(parsed.users) &&
+    parsed.workspaces.length && Array.isArray(parsed.campaigns));
+}
+async function restoreBackupData(parsed, actor) {
+  if (!validateBackupData(parsed)) throw new Error('Arquivo de backup inválido (não parece um backup da Techne Automações).');
+  createBackup('pre-restauracao'); // rede de segurança antes de trocar o estado
+  db = parsed;
+  ensureStateShape();
+  if (!Array.isArray(db.schedules)) db.schedules = [];
+  if (!Array.isArray(db.media)) db.media = [];
+  if (!Array.isArray(db.audit)) db.audit = [];
+  ensureAdminUser();
+  audit(actor || null, 'system.backup_restored', 'Backup restaurado pelo administrador.');
+  saveDb();
+  await pgPersist();
+}
+
+/* ----- Política de senha forte (novas senhas; login antigo não trava) ----- */
+function strongPasswordError(password) {
+  const pw = String(password || '');
+  if (pw.length < 10) return 'A senha precisa ter pelo menos 10 caracteres, com letra e número.';
+  if (!/[A-Za-zÀ-ÖØ-öø-ÿ]/.test(pw) || !/\d/.test(pw)) return 'A senha precisa ter pelo menos 10 caracteres, com letra e número.';
+  return '';
+}
+
+/* ----- Registro de acessos (login ok/falha), teto de 500 ----- */
+function summarizeUserAgent(ua) {
+  const raw = String(ua || '').slice(0, 300);
+  if (!raw) return '';
+  const browser = /Edg\//.test(raw) ? 'Edge' : /OPR\//.test(raw) ? 'Opera'
+    : /Chrome\//.test(raw) ? 'Chrome' : /Firefox\//.test(raw) ? 'Firefox'
+    : /Safari\//.test(raw) ? 'Safari' : 'Navegador';
+  const os = /Android/i.test(raw) ? 'Android' : /iPhone|iPad/i.test(raw) ? 'iOS'
+    : /Windows/i.test(raw) ? 'Windows' : /Mac OS/i.test(raw) ? 'macOS'
+    : /Linux/i.test(raw) ? 'Linux' : '';
+  return (browser + (os ? ' · ' + os : '')).slice(0, 80);
+}
+function recordAccess(req, { email, userId, ok, reason }) {
+  ensureStateShape();
+  db.accessLog.unshift({
+    id: uid('access'), at: now(), email: String(email || '').slice(0, 160),
+    userId: userId || null, ok: Boolean(ok), reason: String(reason || '').slice(0, 80),
+    ip: req ? clientIp(req) : '', userAgent: req ? summarizeUserAgent(req.headers['user-agent']) : '',
+  });
+  db.accessLog = db.accessLog.slice(0, 500);
+}
+
+/* ----- Sessões registradas e revogáveis ----- */
+function pruneSessions() {
+  ensureStateShape();
+  const cutoff = Date.now() - 30 * 24 * 3600 * 1000;
+  db.sessions = db.sessions.filter((x) =>
+    new Date(x.expiresAt || 0).getTime() > cutoff &&
+    (!x.revokedAt || new Date(x.revokedAt).getTime() > cutoff)).slice(0, 2000);
+}
+function registerSession(user, req, preset) {
+  ensureStateShape();
+  pruneSessions();
+  const rec = {
+    id: (preset && preset.id) || uid('sess'),
+    userId: user.id,
+    createdAt: (preset && preset.createdAt) || now(),
+    lastSeenAt: now(),
+    expiresAt: new Date((preset && preset.expiresAtMs) || (Date.now() + SESSION_TTL_MS)).toISOString(),
+    ip: req ? clientIp(req) : '',
+    userAgent: req ? summarizeUserAgent(req.headers['user-agent']) : '',
+    revokedAt: null,
+  };
+  db.sessions.unshift(rec);
+  return rec;
+}
+function publicSession(rec, currentId) {
+  return { id: rec.id, createdAt: rec.createdAt, lastSeenAt: rec.lastSeenAt,
+    expiresAt: rec.expiresAt, ip: rec.ip || '', userAgent: rec.userAgent || '',
+    current: rec.id === currentId };
+}
+
+/* ----- 2FA TOTP (RFC 6238, implementação própria com crypto) ----- */
+const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+function base32Encode(buf) {
+  let bits = 0; let value = 0; let out = '';
+  for (const byte of buf) {
+    value = (value << 8) | byte; bits += 8;
+    while (bits >= 5) { out += BASE32_ALPHABET[(value >>> (bits - 5)) & 31]; bits -= 5; }
+  }
+  if (bits > 0) out += BASE32_ALPHABET[(value << (5 - bits)) & 31];
+  return out;
+}
+function base32Decode(str) {
+  const clean = String(str || '').toUpperCase().replace(/[^A-Z2-7]/g, '');
+  let bits = 0; let value = 0; const bytes = [];
+  for (const ch of clean) {
+    value = (value << 5) | BASE32_ALPHABET.indexOf(ch); bits += 5;
+    if (bits >= 8) { bytes.push((value >>> (bits - 8)) & 255); bits -= 8; }
+  }
+  return Buffer.from(bytes);
+}
+function totpCodeAt(secret, timeMs) {
+  const counter = Math.floor(timeMs / 30000);
+  const msg = Buffer.alloc(8);
+  msg.writeBigUInt64BE(BigInt(counter));
+  const digest = crypto.createHmac('sha1', base32Decode(secret)).update(msg).digest();
+  const offset = digest[digest.length - 1] & 15;
+  const code = ((digest[offset] & 127) << 24) | (digest[offset + 1] << 16) |
+    (digest[offset + 2] << 8) | digest[offset + 3];
+  return String(code % 1000000).padStart(6, '0');
+}
+function verifyTotp(secret, code) {
+  const given = String(code || '').replace(/\D/g, '');
+  if (!secret || given.length !== 6) return false;
+  for (const drift of [-1, 0, 1]) {
+    const expected = totpCodeAt(secret, Date.now() + drift * 30000);
+    if (crypto.timingSafeEqual(Buffer.from(given), Buffer.from(expected))) return true;
+  }
+  return false;
+}
+function recoveryCodeHash(code) {
+  return crypto.createHash('sha256')
+    .update(String(code || '').toUpperCase().replace(/[^A-Z0-9]/g, '')).digest('hex');
+}
+/* Aceita código TOTP ou código de recuperação (uso único: consome). */
+function verifySecondFactor(user, code) {
+  const totp = user && user.totp;
+  if (!totp || !totp.enabled) return true;
+  if (verifyTotp(totp.secret, code)) return true;
+  const hash = recoveryCodeHash(code);
+  const idx = (totp.recoveryHashes || []).indexOf(hash);
+  if (idx >= 0) { totp.recoveryHashes.splice(idx, 1); return true; }
+  return false;
+}
+function mustSetup2fa(user) {
+  ensureStateShape();
+  return Boolean(user && user.role === 'admin' &&
+    db.settings.security.requireAdmin2fa && !(user.totp && user.totp.enabled));
+}
+
+/* ----- Bloqueio por inadimplência / manual ----- */
+function workspaceBlockInfo(workspace) {
+  if (!workspace || workspace.isAdminWorkspace || workspace.id === TECHNE_WORKSPACE_ID) return null;
+  ensureStateShape();
+  const unlockUntil = workspace.manualUnlockUntil ? new Date(workspace.manualUnlockUntil).getTime() : 0;
+  if (unlockUntil > Date.now()) return null;
+  if (workspace.manualBlock) {
+    return { blocked: true, reason: 'manual', status: 'manual',
+      message: 'O acesso às automações deste espaço foi pausado pela Techne. Fale com a gente para regularizar e reativar.' };
+  }
+  const sub = (db.subscriptions || []).find((x) => x.workspaceId === workspace.id);
+  if (!sub || !['past_due', 'cancelled'].includes(sub.status)) return null;
+  const periodEndRaw = sub.currentPeriodEnd || sub.periodEnd || sub.paidUntil || sub.nextDueDate || '';
+  let blocked = false;
+  if (periodEndRaw) {
+    const end = new Date(String(periodEndRaw).length <= 10 ? periodEndRaw + 'T23:59:59' : periodEndRaw);
+    blocked = Number.isFinite(end.getTime()) && end.getTime() < Date.now();
+  } else {
+    const ref = sub.pastDueSince || sub.cancelledAt || sub.updatedAt || sub.createdAt;
+    const refMs = ref ? new Date(ref).getTime() : NaN;
+    blocked = Number.isFinite(refMs) && Date.now() - refMs > 3 * 24 * 3600 * 1000;
+  }
+  if (!blocked) return null;
+  return { blocked: true, reason: sub.status, status: sub.status,
+    nextDueDate: sub.nextDueDate || '',
+    message: sub.status === 'cancelled'
+      ? 'Sua assinatura foi cancelada e o período já pago terminou. As automações estão pausadas — regularize em Minha assinatura para reativar.'
+      : 'Sua assinatura está em atraso e as automações estão pausadas. Regularize o pagamento em Minha assinatura para reativar tudo.' };
+}
+function automationsBlocked(workspace) { return Boolean(workspaceBlockInfo(workspace)); }
 
 /* ================================================================== */
 /* 3. Auth: scrypt, sessão assinada, limite de tentativas              */
@@ -404,8 +636,9 @@ function verifySigned(token) {
     return obj.exp && obj.exp > Date.now() ? obj : null;
   } catch { return null; }
 }
-function sessionCookie(user) {
-  const token = signPayload({ uid: user.id, iat: Date.now(), exp: Date.now() + SESSION_TTL_MS });
+function sessionCookie(user, req) {
+  const rec = registerSession(user, req);
+  const token = signPayload({ uid: user.id, sid: rec.id, iat: Date.now(), exp: Date.now() + SESSION_TTL_MS });
   return `techne_session=${token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${SESSION_TTL_MS / 1000}`;
 }
 function currentUser(req) {
@@ -418,9 +651,33 @@ function currentUser(req) {
     const ws = db.workspaces.find((w) => w.id === user.workspaceId);
     if (!ws || !ws.active) return null;
   }
+  ensureStateShape();
+  let rec = null;
+  if (payload.sid) {
+    rec = db.sessions.find((x) => x.id === payload.sid && x.userId === user.id) || null;
+    if (!rec || rec.revokedAt || new Date(rec.expiresAt).getTime() <= Date.now()) return null;
+  } else {
+    // Cookie antigo (antes do registro de sessões): aceita e registra uma
+    // vez, com id derivado do token, para não deslogar todo mundo no deploy
+    // e a sessão passar a ser listável/revogável.
+    const legacyId = 'sess-legado-' + crypto.createHash('sha256').update(match[1]).digest('hex').slice(0, 24);
+    rec = db.sessions.find((x) => x.id === legacyId) || null;
+    if (rec && (rec.revokedAt || new Date(rec.expiresAt).getTime() <= Date.now())) return null;
+    if (!rec) {
+      rec = registerSession(user, req, { id: legacyId,
+        createdAt: payload.iat ? new Date(payload.iat).toISOString() : now(),
+        expiresAtMs: payload.exp });
+      saveDb();
+    }
+  }
+  req._sessionId = rec.id;
+  if (Date.now() - new Date(rec.lastSeenAt).getTime() > 5 * 60 * 1000) {
+    rec.lastSeenAt = now();
+    rec.ip = clientIp(req) || rec.ip;
+    saveDb();
+  }
   return user;
 }
-
 // Limite de tentativas de login por e-mail+IP, com bloqueio temporário.
 const loginAttempts = new Map();
 function loginBlocked(key) {
@@ -500,6 +757,9 @@ function publicWorkspace(ws) {
   return {
     id: ws.id, name: ws.name, slug: ws.slug, active: ws.active,
     isAdminWorkspace: Boolean(ws.isAdminWorkspace), createdAt: ws.createdAt,
+    billingBlock: workspaceBlockInfo(ws),
+    manualUnlockUntil: ws.manualUnlockUntil || null,
+    manualBlock: Boolean(ws.manualBlock),
     instagram: {
       status: ig.status, accountId: ig.accountId, username: ig.username,
       profilePictureUrl: ig.profilePictureUrl || '',
@@ -522,6 +782,8 @@ function publicUser(user) {
     id: user.id, name: user.name, email: user.email, role: user.role,
     workspaceId: user.workspaceId, active: user.active !== false,
     mustChangePassword: Boolean(user.mustChangePassword),
+    totpEnabled: Boolean(user.totp && user.totp.enabled),
+    mustSetup2fa: mustSetup2fa(user),
     createdAt: user.createdAt, lastLoginAt: user.lastLoginAt,
   };
 }
@@ -1019,6 +1281,7 @@ async function runFollowUps() {
   followUpRunning = true;
   try {
     for (const workspace of db.workspaces) {
+      if (automationsBlocked(workspace)) continue;
       const fu = getIntegrations(workspace).followUp || {};
       if (!fu.enabled) continue;
       const waitMs = Math.max(1, Number(fu.hours) || 4) * 3600 * 1000;
@@ -1048,6 +1311,7 @@ async function runFollowUps() {
 }
 
 async function aiReply(workspace, userText, extraInstructions = '', conv = null) {
+  if (automationsBlocked(workspace)) return null;
   const ai = resolveAi(workspace);
   if (!ai.enabled || !ai.apiKey) return null;
   if (usageLimitHit(workspace, 'tokens')) { console.log('[uso] limite mensal de tokens atingido workspace=' + workspace.slug); return null; }
@@ -1476,6 +1740,9 @@ async function handleUserMessage(workspace, { userId, username, channel, trigger
       { conversationId: conv.id, section: 'inbox' });
   }
   if (conv.humanTakeover) { saveDb(); return { conversation: conv, replies: [] }; }
+  if (channel !== 'simulador' && automationsBlocked(workspace)) {
+    saveDb(); return { conversation: conv, replies: [] };
+  }
   const off = channel === 'simulador' ? null : offHoursReply(workspace, conv);
   if (off) { pushMessage(conv, 'bot', off); saveDb(); return { conversation: conv, replies: [{ text: off, buttons: [] }] }; }
   let replies = [];
@@ -2331,7 +2598,8 @@ async function runScheduler() {
   schedulerRunning = true;
   try {
     const due = db.schedules
-      .filter((sch) => sch.status === 'agendado' && new Date(sch.scheduledAt).getTime() <= Date.now())
+      .filter((sch) => sch.status === 'agendado' && new Date(sch.scheduledAt).getTime() <= Date.now() &&
+        !automationsBlocked(db.workspaces.find((w) => w.id === sch.workspaceId)))
       .sort((a, b) => a.scheduledAt.localeCompare(b.scheduledAt));
     for (const sch of due) {
       if (sch.status !== 'agendado') continue; // já tratado em paralelo
@@ -2366,6 +2634,22 @@ function readBody(req) {
       }
       try { resolve(data ? JSON.parse(data) : {}); } catch { resolve({}); }
     });
+  });
+}
+function readBodyLarge(req, maxBytes) {
+  return new Promise((resolve) => {
+    const chunks = []; let size = 0; let tooBig = false;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > maxBytes) { tooBig = true; return; }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (tooBig) return resolve({});
+      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')); }
+      catch { resolve({}); }
+    });
+    req.on('error', () => resolve({}));
   });
 }
 function clientIp(req) {
@@ -2442,7 +2726,8 @@ function validateNewUser(body) {
   const password = String(body.password || '');
   if (name.length < 2) return { error: 'Informe o nome do usuário.' };
   if (!isEmail(email)) return { error: 'Informe um e-mail válido.' };
-  if (password.length < 8) return { error: 'A senha precisa ter pelo menos 8 caracteres.' };
+  const pwError = strongPasswordError(password);
+  if (pwError) return { error: pwError };
   if (db.users.some((u) => u.email === email)) return { error: 'Já existe um usuário com esse e-mail.' };
   return { name, email, password };
 }
@@ -2525,12 +2810,15 @@ function applyPaymentStatus(workspace, payment, event) {
     ['PAYMENT_CONFIRMED', 'PAYMENT_RECEIVED'].includes(event);
   if (paid) {
     sub.status = 'active';
+    sub.pastDueSince = null;
     if (!workspace.active) {
       workspace.active = true;
       audit(null, 'billing.activated', `Pagamento confirmado: "${workspace.name}" ativado.`, workspace.id);
     }
   } else if (payment.status === 'OVERDUE' || event === 'PAYMENT_OVERDUE') {
+    if (sub.status !== 'past_due' || !sub.pastDueSince) sub.pastDueSince = now();
     sub.status = 'past_due';
+    if (payment.dueDate) sub.nextDueDate = payment.dueDate;
     audit(null, 'billing.overdue', `Fatura vencida de "${workspace.name}".`, workspace.id);
   } else if (['REFUNDED', 'CHARGEBACK_REQUESTED'].includes(payment.status)) {
     sub.status = 'refunded';
@@ -2601,7 +2889,8 @@ function aiPostsAllowed(user, workspace) {
   if (user.role === 'admin') return true;
   const b = billingSettings();
   const sub = (db.subscriptions || []).find((x) => x.workspaceId === workspace.id);
-  if (!sub || sub.status !== 'active') return false;
+  if (!sub || (sub.status !== 'active' && automationsBlocked(workspace))) return false;
+  if (sub.status !== 'active' && workspaceBlockInfo(workspace)) return false;
   if (sub.planName && sub.planName === b.planName) return Boolean(b.baseAiPosts);
   const plan = (Array.isArray(b.plans) ? b.plans : []).find((p) => p.name === sub.planName);
   return Boolean(plan && plan.aiPosts);
@@ -2743,6 +3032,7 @@ async function handleWhatsAppWebhook(payload) {
             (contactName ? contactName + ': ' : '') + String(msg.text.body).slice(0, 140),
             'whatsapp', { conversationId: conv.id, section: 'inbox' });
           captureLeadFromConversation(found.ws, conv, msg.text.body);
+          if (automationsBlocked(found.ws)) { saveDb(); continue; }
           const ai = getIntegrations(found.ws).ai;
           if (!ai.enabled || !(ai.channels && ai.channels.whatsapp)) { saveDb(); continue; }
           if (conv.humanTakeover) { saveDb(); continue; }
@@ -2784,6 +3074,7 @@ async function handleMessengerWebhook(payload) {
         recordEvent(ws.id, 'message', '✉ Nova mensagem no Messenger',
           String(text).slice(0, 140), 'messenger', { conversationId: conv.id, section: 'inbox' });
         captureLeadFromConversation(ws, conv, text);
+        if (automationsBlocked(ws)) { saveDb(); continue; }
         if (conv.humanTakeover) { saveDb(); continue; }
         const offMs = offHoursReply(ws, conv);
         let reply = offMs || await aiReply(ws, text,
@@ -2830,6 +3121,8 @@ function parseContactsCsv(text) {
 async function sendBroadcast(bc) {
   const workspace = db.workspaces.find((w) => w.id === bc.workspaceId);
   if (!workspace) { bc.status = 'erro'; bc.error = 'Workspace não encontrado.'; return; }
+  const block = workspaceBlockInfo(workspace);
+  if (block) { bc.status = 'erro'; bc.error = block.message; saveDb(); return; }
   bc.status = 'enviando';
   saveDb();
   let targets = (db.contacts || []).filter((c) => c.workspaceId === workspace.id && c.optIn !== false);
@@ -2885,7 +3178,8 @@ async function sendBroadcast(bc) {
 }
 async function runBroadcastScheduler() {
   const due = (db.broadcasts || []).filter((b) => b.status === 'agendado' &&
-    new Date(b.scheduledAt).getTime() <= Date.now());
+    new Date(b.scheduledAt).getTime() <= Date.now() &&
+    !automationsBlocked(db.workspaces.find((w) => w.id === b.workspaceId)));
   for (const bc of due) {
     bc.status = 'enviando';
     saveDb();
@@ -2904,6 +3198,8 @@ async function handleApi(req, res, url) {
     const key = email + '|' + clientIp(req);
     const genericError = { ok: false, error: 'E-mail ou senha inválidos.' };
     if (loginBlocked(key)) {
+      recordAccess(req, { email, ok: false, reason: 'bloqueio_temporario' });
+      saveDb();
       return sendJson(res, 429, { ok: false, error: 'Muitas tentativas. Aguarde alguns minutos e tente de novo.' });
     }
     const user = db.users.find((u) => u.email === email);
@@ -2911,17 +3207,40 @@ async function handleApi(req, res, url) {
       db.workspaces.some((w) => w.id === user.workspaceId && w.active));
     if (!user || user.active === false || !workspaceOk || !verifyPassword(body.password, user)) {
       registerLoginFailure(key);
+      recordAccess(req, { email, userId: user ? user.id : null, ok: false, reason: 'credenciais_invalidas' });
       audit(user || null, 'auth.login_failed', `Tentativa de login recusada para ${email || '(sem e-mail)'}.`);
       saveDb();
       return sendJson(res, 401, genericError);
     }
+    if (user.totp && user.totp.enabled) {
+      const code = String(body.totp || body.code || '').trim();
+      if (!code) {
+        return sendJson(res, 401, { ok: false, needTotp: true,
+          error: 'Informe o código de verificação em duas etapas (app autenticador ou código de recuperação).' });
+      }
+      if (!verifySecondFactor(user, code)) {
+        registerLoginFailure(key);
+        recordAccess(req, { email, userId: user.id, ok: false, reason: '2fa_invalido' });
+        audit(user, 'auth.login_2fa_failed', `Código 2FA recusado para ${email}.`);
+        saveDb();
+        return sendJson(res, 401, { ok: false, needTotp: true,
+          error: 'Código de verificação inválido. Confira o app autenticador e tente de novo.' });
+      }
+    }
     clearLoginFailures(key);
     user.lastLoginAt = now();
+    recordAccess(req, { email, userId: user.id, ok: true, reason: 'login' });
     audit(user, 'auth.login', `${user.email} entrou na plataforma.`);
+    const cookie = sessionCookie(user, req);
     saveDb();
-    return sendJson(res, 200, { ok: true, user: publicUser(user) }, { 'Set-Cookie': sessionCookie(user) });
+    return sendJson(res, 200, { ok: true, user: publicUser(user) }, { 'Set-Cookie': cookie });
   }
   if (resource === 'logout' && req.method === 'POST') {
+    const sessionUser = currentUser(req);
+    if (sessionUser && req._sessionId) {
+      const rec = (db.sessions || []).find((x) => x.id === req._sessionId);
+      if (rec && !rec.revokedAt) { rec.revokedAt = now(); saveDb(); }
+    }
     return sendJson(res, 200, { ok: true }, {
       'Set-Cookie': 'techne_session=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0',
     });
@@ -3038,9 +3357,8 @@ async function handleApi(req, res, url) {
     const body = await readBody(req);
     const token = String(body.token || '');
     const password = String(body.password || '');
-    if (password.length < 8) {
-      return sendJson(res, 400, { ok: false, error: 'A nova senha precisa de pelo menos 8 caracteres.' });
-    }
+    const pwError = strongPasswordError(password);
+    if (pwError) return sendJson(res, 400, { ok: false, error: pwError });
     const hash = crypto.createHash('sha256').update(token).digest('hex');
     const rec = (db.passwordResets || []).find((r) => r.tokenHash === hash);
     if (!rec || new Date(rec.expiresAt).getTime() < Date.now()) {
@@ -3050,6 +3368,10 @@ async function handleApi(req, res, url) {
     if (!target) return sendJson(res, 400, { ok: false, error: 'Link inválido ou expirado.' });
     const { salt, passwordHash } = hashPassword(password);
     target.salt = salt; target.passwordHash = passwordHash; target.mustChangePassword = false;
+    ensureStateShape();
+    for (const rec of db.sessions) {
+      if (rec.userId === target.id && !rec.revokedAt) rec.revokedAt = now();
+    }
     db.passwordResets = db.passwordResets.filter((r) => r.userId !== target.id);
     audit(target, 'auth.password_reset', `${target.email} redefiniu a senha pelo link de recuperação.`);
     saveDb();
@@ -3060,6 +3382,146 @@ async function handleApi(req, res, url) {
   if (!user) return sendJson(res, 401, { ok: false, error: 'Não autenticado.' });
   const workspace = resolveWorkspace(req, url, user);
   if (!workspace) return sendJson(res, 404, { ok: false, error: 'Workspace não encontrado.' });
+  ensureStateShape();
+  if (mustSetup2fa(user) && !['me', 'security', 'change-password'].includes(resource)) {
+    return sendJson(res, 403, { ok: false, mustSetup2fa: true,
+      error: 'Ative a verificação em duas etapas em Minha conta para continuar (exigência de segurança do admin).' });
+  }
+
+  /* ---------- segurança da conta: 2FA, sessões, exigência do admin ---------- */
+  if (resource === 'security') {
+    if (req.method === 'GET' && !parts[2]) {
+      pruneSessions();
+      return sendJson(res, 200, {
+        totpEnabled: Boolean(user.totp && user.totp.enabled),
+        totpEnabledAt: (user.totp && user.totp.enabledAt) || null,
+        recoveryCodesLeft: user.totp && user.totp.enabled ? (user.totp.recoveryHashes || []).length : 0,
+        requireAdmin2fa: Boolean(db.settings.security.requireAdmin2fa),
+        mustSetup2fa: mustSetup2fa(user),
+        isAdmin: user.role === 'admin',
+        database: user.role === 'admin' ? databaseKind() : undefined,
+        sessions: db.sessions.filter((x) => x.userId === user.id && !x.revokedAt &&
+          new Date(x.expiresAt).getTime() > Date.now())
+          .map((x) => publicSession(x, req._sessionId)),
+      });
+    }
+    if (req.method === 'POST' && parts[2] === '2fa' && parts[3] === 'setup') {
+      if (user.totp && user.totp.enabled) {
+        return sendJson(res, 409, { ok: false, error: 'O 2FA já está ativo. Desative antes de gerar um novo segredo.' });
+      }
+      const secret = base32Encode(crypto.randomBytes(20));
+      user.totp = { enabled: false, secret: '', pendingSecret: secret, recoveryHashes: [], enabledAt: null };
+      saveDb();
+      const label = encodeURIComponent('Techne Automações:' + user.email);
+      return sendJson(res, 200, { ok: true, secret,
+        secretFormatted: secret.replace(/(.{4})/g, '$1 ').trim(),
+        otpauthUrl: `otpauth://totp/${label}?secret=${secret}&issuer=${encodeURIComponent('Techne Automações')}&digits=6&period=30` });
+    }
+    if (req.method === 'POST' && parts[2] === '2fa' && parts[3] === 'confirm') {
+      const body = await readBody(req);
+      const pending = user.totp && user.totp.pendingSecret;
+      if (!pending) return sendJson(res, 400, { ok: false, error: 'Gere o segredo primeiro (Ativar 2FA).' });
+      if (!verifyTotp(pending, body.code)) {
+        return sendJson(res, 400, { ok: false, error: 'Código inválido. Confira o app autenticador (relógio do celular) e tente de novo.' });
+      }
+      const recoveryCodes = Array.from({ length: 8 }, () =>
+        crypto.randomBytes(4).toString('hex').toUpperCase().replace(/(.{4})(.{4})/, '$1-$2'));
+      user.totp = { enabled: true, secret: pending, pendingSecret: '',
+        recoveryHashes: recoveryCodes.map(recoveryCodeHash), enabledAt: now() };
+      audit(user, 'auth.2fa_enabled', `${user.email} ativou a verificação em duas etapas.`);
+      saveDb();
+      return sendJson(res, 200, { ok: true, recoveryCodes });
+    }
+    if (req.method === 'POST' && parts[2] === '2fa' && parts[3] === 'disable') {
+      const body = await readBody(req);
+      if (!user.totp || !user.totp.enabled) return sendJson(res, 400, { ok: false, error: 'O 2FA não está ativo.' });
+      if (user.role === 'admin' && db.settings.security.requireAdmin2fa) {
+        return sendJson(res, 403, { ok: false, error: 'Desligue primeiro a exigência “exigir 2FA do admin” para desativar o seu 2FA.' });
+      }
+      if (!verifyPassword(body.password, user)) return sendJson(res, 401, { ok: false, error: 'Senha atual incorreta.' });
+      if (!verifySecondFactor(user, body.code)) {
+        return sendJson(res, 400, { ok: false, error: 'Código de verificação inválido.' });
+      }
+      user.totp = { enabled: false, secret: '', pendingSecret: '', recoveryHashes: [], enabledAt: null };
+      audit(user, 'auth.2fa_disabled', `${user.email} desativou a verificação em duas etapas.`);
+      saveDb();
+      return sendJson(res, 200, { ok: true });
+    }
+    if (req.method === 'POST' && parts[2] === 'require-admin-2fa') {
+      if (user.role !== 'admin') return sendJson(res, 403, { ok: false, error: 'Apenas o super admin.' });
+      const body = await readBody(req);
+      db.settings.security.requireAdmin2fa = Boolean(body.enabled);
+      audit(user, 'auth.require_admin_2fa_' + (body.enabled ? 'on' : 'off'),
+        `Exigência de 2FA do admin ${body.enabled ? 'ligada' : 'desligada'}.`);
+      saveDb();
+      return sendJson(res, 200, { ok: true, requireAdmin2fa: db.settings.security.requireAdmin2fa,
+        mustSetup2fa: mustSetup2fa(user) });
+    }
+    if (req.method === 'POST' && parts[2] === 'sessions' && parts[3] === 'revoke-others') {
+      let revoked = 0;
+      for (const rec of db.sessions) {
+        if (rec.userId === user.id && rec.id !== req._sessionId && !rec.revokedAt) {
+          rec.revokedAt = now(); revoked += 1;
+        }
+      }
+      audit(user, 'auth.sessions_revoked', `${user.email} revogou ${revoked} outra(s) sessão(ões).`);
+      saveDb();
+      return sendJson(res, 200, { ok: true, revoked });
+    }
+    if (req.method === 'POST' && parts[2] === 'sessions' && parts[3] && parts[4] === 'revoke') {
+      const rec = db.sessions.find((x) => x.id === parts[3] && x.userId === user.id);
+      if (!rec) return sendJson(res, 404, { ok: false, error: 'Sessão não encontrada.' });
+      if (!rec.revokedAt) rec.revokedAt = now();
+      audit(user, 'auth.session_revoked', `${user.email} revogou uma sessão (${rec.userAgent || 'dispositivo'} · ${rec.ip || 'sem IP'}).`);
+      saveDb();
+      return sendJson(res, 200, { ok: true, current: rec.id === req._sessionId });
+    }
+    return sendJson(res, 404, { ok: false, error: 'Rota não encontrada.' });
+  }
+
+  /* ---------- admin: banco, backup/restauração e acessos ---------- */
+  if (resource === 'admin' && (parts[2] === 'system' || parts[2] === 'backup')) {
+    if (user.role !== 'admin') return sendJson(res, 403, { ok: false, error: 'Apenas o super admin.' });
+    if (parts[2] === 'system' && req.method === 'GET') {
+      return sendJson(res, 200, { database: databaseKind(),
+        backups: listBackups().map(({ name, size, at }) => ({ name, size, at })),
+        accessLog: db.accessLog.slice(0, 100) });
+    }
+    if (parts[2] === 'backup' && parts[3] === 'download' && req.method === 'GET') {
+      const backup = createBackup('manual');
+      audit(user, 'system.backup_downloaded', `Backup ${backup.name} baixado pelo administrador.`);
+      saveDb();
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8',
+        'Content-Disposition': `attachment; filename="${backup.name}"`,
+        'X-Content-Type-Options': 'nosniff' });
+      return res.end(backup.content);
+    }
+    if (parts[2] === 'backup' && parts[3] === 'restore' && req.method === 'POST') {
+      const body = await readBodyLarge(req, 50 * 1024 * 1024);
+      if (String(body.confirm || '') !== 'RESTAURAR') {
+        return sendJson(res, 400, { ok: false, error: 'Confirme a restauração digitando RESTAURAR.' });
+      }
+      let parsed = null;
+      try {
+        if (body.name) {
+          const name = path.basename(String(body.name));
+          if (!/^techne-backup-[\w.-]+\.json$/.test(name)) throw new Error('nome inválido');
+          parsed = JSON.parse(fs.readFileSync(path.join(BACKUP_DIR, name), 'utf8'));
+        } else if (typeof body.content === 'string') {
+          parsed = JSON.parse(body.content);
+        } else if (body.content && typeof body.content === 'object') {
+          parsed = body.content;
+        }
+      } catch { parsed = null; }
+      if (!validateBackupData(parsed)) {
+        return sendJson(res, 400, { ok: false, error: 'Backup inválido ou não encontrado. Nada foi alterado.' });
+      }
+      await restoreBackupData(parsed, user);
+      return sendJson(res, 200, { ok: true,
+        message: 'Backup restaurado. Um backup do estado anterior foi guardado automaticamente (pré-restauração).' });
+    }
+    return sendJson(res, 404, { ok: false, error: 'Rota não encontrada.' });
+  }
 
   if (resource === 'admin' && parts[2] === 'smtp') {
     if (user.role !== 'admin') return sendJson(res, 403, { ok: false, error: 'Apenas o administrador.' });
@@ -3349,6 +3811,8 @@ async function handleApi(req, res, url) {
       });
     }
     if (req.method === 'POST' && !parts[2]) {
+      const block = workspaceBlockInfo(workspace);
+      if (block) return sendJson(res, 403, { ok: false, error: block.message });
       const body = await readBody(req);
       const name = String(body.name || '').trim().slice(0, 120);
       const message = String(body.message || '').trim().slice(0, 1000);
@@ -3494,6 +3958,8 @@ async function handleApi(req, res, url) {
       return sendJson(res, 200, {
         subscription: sub ? { status: sub.status, value: sub.value, planName: sub.planName || b.planName,
           nextDueDate: sub.nextDueDate || '', lastPaymentStatus: sub.lastPaymentStatus || '' } : null,
+        billingBlock: workspaceBlockInfo(workspace),
+        manualUnlockUntil: workspace.manualUnlockUntil || null,
         plans,
         payments: (db.payments || []).filter((p) => p.workspaceId === workspace.id).slice(0, 24)
           .map((p) => ({ status: p.status, value: p.value, dueDate: p.dueDate,
@@ -3525,7 +3991,8 @@ async function handleApi(req, res, url) {
       }
       sub.value = Number(plan.value);
       sub.planName = plan.name;
-      if (sub.status === 'cancelled') sub.status = 'active';
+      // Não reativa sem pagamento: cancelled/past_due só volta a active
+      // quando o Asaas confirmar (webhook) ou o admin liberar manualmente.
       sub.updatedAt = now();
       audit(user, 'billing.plan_changed', `"${workspace.name}" mudou para o plano ${plan.name}.`, workspace.id);
       saveDb();
@@ -3552,11 +4019,15 @@ async function handleApi(req, res, url) {
           social: { googleClientId: (db.settings.social || {}).googleClientId || '',
             hasGoogleSecret: Boolean((db.settings.social || {}).googleClientSecret),
             googleRedirectUri: (process.env.APP_URL || 'https://automacoes.technedigital.com.br') + '/auth/google/callback' } },
-        subscriptions: (db.subscriptions || []).map((sub) => ({
-          ...sub,
-          workspaceName: (db.workspaces.find((w) => w.id === sub.workspaceId) || {}).name || '',
-          workspaceActive: Boolean((db.workspaces.find((w) => w.id === sub.workspaceId) || {}).active),
-        })),
+        subscriptions: (db.subscriptions || []).map((sub) => {
+          const ws = db.workspaces.find((w) => w.id === sub.workspaceId);
+          return { ...sub,
+            workspaceName: (ws || {}).name || '',
+            workspaceActive: Boolean((ws || {}).active),
+            billingBlock: ws ? workspaceBlockInfo(ws) : null,
+            manualUnlockUntil: (ws && ws.manualUnlockUntil) || null,
+            manualBlock: Boolean(ws && ws.manualBlock) };
+        }),
         payments: (db.payments || []).slice(0, 100).map((p) => ({
           ...p,
           workspaceName: (db.workspaces.find((w) => w.id === p.workspaceId) || {}).name || '',
@@ -3638,6 +4109,9 @@ async function handleApi(req, res, url) {
       user: publicUser(user),
       workspace: publicWorkspace(workspace),
       workspaces: user.role === 'admin' ? db.workspaces.map(publicWorkspace) : undefined,
+      database: user.role === 'admin' ? databaseKind() : undefined,
+      billingBlock: user.role === 'admin' ? null : workspaceBlockInfo(workspace),
+      mustSetup2fa: mustSetup2fa(user),
     });
   }
 
@@ -3647,12 +4121,18 @@ async function handleApi(req, res, url) {
       return sendJson(res, 401, { ok: false, error: 'Senha atual incorreta.' });
     }
     const next = String(body.newPassword || '');
-    if (next.length < 8) return sendJson(res, 400, { ok: false, error: 'A nova senha precisa ter pelo menos 8 caracteres.' });
+    const pwError = strongPasswordError(next);
+    if (pwError) return sendJson(res, 400, { ok: false, error: pwError });
     const { salt, passwordHash } = hashPassword(next);
     user.salt = salt; user.passwordHash = passwordHash; user.mustChangePassword = false;
-    audit(user, 'auth.password_changed', `${user.email} trocou a própria senha.`);
+    ensureStateShape();
+    for (const rec of db.sessions) {
+      if (rec.userId === user.id && !rec.revokedAt) rec.revokedAt = now();
+    }
+    audit(user, 'auth.password_changed', `${user.email} trocou a própria senha (outras sessões revogadas).`);
+    const cookie = sessionCookie(user, req);
     saveDb();
-    return sendJson(res, 200, { ok: true }, { 'Set-Cookie': sessionCookie(user) });
+    return sendJson(res, 200, { ok: true }, { 'Set-Cookie': cookie });
   }
 
   /* ---------- administração de clientes (somente admin) ---------- */
@@ -3703,6 +4183,20 @@ async function handleApi(req, res, url) {
             `Cliente "${ws.name}" ${body.active ? 'ativado' : 'desativado'}.`, ws.id);
         }
         if (typeof body.name === 'string' && body.name.trim().length >= 2) ws.name = body.name.trim().slice(0, 120);
+        if (body.manualUnlock === true && !ws.isAdminWorkspace) {
+          ws.manualUnlockUntil = new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString();
+          ws.manualBlock = false;
+          audit(user, 'billing.manual_unlock', `"${ws.name}" liberado manualmente por 7 dias.`, ws.id);
+        }
+        if (body.manualBlock === true && !ws.isAdminWorkspace) {
+          ws.manualBlock = true;
+          ws.manualUnlockUntil = null;
+          audit(user, 'billing.manual_block', `"${ws.name}" bloqueado manualmente pelo admin.`, ws.id);
+        }
+        if (body.manualBlock === false && ws.manualBlock) {
+          ws.manualBlock = false;
+          audit(user, 'billing.manual_unblock', `Bloqueio manual de "${ws.name}" removido.`, ws.id);
+        }
         saveDb();
         return sendJson(res, 200, { client: publicWorkspace(ws) });
       }
@@ -3722,7 +4216,9 @@ async function handleApi(req, res, url) {
       }
     }
     if (parts[2] === 'audit' && req.method === 'GET') {
-      return sendJson(res, 200, { audit: db.audit.slice(0, 200) });
+      ensureStateShape();
+      return sendJson(res, 200, { audit: db.audit.slice(0, 200),
+        accessLog: db.accessLog.slice(0, 100), database: databaseKind() });
     }
     return sendJson(res, 404, { ok: false, error: 'Rota não encontrada.' });
   }
@@ -4163,6 +4659,8 @@ async function handleApi(req, res, url) {
       return sendJson(res, 200, { schedule: publicSchedule(schedule) });
     }
     if (req.method === 'POST' && parts[3] === 'publish-now') {
+      const block = workspaceBlockInfo(workspace);
+      if (block) return sendJson(res, 403, { ok: false, error: block.message });
       if (schedule.status === 'publicando' || schedule.status === 'publicado') {
         return sendJson(res, 409, { ok: false, error: 'Este agendamento já foi publicado ou está publicando.' });
       }
@@ -5159,6 +5657,12 @@ const PAGE = `<!doctype html>
       <label>Senha</label>
       <input type="password" id="loginPassword" autocomplete="current-password" placeholder="Sua senha"
         onkeydown="if(event.key==='Enter')doLogin()">
+      <div id="loginTotpWrap" style="display:none">
+        <label>Código de verificação (2FA)</label>
+        <input type="text" id="loginTotp" inputmode="numeric" autocomplete="one-time-code"
+          placeholder="Código de 6 dígitos ou de recuperação"
+          onkeydown="if(event.key==='Enter')doLogin()">
+      </div>
       <p id="loginError" class="warn" style="min-height:20px;margin:0 0 10px"></p>
       <button class="btn" onclick="doLogin()">Entrar na plataforma →</button>
       <a href="/auth/google" class="btn ghost" style="width:100%;display:block;text-align:center;margin-top:10px;text-decoration:none">Entrar com Google</a>
@@ -5242,7 +5746,7 @@ async function api(path,opts){
   var res=await fetch(path,Object.assign({headers:{'Content-Type':'application/json'}},opts||{}));
   var data=await res.json().catch(function(){return{}});
   if(res.status===401&&path!=='/api/login'){showLogin();throw new Error('nao autenticado')}
-  if(!res.ok)throw new Error(data.error||('Erro '+res.status));
+  if(!res.ok){var err=new Error(data.error||('Erro '+res.status));err.data=data;throw err}
   return data;
 }
 function showLogin(){
@@ -5264,11 +5768,19 @@ async function forgotPassword(ev){
 async function doLogin(){
   var email=document.getElementById('loginEmail').value;
   var password=document.getElementById('loginPassword').value;
+  var totpEl=document.getElementById('loginTotp');
+  var totp=totpEl?totpEl.value.trim():'';
   try{
-    await api('/api/login',{method:'POST',body:JSON.stringify({email:email,password:password})});
+    await api('/api/login',{method:'POST',body:JSON.stringify({email:email,password:password,totp:totp})});
     document.getElementById('loginError').textContent='';
     await boot();
-  }catch(e){document.getElementById('loginError').textContent=e.message}
+  }catch(e){
+    if(e.data&&e.data.needTotp){
+      document.getElementById('loginTotpWrap').style.display='block';
+      if(totpEl)totpEl.focus();
+    }
+    document.getElementById('loginError').textContent=e.message;
+  }
 }
 async function logout(){await fetch('/api/logout',{method:'POST'});location.reload()}
 async function boot(){
@@ -5288,6 +5800,16 @@ async function boot(){
     ? '<div class="banner">A conexão automática ainda não foi configurada no servidor (META_APP_ID/META_CONFIG_ID/META_REDIRECT_URI). Use a conexão manual por enquanto.</div>'
     : '<div class="banner">A conexão automática do Instagram está sendo preparada pela Techne. Fale com a gente para conectar a sua conta.</div>';
   else if(state.me.user.mustChangePassword)banner.innerHTML='<div class="banner">Você entrou com uma senha temporária. Troque sua senha em <strong>Minha conta</strong> para manter o acesso seguro.</div>';
+  if(state.me.mustSetup2fa){
+    banner.innerHTML='<div class="banner err">Segurança: ative a verificação em duas etapas (2FA) em <strong>Minha conta</strong> para continuar usando o painel.</div>';
+    state.section='settings';
+  }else if(state.me.billingBlock){
+    banner.innerHTML='<div class="banner err">'+esc(state.me.billingBlock.message)+' <button class="btn small" data-go="subscription" onclick="go(this.dataset.go)">Regularizar agora</button></div>';
+  }else if(isAdmin()&&state.me.database==='json'&&!ig){
+    banner.innerHTML='<div class="banner err">Atenção (admin): o banco está em <strong>arquivo JSON</strong>, não em Postgres. Configure <strong>DATABASE_URL</strong> no servidor para não depender só do volume. Backup e detalhes em Minha conta.</div>';
+  }
+  var social=new URLSearchParams(location.search).get('social');
+  if(social==='2fa')banner.innerHTML='<div class="banner">Sua conta tem verificação em duas etapas: entre com e-mail, senha e o código do app autenticador.</div>';
   if(ig)history.replaceState(null,'','/');
   renderChrome();
   render();
@@ -5524,6 +6046,18 @@ function go(section){toggleMenu(false);state.section=section;state.editing=null;
 async function render(){
   renderChrome();
   var el=document.getElementById('app');
+  if(state.me&&state.me.mustSetup2fa&&state.section!=='settings'){
+    state.section='settings';
+  }
+  if(state.me&&state.me.billingBlock&&!isAdmin()&&['subscription','settings'].indexOf(state.section)<0){
+    el.innerHTML='<div class="card" style="max-width:720px;margin:24px auto;text-align:center;padding:34px 26px">'
+      +'<div style="font-size:40px">⏸</div><h1 style="margin:10px 0">Automações pausadas</h1>'
+      +'<p class="muted" style="line-height:1.7">'+esc(state.me.billingBlock.message)+'</p>'
+      +'<p style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:18px">'
+      +'<button class="btn" data-go="subscription" onclick="go(this.dataset.go)">Ver minha assinatura e regularizar</button>'
+      +'<button class="btn ghost" data-go="settings" onclick="go(this.dataset.go)">Minha conta</button></p></div>';
+    return;
+  }
   try{
     if(state.section==='dashboard')await viewDashboard(el);
     else if(state.section==='campaigns')await viewCampaigns(el);
@@ -7121,13 +7655,18 @@ async function viewBilling(el){
     +'<button class="btn ghost" onclick="syncBilling()">Sincronizar faturas</button></div></div>'
 
     +'<div class="card" style="margin-bottom:16px"><h2>Assinaturas</h2>'
-    +(d.subscriptions.length?'<table><tr><th>Cliente</th><th>Status</th><th>Valor</th><th>Próximo vencimento</th><th>Última fatura</th><th>Conta</th></tr>'
+    +(d.subscriptions.length?'<div style="overflow-x:auto"><table><tr><th>Cliente</th><th>Status</th><th>Valor</th><th>Próximo vencimento</th><th>Última fatura</th><th>Automações</th><th>Ações</th></tr>'
       +d.subscriptions.map(function(x){
         return '<tr><td><strong>'+esc(x.workspaceName)+'</strong></td><td>'+payStatusBadge(x.status)+'</td>'
           +'<td>'+money(x.value)+'/mês</td><td>'+esc(x.nextDueDate||'—')+'</td>'
           +'<td>'+payStatusBadge(x.lastPaymentStatus)+'</td>'
-          +'<td>'+(x.workspaceActive?'<span class="badge on">● Ativa</span>':'<span class="badge off">● Bloqueada</span>')+'</td></tr>';
-      }).join('')+'</table>'
+          +'<td>'+(x.billingBlock?'<span class="badge off">⏸ Pausadas</span>'
+            :(x.manualUnlockUntil&&new Date(x.manualUnlockUntil)>new Date()?'<span class="badge warn">Liberado manual</span>':'<span class="badge on">● Rodando</span>'))+'</td>'
+          +'<td style="white-space:nowrap"><button class="btn ghost small" data-id="'+x.workspaceId+'" onclick="manualUnlockClient(this.dataset.id)">Liberar 7 dias</button> '
+          +(x.manualBlock?'<button class="btn ghost small" data-id="'+x.workspaceId+'" onclick="manualBlockClient(this.dataset.id,false)">Desbloquear</button>'
+            :'<button class="btn danger small" data-id="'+x.workspaceId+'" onclick="manualBlockClient(this.dataset.id,true)">Bloquear</button>')
+          +'</td></tr>';
+      }).join('')+'</table></div>'
       :'<p class="muted">Nenhuma assinatura ainda. Libere o cadastro online e compartilhe a página /cadastro.</p>')
     +'</div>'
 
@@ -7288,6 +7827,9 @@ async function viewSubscription(el){
   var d=await api(scoped('/api/subscription'));var sub=d.subscription;
   el.innerHTML='<h1>Minha assinatura</h1>'
     +'<p class="subtitle">Seu plano mensal da Techne Automações, faturas e opções de troca ou cancelamento.</p>'
+    +(d.billingBlock?'<div class="banner err">'+esc(d.billingBlock.message)+' Pague a fatura em aberto abaixo ou fale com a Techne.</div>':'')
+    +(!d.billingBlock&&d.manualUnlockUntil&&new Date(d.manualUnlockUntil)>new Date()
+      ?'<div class="banner">Suas automações foram liberadas manualmente pela Techne até <strong>'+fmtDate(d.manualUnlockUntil)+'</strong>. Regularize a assinatura para não pausar de novo.</div>':'')
     +(sub?'<div class="card" style="margin-bottom:16px"><h2>'+esc(sub.planName||'Plano mensal')+'</h2>'
       +'<p>'+payStatusBadge(sub.status)+' <strong>'+money(sub.value)+'/mês</strong>'
       +(sub.nextDueDate?' · próximo vencimento: <strong>'+esc(sub.nextDueDate)+'</strong>':'')+'</p>'
@@ -7541,7 +8083,7 @@ async function viewClients(el){
     +'<div class="row"><div><label>Empresa / cliente</label><input id="newWsName" placeholder="ex.: Clínica Sorriso"></div>'
     +'<div><label>Nome do usuário</label><input id="newUserName" placeholder="ex.: Maria Silva"></div></div>'
     +'<div class="row"><div><label>E-mail de acesso</label><input id="newUserEmail" type="email" placeholder="maria@clinicasorriso.com.br"></div>'
-    +'<div><label>Senha temporária</label><input id="newUserPassword" type="text" placeholder="Mínimo 8 caracteres"></div></div>'
+    +'<div><label>Senha temporária</label><input id="newUserPassword" type="text" placeholder="Mínimo 10 caracteres, com letra e número"></div></div>'
     +'<p class="muted">O cliente troca a senha no primeiro acesso. Passe a temporária por um canal seguro.</p>'
     +'<button class="btn" onclick="createClient()">+ Cadastrar cliente</button></div>'
     +d.clients.map(function(c){
@@ -7559,11 +8101,17 @@ async function viewClients(el){
         +'</div><div style="flex:0 0 auto;display:flex;flex-direction:column;gap:8px;align-items:flex-end">'
         +'<span class="badge '+(c.active?'on':'off')+'">● '+(c.active?'Ativo':'Desativado')+'</span>'
         +'<span class="badge '+(ig.status==='connected'?'on':'neutral')+'">⬢ '+(ig.status==='connected'?'Instagram conectado':'Sem Instagram')+'</span>'
+        +(c.billingBlock?'<span class="badge off">⏸ Automações pausadas ('+esc(c.billingBlock.status)+')</span>':'')
+        +(c.manualUnlockUntil&&new Date(c.manualUnlockUntil)>new Date()?'<span class="badge warn">Liberado manual até '+fmtDate(c.manualUnlockUntil)+'</span>':'')
         +'</div></div>'
         +'<div style="display:flex;gap:9px;flex-wrap:wrap;margin-top:14px">'
         +'<button class="btn ghost small" onclick="openClient(\\''+c.id+'\\')">Abrir espaço</button>'
         +(c.isAdminWorkspace?'':'<button class="btn '+(c.active?'danger':'ghost')+' small" onclick="toggleClient(\\''+c.id+'\\','+(!c.active)+')">'
           +(c.active?'Desativar cliente':'Reativar cliente')+'</button>')
+        +(c.isAdminWorkspace?'':'<button class="btn ghost small" data-id="'+c.id+'" onclick="manualUnlockClient(this.dataset.id)">Liberar automações por 7 dias</button>')
+        +(c.isAdminWorkspace?'':(c.manualBlock
+          ?'<button class="btn ghost small" data-id="'+c.id+'" onclick="manualBlockClient(this.dataset.id,false)">Remover bloqueio manual</button>'
+          :'<button class="btn danger small" data-id="'+c.id+'" onclick="manualBlockClient(this.dataset.id,true)">Bloquear automações</button>'))
         +'</div></div>';
     }).join('');
 }
@@ -7584,9 +8132,20 @@ async function toggleClient(id,active){
 function openClient(id){state.workspaceId=id;state.section='dashboard';render()}
 async function viewAudit(el){
   var d=await api('/api/admin/audit');
+  var access=d.accessLog||[];
   el.innerHTML='<h1>Trilha de <span class="grad">auditoria</span></h1>'
     +'<p class="subtitle">Logins, cadastros, conexões e ativações — visível só para o administrador.</p>'
-    +'<div class="card">'
+    +(d.database==='json'?'<div class="banner err">Banco em <strong>arquivo JSON</strong> (sem Postgres). Configure DATABASE_URL no servidor.</div>':'')
+    +'<div class="card" style="margin-bottom:16px"><h2>Acessos recentes (login)</h2>'
+    +(access.length?'<div style="overflow-x:auto"><table><tr><th>Quando</th><th>E-mail</th><th>Resultado</th><th>IP</th><th>Dispositivo</th></tr>'
+      +access.map(function(a){
+        return '<tr><td class="muted">'+fmtDate(a.at)+'</td><td>'+esc(a.email)+'</td>'
+          +'<td>'+(a.ok?'<span class="badge on">● entrou</span>':'<span class="badge off">● recusado</span>')
+          +' <span class="muted">'+esc(a.reason||'')+'</span></td>'
+          +'<td class="muted">'+esc(a.ip||'—')+'</td><td class="muted">'+esc(a.userAgent||'—')+'</td></tr>'}).join('')+'</table></div>'
+      :'<p class="muted">Nenhum acesso registrado ainda.</p>')
+    +'</div>'
+    +'<div class="card"><h2>Eventos</h2>'
     +(d.audit.length?'<table><tr><th>Quando</th><th>Quem</th><th>Ação</th><th>Detalhe</th></tr>'
       +d.audit.map(function(a){
         return '<tr><td class="muted">'+fmtDate(a.at)+'</td><td>'+esc(a.userEmail)+'</td>'
@@ -7606,10 +8165,12 @@ function viewSettings(el){
     +'<div class="card"><h2>Trocar senha</h2>'
     +(u.mustChangePassword?'<p class="warn">Você está com senha temporária. Troque agora.</p>':'')
     +'<label>Senha atual</label><input type="password" id="curPassword" autocomplete="current-password">'
-    +'<label>Nova senha</label><input type="password" id="newPassword" autocomplete="new-password" placeholder="Mínimo 8 caracteres">'
+    +'<label>Nova senha</label><input type="password" id="newPassword" autocomplete="new-password" placeholder="Mínimo 10 caracteres, com letra e número">'
     +'<button class="btn" onclick="changePassword()">Salvar nova senha</button></div></div>'
-    +(u.role==='admin'?'<div id="smtpCard" style="margin-top:16px"></div>':'');
-  if(u.role==='admin')loadSmtpCard();
+    +'<div id="securityCard" style="margin-top:16px"></div>'
+    +(u.role==='admin'?'<div id="systemCard" style="margin-top:16px"></div><div id="smtpCard" style="margin-top:16px"></div>':'');
+  loadSecurityCard();
+  if(u.role==='admin'){loadSystemCard();loadSmtpCard();}
 }
 async function loadSmtpCard(){
   var el=document.getElementById('smtpCard');if(!el)return;
@@ -7617,7 +8178,7 @@ async function loadSmtpCard(){
     var d=await api('/api/admin/smtp');var sm=d.smtp;
     el.innerHTML='<div class="card"><h2>E-mail da plataforma (SMTP)</h2>'
       +'<p class="muted" style="line-height:1.6">Usado para recuperação de senha e avisos. Banco de dados atual: <strong>'
-      +(d.database==='postgres'?'Postgres':'arquivo (configure DATABASE_URL)')+'</strong>.</p>'
+      +(d.database==='postgres'?'Postgres':'arquivo JSON — atenção: configure DATABASE_URL')+'</strong>.</p>'
       +'<div class="row"><div><label>Servidor SMTP</label><input id="smtpHost" value="'+esc(sm.host)+'" placeholder="ex.: smtp.hostinger.com"></div>'
       +'<div><label>Porta</label><input id="smtpPort" type="number" value="'+esc(sm.port)+'"></div></div>'
       +'<label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin:10px 0">'
@@ -7657,6 +8218,160 @@ async function changePassword(){
     state.me=await api('/api/me');render();
   }catch(e){toast(e.message)}
 }
+async function manualUnlockClient(id){
+  try{
+    await api('/api/admin/clients/'+id,{method:'PATCH',body:JSON.stringify({manualUnlock:true})});
+    toast('Automações liberadas por 7 dias.');render();
+  }catch(e){toast(e.message)}
+}
+async function manualBlockClient(id,on){
+  if(on&&!confirm('Bloquear as automações deste cliente agora? Agente, fluxos, disparos e agendamentos param.'))return;
+  try{
+    await api('/api/admin/clients/'+id,{method:'PATCH',body:JSON.stringify({manualBlock:on})});
+    toast(on?'Automações bloqueadas.':'Bloqueio manual removido.');render();
+  }catch(e){toast(e.message)}
+}
+async function loadSecurityCard(){
+  var el=document.getElementById('securityCard');if(!el)return;
+  try{
+    var d=await api('/api/security');
+    var html='<div class="card"><h2>Segurança da conta</h2>'
+      +'<h3 style="margin:14px 0 6px">Verificação em duas etapas (2FA)</h3>';
+    if(d.mustSetup2fa)html+='<div class="banner err">Ative o 2FA agora para continuar usando o painel (exigência do admin).</div>';
+    if(d.totpEnabled){
+      html+='<p><span class="badge on">● 2FA ativo</span> <span class="muted">desde '+fmtDate(d.totpEnabledAt)
+        +' · códigos de recuperação restantes: '+d.recoveryCodesLeft+'</span></p>'
+        +'<div class="row"><div><label>Senha atual</label><input type="password" id="totpDisablePassword" autocomplete="current-password"></div>'
+        +'<div><label>Código do app ou de recuperação</label><input type="text" id="totpDisableCode" autocomplete="one-time-code"></div></div>'
+        +'<button class="btn danger" onclick="disable2fa()">Desativar 2FA</button>';
+    }else{
+      html+='<p class="muted" style="line-height:1.65">Proteja sua conta com um código do app autenticador '
+        +'(Google Authenticator, Authy, 1Password etc.) além da senha.</p>'
+        +'<button class="btn" onclick="setup2fa()">Ativar 2FA</button>'
+        +'<div id="totpSetup"></div>';
+    }
+    if(d.isAdmin){
+      html+='<h3 style="margin:22px 0 6px">Exigência do super admin</h3>'
+        +'<label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin:10px 0">'
+        +'<input type="checkbox" id="requireAdmin2fa" style="width:auto;margin:0"'+(d.requireAdmin2fa?' checked':'')
+        +' onchange="saveRequireAdmin2fa(this.checked)"> Exigir 2FA do admin (força a ativação após o login)</label>';
+    }
+    html+='<h3 style="margin:22px 0 6px">Sessões ativas</h3>'
+      +(d.sessions.length?'<div style="overflow-x:auto"><table><tr><th>Dispositivo</th><th>IP</th><th>Entrou</th><th>Último acesso</th><th></th></tr>'
+        +d.sessions.map(function(x){
+          return '<tr><td>'+esc(x.userAgent||'Dispositivo')+(x.current?' <span class="badge on">esta sessão</span>':'')+'</td>'
+            +'<td class="muted">'+esc(x.ip||'—')+'</td><td class="muted">'+fmtDate(x.createdAt)+'</td>'
+            +'<td class="muted">'+fmtDate(x.lastSeenAt)+'</td>'
+            +'<td><button class="btn danger small" data-id="'+x.id+'" onclick="revokeSession(this.dataset.id)">Revogar</button></td></tr>'}).join('')
+        +'</table></div>'
+        :'<p class="muted">Nenhuma sessão registrada.</p>')
+      +'<p style="margin-top:12px"><button class="btn ghost" onclick="revokeOtherSessions()">Revogar todas as outras sessões</button></p>'
+      +'</div>';
+    el.innerHTML=html;
+  }catch(e){el.innerHTML=''}
+}
+async function setup2fa(){
+  try{
+    var d=await api('/api/security/2fa/setup',{method:'POST',body:'{}'});
+    document.getElementById('totpSetup').innerHTML=
+      '<div class="banner" style="margin-top:14px">No app autenticador, adicione uma conta manualmente com este segredo:'
+      +'<br><code style="font-size:17px;letter-spacing:1px">'+esc(d.secretFormatted)+'</code>'
+      +'<br><span class="muted">Ou toque neste link no celular: </span><a href="'+esc(d.otpauthUrl)+'">abrir no app autenticador</a>'
+      +'<br><span class="muted">Guarde o segredo em lugar seguro. Depois digite o código de 6 dígitos para confirmar.</span></div>'
+      +'<label>Código do app autenticador</label><input type="text" id="totpConfirmCode" inputmode="numeric" autocomplete="one-time-code" placeholder="000000">'
+      +'<button class="btn" onclick="confirm2fa()">Confirmar e ativar</button>';
+  }catch(e){toast(e.message)}
+}
+async function confirm2fa(){
+  try{
+    var d=await api('/api/security/2fa/confirm',{method:'POST',
+      body:JSON.stringify({code:document.getElementById('totpConfirmCode').value})});
+    state.me=await api('/api/me');
+    document.getElementById('banner').innerHTML='';
+    await loadSecurityCard();
+    var el=document.getElementById('securityCard');
+    el.insertAdjacentHTML('beforeend','<div class="banner ok" style="margin-top:14px"><strong>2FA ativado!</strong> '
+      +'Guarde estes códigos de recuperação agora — eles aparecem só desta vez e cada um serve uma única vez:'
+      +'<br><code style="font-size:16px;line-height:2">'+d.recoveryCodes.map(esc).join('<br>')+'</code></div>');
+    toast('2FA ativado. Guarde os códigos de recuperação.');
+  }catch(e){toast(e.message)}
+}
+async function disable2fa(){
+  try{
+    await api('/api/security/2fa/disable',{method:'POST',body:JSON.stringify({
+      password:document.getElementById('totpDisablePassword').value,
+      code:document.getElementById('totpDisableCode').value})});
+    toast('2FA desativado.');state.me=await api('/api/me');loadSecurityCard();
+  }catch(e){toast(e.message)}
+}
+async function saveRequireAdmin2fa(on){
+  try{
+    var d=await api('/api/security/require-admin-2fa',{method:'POST',body:JSON.stringify({enabled:on})});
+    toast(on?'Exigência de 2FA do admin ligada.':'Exigência de 2FA do admin desligada.');
+    state.me=await api('/api/me');
+    if(d.mustSetup2fa)render();else loadSecurityCard();
+  }catch(e){toast(e.message);loadSecurityCard()}
+}
+async function revokeSession(id){
+  try{
+    var d=await api('/api/security/sessions/'+id+'/revoke',{method:'POST',body:'{}'});
+    if(d.current){toast('Sessão atual revogada. Entrando de novo...');setTimeout(function(){location.reload()},600);return}
+    toast('Sessão revogada.');loadSecurityCard();
+  }catch(e){toast(e.message)}
+}
+async function revokeOtherSessions(){
+  try{
+    var d=await api('/api/security/sessions/revoke-others',{method:'POST',body:'{}'});
+    toast(d.revoked+' outra(s) sessão(ões) revogada(s).');loadSecurityCard();
+  }catch(e){toast(e.message)}
+}
+async function loadSystemCard(){
+  var el=document.getElementById('systemCard');if(!el)return;
+  try{
+    var d=await api('/api/admin/system');
+    el.innerHTML='<div class="card"><h2>Banco de dados e backup</h2>'
+      +(d.database==='postgres'
+        ?'<p><span class="badge on">● Postgres</span> <span class="muted">dados no banco, com cópia JSON no volume.</span></p>'
+        :'<div class="banner err">Banco em <strong>arquivo JSON</strong> (sem Postgres). Configure <strong>DATABASE_URL</strong> no servidor para não depender só do volume.</div>')
+      +'<p class="muted" style="line-height:1.65">Backup automático diário no servidor (retenção de 14 dias). '
+      +'O arquivo contém todos os dados e segredos da plataforma — guarde em lugar seguro e nunca compartilhe.</p>'
+      +'<p><button class="btn" onclick="downloadBackup()">Baixar backup agora</button></p>'
+      +'<h3 style="margin:20px 0 6px">Backups no servidor</h3>'
+      +(d.backups.length?'<div style="overflow-x:auto"><table><tr><th>Arquivo</th><th>Quando</th><th>Tamanho</th><th></th></tr>'
+        +d.backups.map(function(b){
+          return '<tr><td><code>'+esc(b.name)+'</code></td><td class="muted">'+fmtDate(b.at)+'</td>'
+            +'<td class="muted">'+Math.max(1,Math.round(b.size/1024))+' KB</td>'
+            +'<td><button class="btn ghost small" data-name="'+esc(b.name)+'" onclick="restoreBackup(this.dataset.name)">Restaurar</button></td></tr>'}).join('')
+        +'</table></div>'
+        :'<p class="muted">Nenhum backup ainda — o primeiro é criado na subida do servidor ou ao baixar.</p>')
+      +'<h3 style="margin:20px 0 6px">Restaurar de um arquivo baixado</h3>'
+      +'<label>Arquivo de backup (.json)</label><input type="file" id="restoreFile" accept=".json,application/json">'
+      +'<button class="btn danger" onclick="restoreBackupFile()">Restaurar arquivo enviado</button>'
+      +'<p class="muted" style="line-height:1.65">Restaurar substitui todos os dados atuais. Antes, o sistema guarda automaticamente um backup do estado atual (pré-restauração).</p>'
+      +'</div>';
+  }catch(e){el.innerHTML=''}
+}
+function downloadBackup(){window.location.href='/api/admin/backup/download'}
+async function restoreBackup(name){
+  var confirmText=prompt('Restaurar o backup '+name+'? Isso substitui todos os dados atuais. Digite RESTAURAR para confirmar:');
+  if(confirmText!=='RESTAURAR')return;
+  try{
+    var d=await api('/api/admin/backup/restore',{method:'POST',body:JSON.stringify({name:name,confirm:confirmText})});
+    toast(d.message);setTimeout(function(){location.reload()},900);
+  }catch(e){toast(e.message)}
+}
+async function restoreBackupFile(){
+  var input=document.getElementById('restoreFile');
+  if(!input.files||!input.files[0]){toast('Escolha o arquivo de backup primeiro.');return}
+  var confirmText=prompt('Restaurar este arquivo? Isso substitui todos os dados atuais. Digite RESTAURAR para confirmar:');
+  if(confirmText!=='RESTAURAR')return;
+  try{
+    var content=await input.files[0].text();
+    var d=await api('/api/admin/backup/restore',{method:'POST',body:JSON.stringify({content:content,confirm:confirmText})});
+    toast(d.message);setTimeout(function(){location.reload()},900);
+  }catch(e){toast(e.message)}
+}
+
 boot();
 </script>
 </body>
@@ -7759,14 +8474,14 @@ input{width:100%;padding:12px;border:1px solid #cfd9e4;border-radius:10px;font-s
 button{width:100%;margin-top:18px;padding:13px;border:0;border-radius:10px;background:#0e7490;color:#fff;font-weight:800;font-size:15px;cursor:pointer}
 #msg{margin-top:14px;font-size:14px;line-height:1.6}</style></head><body>
 <div class="card"><h1>Criar nova senha</h1>
-<p>Digite a nova senha da sua conta Techne Automações (mínimo 8 caracteres).</p>
+<p>Digite a nova senha da sua conta Techne Automações (mínimo 10 caracteres, com letra e número).</p>
 <label>Nova senha</label><input type="password" id="pw" autocomplete="new-password">
 <label>Repita a nova senha</label><input type="password" id="pw2" autocomplete="new-password">
 <button onclick="reset()">Salvar nova senha</button><div id="msg"></div></div>
 <script>
 async function reset(){
   var pw=document.getElementById('pw').value,pw2=document.getElementById('pw2').value,msg=document.getElementById('msg');
-  if(pw.length<8){msg.textContent='A senha precisa de pelo menos 8 caracteres.';return}
+  if(pw.length<10||!/[A-Za-z]/.test(pw)||!/\d/.test(pw)){msg.textContent='A senha precisa de pelo menos 10 caracteres, com letra e número.';return}
   if(pw!==pw2){msg.textContent='As senhas não conferem.';return}
   var token=new URLSearchParams(location.search).get('token')||'';
   var r=await fetch('/api/reset-password',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:token,password:pw})});
@@ -7792,7 +8507,7 @@ button{width:100%;margin-top:20px;padding:13px;border:0;border-radius:10px;backg
 <label>Seu nome</label><input id="name" placeholder="Nome completo">
 <label>E-mail</label><input id="email" type="email" placeholder="voce@empresa.com.br">
 <label>CPF ou CNPJ (para a cobrança)</label><input id="cpfCnpj" placeholder="Somente números">
-<label>Senha</label><input id="password" type="password" placeholder="Mínimo 8 caracteres">
+<label>Senha</label><input id="password" type="password" placeholder="Mínimo 10 caracteres, com letra e número">
 <label>Plano</label><select id="planId" style="width:100%;padding:12px;border:1px solid #cfd9e4;border-radius:10px;font-size:15px;background:#fff"></select>
 <button onclick="signup()">Criar conta e ir para o pagamento</button><div id="msg"></div>
 <p style="text-align:center"><a href="/" style="color:#0e7490;font-weight:700;text-decoration:none">Já tenho conta</a></p></div>
@@ -7833,7 +8548,8 @@ const server = http.createServer(async (req, res) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'same-origin');
     if (url.pathname === '/health') {
-      return sendJson(res, 200, { ok: true, app: 'Techne Automações' });
+      await dbReady;
+      return sendJson(res, 200, { ok: true, app: 'Techne Automações', db: databaseKind() });
     }
     if (url.pathname === '/webhook/instagram') return await handleWebhook(req, res, url);
     if (url.pathname === '/auth/instagram/connect') return handleInstagramConnect(req, res, url);
@@ -7928,7 +8644,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (subscription && ws && ['SUBSCRIPTION_DELETED', 'SUBSCRIPTION_INACTIVATED'].includes(event)) {
         const sub = (db.subscriptions || []).find((x) => x.workspaceId === ws.id);
-        if (sub) { sub.status = 'cancelled'; sub.updatedAt = now(); }
+        if (sub) { sub.status = 'cancelled'; sub.cancelledAt = sub.cancelledAt || now(); sub.updatedAt = now(); }
         audit(null, 'billing.subscription_cancelled', `Assinatura de "${ws.name}" cancelada no Asaas.`, ws.id);
       }
       console.log(`[asaas] webhook evento=${event} workspace=${ws ? ws.slug : '?'}`);
@@ -7970,6 +8686,12 @@ const server = http.createServer(async (req, res) => {
         const email = cleanEmail(info.email || '');
         if (!email) throw new Error('email');
         const existing = db.users.find((u) => u.email === email && u.active !== false);
+        if (existing && existing.totp && existing.totp.enabled) {
+          recordAccess(req, { email, userId: existing.id, ok: false, reason: 'google_2fa_exigido' });
+          saveDb();
+          res.writeHead(302, { Location: '/?social=2fa' });
+          return res.end();
+        }
         if (existing) {
           const ws = db.workspaces.find((w) => w.id === existing.workspaceId);
           if (existing.role !== 'admin' && (!ws || !ws.active)) {
@@ -7977,9 +8699,11 @@ const server = http.createServer(async (req, res) => {
             return res.end();
           }
           existing.lastLoginAt = now();
+          recordAccess(req, { email, userId: existing.id, ok: true, reason: 'login_google' });
           audit(existing, 'auth.login_google', `${email} entrou com Google.`);
+          const cookie = sessionCookie(existing, req);
           saveDb();
-          res.writeHead(302, { Location: '/', 'Set-Cookie': sessionCookie(existing) });
+          res.writeHead(302, { Location: '/', 'Set-Cookie': cookie });
           return res.end();
         }
         const params = new URLSearchParams({ nome: info.name || '', email });
@@ -8021,7 +8745,9 @@ dbReady.then(() => server.listen(PORT, () => {
   setInterval(() => { void runMetricsRefresh(); }, 6 * 3600 * 1000).unref();
   setTimeout(() => { void runMetricsRefresh(); }, 90 * 1000).unref();
   void runBroadcastScheduler();
-  console.log(`Techne Automações ouvindo na porta ${PORT} (dados em ${DATA_DIR})`);
+  maybeDailyBackup();
+  setInterval(maybeDailyBackup, 6 * 3600 * 1000).unref();
+  console.log(`Techne Automações ouvindo na porta ${PORT} (dados em ${DATA_DIR}, banco: ${databaseKind()})`);
   if (!ADMIN_EMAIL || !ADMIN_PASSWORD) {
     console.log('Aviso: ADMIN_EMAIL/ADMIN_PASSWORD não definidos; nenhum administrador será criado e o login ficará indisponível.');
   }
