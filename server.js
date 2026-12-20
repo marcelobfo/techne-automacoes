@@ -6901,6 +6901,26 @@ const PAGE = `<!doctype html>
   .login-hero{max-width:1180px;margin:0 auto;padding:26px 28px 70px;background:transparent;min-height:100%}
   .main .topbar{padding:18px 40px 18px 56px}
   .topbar-actions{display:flex;gap:10px;flex-wrap:wrap}
+  /* home: topo e rodape em largura total (100% da tela) */
+  #login{overflow-x:hidden}
+  #login>.topbar{width:100%;margin:0;position:relative;z-index:2;
+    padding:16px max(28px,calc((100% - 1180px)/2 + 28px))}
+  #login>.topbar .brand{padding:2px 0}
+  #login>.home-footer{width:100%;margin:0;position:relative;z-index:1;
+    background:#0d1830;border-top:1px solid rgba(103,232,249,.25);
+    padding:24px max(28px,calc((100% - 1180px)/2 + 28px)) 30px}
+  #login>.home-footer .features{margin:0;max-width:none}
+  @media (max-width:900px){
+    #login>.topbar{padding:14px 20px;flex-wrap:nowrap}
+    #login>.topbar .topbar-actions{flex-wrap:nowrap}
+    #login>.topbar .btn-cta,#login>.topbar .btn-ghost-dark{width:auto;padding:10px 14px;font-size:14px;white-space:nowrap}
+    #login>.home-footer{padding:20px 20px 26px}
+  }
+  @media (max-width:480px){
+    #login>.topbar{gap:8px}
+    #login>.topbar .brand .logo{font-size:13px}
+    #login>.topbar .btn-cta,#login>.topbar .btn-ghost-dark{padding:9px 11px;font-size:13px}
+  }
   .btn-cta{background:#0e7490;color:#fff;border:0;border-radius:11px;padding:13px 22px;font-weight:850;cursor:pointer;font-size:15px}
   .btn-cta:hover{background:#155e75}
   .btn-ghost-dark{background:transparent;color:#e6edf7;border:1px solid rgba(255,255,255,.35);border-radius:11px;padding:12px 20px;font-weight:800;cursor:pointer;font-size:15px}
@@ -7286,14 +7306,14 @@ const PAGE = `<!doctype html>
     <div class="glow g1"></div><div class="glow g2"></div>
     <div class="ring r1"></div><div class="ring r2"></div><div class="ring r3"></div>
   </div>
-  <section class="login-hero">
-    <div class="topbar">
-      <div class="brand"><div class="logo">TECHNE <span>AUTOMAÇÕES</span></div><small>TECHNE DIGITAL</small></div>
-      <div class="topbar-actions">
-        <button class="btn-ghost-dark" onclick="openLogin()">Entrar</button>
-        <a href="/cadastro" class="btn-cta" style="text-decoration:none">Criar minha conta</a>
-      </div>
+  <div class="topbar">
+    <div class="brand"><div class="logo">TECHNE <span>AUTOMAÇÕES</span></div><small>TECHNE DIGITAL</small></div>
+    <div class="topbar-actions">
+      <button class="btn-ghost-dark" onclick="openLogin()">Entrar</button>
+      <a href="/cadastro" class="btn-cta" style="text-decoration:none">Criar minha conta</a>
     </div>
+  </div>
+  <section class="login-hero">
     <h1>Seu Instagram atendendo, vendendo e postando <span class="grad">sozinho.</span></h1>
     <p>Enquanto você lê isto, alguém comentou no post de um concorrente e recebeu resposta em segundos. Com a Techne Automações, esse alguém é o seu cliente: comentário vira conversa, conversa vira lead e o post sai no horário — 24 horas por dia, sem você ficar preso no celular.</p>
     <div class="cta-row">
@@ -7405,12 +7425,14 @@ const PAGE = `<!doctype html>
         <button class="btn-ghost-dark" onclick="navigator.clipboard&&navigator.clipboard.writeText('https://automacoes.technedigital.com.br/');this.textContent='Link copiado ✓'">Copiar link</button>
       </div>
     </div>
+  </section>
+  <footer class="home-footer">
     <div class="features">
       <span>Automações no direct e comentários</span><span>Agendamento de posts e Reels</span>
       <span>WhatsApp</span><span>Agente de IA</span><span>Leads e caixa de entrada</span>
       <span>Integrações e webhook</span><span>Um espaço por cliente</span>
     </div>
-  </section>
+  </footer>
   <div class="modal-overlay" id="loginModal" onclick="if(event.target===this)closeLogin()">
     <div class="login-card">
       <button class="modal-close" onclick="closeLogin()" aria-label="Fechar">×</button>
