@@ -130,6 +130,7 @@ function emptyIntegrations() {
     zapier: { url: '' },
     crm: { url: '', provider: '' },
     asaas: { apiKey: '', environment: 'sandbox', webhookToken: '' },
+    emailSmtp: { host: '', port: 587, secure: false, user: '', pass: '', from: '' },
     quickReplies: ['Olá! Como posso ajudar?', 'Obrigado pelo contato! Já te respondo.', 'Pode me passar seu WhatsApp com DDD?'],
     followUp: { enabled: false, hours: 4, message: 'Oi {nome}! Passando para saber se ainda posso te ajudar. 😊' },
     businessHours: { enabled: false, start: '08:00', end: '18:00', days: [1, 2, 3, 4, 5],
@@ -170,6 +171,7 @@ function normalizeIntegrations(raw) {
       channels: { ...base.ai.channels, ...((raw.ai && raw.ai.channels) || {}) } },
     calendar: { ...base.calendar, ...(raw.calendar || {}) },
     asaas: { ...base.asaas, ...(raw.asaas || {}) },
+    emailSmtp: { ...base.emailSmtp, ...(raw.emailSmtp || {}) },
     quickReplies: Array.isArray(raw.quickReplies) ? raw.quickReplies.map((q) => String(q).slice(0, 500)).slice(0, 20) : base.quickReplies,
     followUp: { ...base.followUp, ...(raw.followUp || {}) },
     businessHours: { ...base.businessHours, ...(raw.businessHours || {}),
@@ -216,6 +218,10 @@ function publicIntegrations(workspace) {
     asaas: { environment: it.asaas.environment || 'sandbox', hasApiKey: Boolean(it.asaas.apiKey),
       hasWebhookToken: Boolean(it.asaas.webhookToken), configured: Boolean(it.asaas.apiKey),
       webhookUrl: (process.env.APP_URL || 'https://automacoes.technedigital.com.br') + '/webhook/asaas-vendas?workspaceId=' + workspace.id },
+    emailSmtp: { host: it.emailSmtp.host || '', port: it.emailSmtp.port || 587,
+      secure: Boolean(it.emailSmtp.secure), user: it.emailSmtp.user || '',
+      from: it.emailSmtp.from || '', hasPass: Boolean(it.emailSmtp.pass),
+      configured: Boolean(it.emailSmtp.host && it.emailSmtp.from) },
     calendar: { link: it.calendar.link, icalUrl: it.calendar.icalUrl || '', hasCalendlyToken: Boolean(it.calendar.calendlyToken), calendlyEventType: it.calendar.calendlyEventType || '', configured: Boolean(it.calendar.link || it.calendar.icalUrl || it.calendar.calendlyToken) },
     sheets: { url: it.sheets.url, configured: Boolean(it.sheets.url) },
     zapier: { url: it.zapier.url, configured: Boolean(it.zapier.url) },
@@ -1818,6 +1824,19 @@ async function runFlow(conv) {
         void sendWhatsAppText(ws, d.whatsapp, renderText(step.text, d));
       }
       advance();
+    } else if (step.type === 'email') {
+      const ws = db.workspaces.find((w) => w.id === conv.workspaceId);
+      const d = { ...(conv.state.data || {}), empresa: ws ? ws.name : '', link: (conv.state.data || {}).link || '' };
+      const to = cleanEmail(step.toMode === 'fixed' ? renderText(step.to || '', d) : (d.email || ''));
+      if (ws && isEmail(to)) {
+        void sendWorkspaceMail(ws, to, renderText(step.subject || 'Mensagem de {empresa}', d),
+          renderText(step.body || '', d), step.mode === 'html' ? 'html' : 'text')
+          .then((r) => console.log('[email-fluxo] workspace=' + ws.slug + ' envio ' + (r.ok ? 'ok' : 'pulado/sem SMTP')))
+          .catch((err) => console.error('[email-fluxo] falha workspace=' + ws.slug + ':', err.message));
+      } else {
+        console.log('[email-fluxo] sem destinatario valido; passo pulado.');
+      }
+      advance();
     } else if (step.type === 'ai') {
       const ws = db.workspaces.find((w) => w.id === conv.workspaceId);
       const d = conv.state.data || {};
@@ -2863,7 +2882,7 @@ function clientIp(req) {
 function sanitizeCampaign(input, workspaceId, existing) {
   const triggerType = input.trigger && input.trigger.type === 'comment' ? 'comment' : 'direct';
   const types = ['message', 'collect', 'tag', 'link', 'whatsapp', 'webhook', 'sheets',
-    'zapier', 'crm', 'ai', 'calendar', 'save', 'setfield'];
+    'zapier', 'crm', 'ai', 'calendar', 'save', 'setfield', 'email'];
   const steps = Array.isArray(input.steps) ? input.steps.slice(0, 30).map((s, i) => {
     if (!s || typeof s !== 'object') return { id: 'step-' + i, type: 'message', text: '', buttons: [] };
     const step = {
@@ -2885,6 +2904,12 @@ function sanitizeCampaign(input, workspaceId, existing) {
       step.text = String(s.text || s.prompt || '').slice(0, 1000);
       step.prompt = String(s.prompt || s.text || '').slice(0, 1000);
       step.fallback = String(s.fallback || '').slice(0, 1000);
+    } else if (step.type === 'email') {
+      step.toMode = s.toMode === 'fixed' ? 'fixed' : 'lead';
+      step.to = String(s.to || '').slice(0, 200);
+      step.subject = String(s.subject || '').slice(0, 200);
+      step.mode = s.mode === 'html' ? 'html' : 'text';
+      step.body = String(s.body || '').slice(0, 20000);
     } else if (['webhook', 'sheets', 'zapier', 'crm'].includes(step.type)) {
       step.url = String(s.url || '').slice(0, 500);
       step.event = String(s.event || 'lead.criado').slice(0, 60);
@@ -3076,6 +3101,47 @@ async function sendMail(to, subject, text, html) {
   });
   await transport.sendMail({ from: smtp.from, to, subject,
     text: stripRichMarkup(text), html: html || emailHtmlFromText(text) });
+  return { ok: true };
+}
+function sanitizeEmailHtml(html) {
+  let out = String(html || '').slice(0, 30000);
+  out = out.replace(/<\s*(script|style|iframe|object|embed|form|link|meta|title)[\s\S]*?(?:<\/\s*\1\s*>|\/>)/gi, '');
+  out = out.replace(/<!--[\s\S]*?-->/g, '');
+  out = out.replace(/<(\/?)([a-zA-Z][a-zA-Z0-9]*)((?:\s+[^<>]*)?)>/g, (m, slash, tag, attrs) => {
+    const t = tag.toLowerCase();
+    const allowed = ['p','br','strong','b','em','i','u','s','ul','ol','li','a','h1','h2','h3','blockquote','span','div'];
+    if (!allowed.includes(t)) return '';
+    if (slash) return '</' + t + '>';
+    if (t === 'br') return '<br>';
+    if (t === 'a') {
+      const hrefM = /href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs || '');
+      const href = hrefM ? (hrefM[1] || hrefM[2] || hrefM[3] || '') : '';
+      if (/^(https?:\/\/|mailto:)/i.test(href)) {
+        return '<a href="' + escapeHtmlServer(href) + '" style="color:#0e7490">';
+      }
+      return '<a>';
+    }
+    return '<' + t + '>';
+  });
+  return out;
+}
+async function sendWorkspaceMail(workspace, to, subject, body, mode) {
+  const smtp = getIntegrations(workspace).emailSmtp || {};
+  if (!smtp.host || !smtp.from) {
+    console.log('[email-fluxo] SMTP do workspace nao configurado workspace=' + workspace.slug);
+    return { ok: false, skipped: true, error: 'Configure seu e-mail (SMTP) em Integrações → E-mail (SMTP) antes de enviar.' };
+  }
+  const nodemailer = require('nodemailer');
+  const transport = nodemailer.createTransport({
+    host: smtp.host, port: Number(smtp.port) || 587, secure: Boolean(smtp.secure),
+    auth: smtp.user ? { user: smtp.user, pass: smtp.pass } : undefined,
+  });
+  const isHtml = mode === 'html';
+  const html = isHtml ? sanitizeEmailHtml(body) : emailHtmlFromText(body);
+  const text = isHtml
+    ? sanitizeEmailHtml(body).replace(/<br\s*\/?>/gi, '\n').replace(/<\/p>/gi, '\n\n').replace(/<[^>]+>/g, '')
+    : stripRichMarkup(body);
+  await transport.sendMail({ from: smtp.from, to, subject, text, html });
   return { ok: true };
 }
 /* Envia um modelo sem nunca derrubar o fluxo chamador. */
@@ -5950,13 +6016,29 @@ async function handleApi(req, res, url) {
     if (req.method === 'GET' && !parts[2]) {
       const pub = publicIntegrations(workspace);
       const limited = clientRoleOf(user) === 'owner'
-        ? { asaas: pub.asaas, quickReplies: pub.quickReplies }
+        ? { asaas: pub.asaas, emailSmtp: pub.emailSmtp, quickReplies: pub.quickReplies }
         : { quickReplies: pub.quickReplies };
       return sendJson(res, 200, { integrations: isAdminUser ? pub : limited });
     }
     if (!isAdminUser && !(req.method === 'PUT' && !parts[2]) &&
-        !(req.method === 'POST' && parts[2] === 'asaas' && parts[3] === 'test')) {
+        !(req.method === 'POST' && parts[2] === 'asaas' && parts[3] === 'test') &&
+        !(req.method === 'POST' && parts[2] === 'email' && parts[3] === 'test')) {
       return sendJson(res, 403, { ok: false, error: 'Integrações são configuradas pela Techne. Fale com a gente para conectar uma ferramenta.' });
+    }
+    if (req.method === 'POST' && parts[2] === 'email' && parts[3] === 'test') {
+      if (!isAdminUser && clientRoleOf(user) !== 'owner') {
+        return sendJson(res, 403, { ok: false, error: 'Só o dono da conta configura o e-mail.' });
+      }
+      try {
+        const sent = await sendWorkspaceMail(workspace, user.email,
+          'Teste de e-mail — ' + workspace.name,
+          'Olá!\n\nSeu e-mail (SMTP) está configurado e o passo Enviar e-mail do fluxo já pode usar esta caixa.\n\n' + workspace.name, 'text');
+        if (!sent.ok) return sendJson(res, 400, { ok: false, error: sent.error || 'Configure servidor SMTP e remetente antes de testar.' });
+        audit(user, 'integrations.email_test', `E-mail de teste enviado em "${workspace.name}".`, workspace.id);
+        return sendJson(res, 200, { ok: true });
+      } catch (err) {
+        return sendJson(res, 400, { ok: false, error: 'Não consegui enviar: ' + err.message + '. Confira servidor, porta, usuário e senha.' });
+      }
     }
     if (req.method === 'POST' && parts[2] === 'asaas' && parts[3] === 'test') {
       const body = await readBody(req).catch(() => ({}));
@@ -5967,7 +6049,9 @@ async function handleApi(req, res, url) {
     }
     if (req.method === 'PUT' && !parts[2]) {
       const rawBody = await readBody(req);
-      const body = isAdminUser ? rawBody : { asaas: rawBody.asaas, quickReplies: rawBody.quickReplies };
+      const body = isAdminUser ? rawBody
+        : { asaas: rawBody.asaas, quickReplies: rawBody.quickReplies,
+            emailSmtp: clientRoleOf(user) === 'owner' ? rawBody.emailSmtp : undefined };
       const it = getIntegrations(workspace);
       const changed = [];
       const validUrl = (v) => {
@@ -6080,6 +6164,18 @@ async function handleApi(req, res, url) {
           it.asaas.webhookToken = String(body.asaas.webhookToken).trim();
         }
         changed.push('Asaas (vendas)');
+      }
+      if (body.emailSmtp && typeof body.emailSmtp === 'object') {
+        const sm = body.emailSmtp;
+        it.emailSmtp.host = String(sm.host || '').trim().slice(0, 200);
+        it.emailSmtp.port = Math.min(65535, Math.max(1, Number(sm.port) || 587));
+        it.emailSmtp.secure = Boolean(sm.secure);
+        it.emailSmtp.user = String(sm.user || '').trim().slice(0, 200);
+        it.emailSmtp.from = String(sm.from || '').trim().slice(0, 200);
+        const pass = String(sm.pass || '');
+        if (pass) it.emailSmtp.pass = pass;
+        if (sm.clearPass) it.emailSmtp.pass = '';
+        changed.push('e-mail (SMTP)');
       }
       if (Array.isArray(body.quickReplies)) {
         it.quickReplies = body.quickReplies.map((q) => String(q).trim().slice(0, 500)).filter(Boolean).slice(0, 20);
@@ -7041,6 +7137,7 @@ const PAGE = `<!doctype html>
     border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow);padding:8px;
     max-width:min(340px,calc(100vw - 24px));max-height:min(320px,60vh);overflow-y:auto}
   .rich-pop[hidden]{display:none!important}
+  .rich-pop:not(.rich-open){display:none!important}
   .rich-pop.emoji:not([hidden]){display:grid;grid-template-columns:repeat(8,36px);gap:2px}
   .rich-pop.emoji button{width:36px;height:36px;font-size:18px;background:transparent;
     border:0;border-radius:8px;cursor:pointer}
@@ -7316,6 +7413,7 @@ var HELP_TEXTS={
 'favicon':{t:'Favicon do site',h:'<p>Ícone que aparece na aba do navegador, nos favoritos e ao compartilhar o link.</p><p>Envie uma imagem quadrada (PNG, JPG, WEBP, SVG ou ICO, até 2 MB), de preferência 512×512. Para voltar ao ícone padrão da Techne, use o botão de restaurar.</p>'},
 'lgpd':{t:'Privacidade e seus dados',h:'<p>Você pode exportar os dados deste espaço e solicitar a exclusão definitiva da conta.</p><p>A exportação baixa um arquivo com campanhas, leads, contatos e conversas, sem senhas nem chaves. A exclusão apaga o espaço e todos os dados dele, após confirmação.</p>'},
 'modelos-email':{t:'Modelos de e-mail',h:'<p>Textos dos e-mails automáticos: recuperação de senha, boas-vindas e avisos de pagamento.</p><p>Use as variáveis indicadas em cada modelo, como nome e link, que são trocadas pelos dados reais no envio.</p>'},
+'email-smtp':{t:'E-mail da sua empresa (SMTP)',h:'<p>Caixa de e-mail da sua empresa para o passo <strong>Enviar e-mail</strong> dos fluxos. Cada empresa usa a sua, isolada das demais.</p><ol><li>Preencha servidor, porta, usuário e senha da sua caixa (ex.: Hostinger, Google Workspace, Outlook).</li><li>Informe o remetente que o cliente vai ver.</li><li>Salve e clique em <strong>Enviar e-mail de teste</strong>.</li></ol><p>A senha fica guardada criptografada e nunca aparece na tela. Porta 587 sem SSL ou 465 com SSL são os padrões mais comuns.</p>'},
 'smtp':{t:'E-mail da plataforma (SMTP)',h:'<p>Servidor que envia os e-mails da plataforma: recuperação de senha, boas-vindas e avisos de pagamento.</p><ol><li>Preencha servidor, porta, usuário e senha da caixa de e-mail.</li><li>Salve e envie um e-mail de teste para conferir.</li></ol><p>Sem SMTP configurado, os e-mails não saem e a recuperação de senha não funciona para o cliente.</p>'},
 '2fa':{t:'Segurança da conta',h:'<p>A verificação em duas etapas (2FA) pede um código do app autenticador além da senha, protegendo a conta mesmo se a senha vazar.</p><p>Guarde os códigos de recuperação em lugar seguro: são eles que destravam o acesso se você perder o celular. Aqui você também vê e revoga as sessões ativas.</p>'},
 'backup':{t:'Banco de dados e backup',h:'<p>Backup automático diário no servidor, com a retenção configurada nesta tela. Você também pode baixar um backup agora e guardar fora do servidor.</p><p>Restaurar substitui todos os dados atuais. Antes, o sistema guarda automaticamente um backup do estado atual, por segurança.</p><p>Os campos de encarregado, razão social e CNPJ alimentam as páginas de Privacidade, Termos e Compartilhamento de dados.</p>'}
@@ -7559,7 +7657,7 @@ function enhanceRichField(field){
   var max=Number(field.getAttribute('data-max')||field.getAttribute('maxlength')||0);
   if(max){counter=document.createElement('div');counter.className='rich-counter'}
   var emojiPop=document.createElement('div');
-  emojiPop.className='rich-pop emoji';emojiPop.hidden=true;
+  emojiPop.className='rich-pop emoji';emojiPop.hidden=true;emojiPop.style.display='none';
   RICH_EMOJIS.forEach(function(e){
     var b=document.createElement('button');b.type='button';b.textContent=e;b.title=e;
     b.addEventListener('mousedown',function(ev){ev.preventDefault()});
@@ -7573,7 +7671,7 @@ function enhanceRichField(field){
   var vars=(field.getAttribute('data-vars')||'').split(',').map(function(v){return v.trim()}).filter(Boolean);
   if(vars.length){
     varPop=document.createElement('div');
-    varPop.className='rich-pop vars';varPop.hidden=true;
+    varPop.className='rich-pop vars';varPop.hidden=true;varPop.style.display='none';
     vars.forEach(function(v){
       var token=v.charAt(0)==='{'?v:'{'+v+'}';
       var b=document.createElement('button');b.type='button';
@@ -7588,7 +7686,8 @@ function enhanceRichField(field){
   }
   function closePops(except){
     var all=document.querySelectorAll('.rich-pop');
-    for(var i=0;i<all.length;i++)all[i].hidden=all[i]!==except;
+    for(var i=0;i<all.length;i++){var open=all[i]===except;all[i].hidden=!open;
+      all[i].classList.toggle('rich-open',open);all[i].style.display=open?'':'none';}
     if(emojiBtn)emojiBtn.setAttribute('aria-expanded',except===emojiPop?'true':'false');
     if(varBtn)varBtn.setAttribute('aria-expanded',varPop&&except===varPop?'true':'false');
   }
@@ -7665,7 +7764,7 @@ function enhanceRichField(field){
     document.addEventListener('keydown',function(ev){
       if(ev.key!=='Escape')return;
       var all=document.querySelectorAll('.rich-pop');
-      for(var i=0;i<all.length;i++)all[i].hidden=true;
+      for(var i=0;i<all.length;i++){all[i].hidden=true;all[i].classList.remove('rich-open');all[i].style.display='none';}
       var btns=document.querySelectorAll('.rich-btn[aria-expanded="true"]');
       for(var j=0;j<btns.length;j++)btns[j].setAttribute('aria-expanded','false');
     });
@@ -8101,7 +8200,7 @@ function stepFields(step,i){
   var type='<label>Tipo do passo</label><select onchange="setStepType('+i+',this.value)">'
     +[['message','💬 Mensagem'],['collect','✎ Coletar dado'],['tag','🏷 Aplicar tag'],['link','↗ Mensagem final com link'],
       ['whatsapp','🟢 Enviar WhatsApp'],['webhook','⇄ Webhook'],['sheets','▦ Google Sheets'],['zapier','⚡ Zapier / Make'],
-      ['crm','◎ CRM / e-mail marketing'],['ai','✦ Agente de IA responde'],['calendar','▤ Link de agendamento'],
+      ['crm','◎ CRM / e-mail marketing'],['email','✉ Enviar e-mail'],['ai','✦ Agente de IA responde'],['calendar','▤ Link de agendamento'],
       ['setfield','✎ Salvar dado no lead']]
       .map(function(o){return '<option value="'+o[0]+'"'+(step.type===o[0]?' selected':'')+'>'+o[1]+'</option>'}).join('')+'</select>';
   var body='';
@@ -8119,6 +8218,17 @@ function stepFields(step,i){
   }else if(step.type==='whatsapp'){
     body='<p class="muted" style="line-height:1.6">Envia pelo WhatsApp oficial da empresa para o número coletado no fluxo (use um passo Coletar dado → WhatsApp antes). Texto livre só dentro da janela de 24h.</p>'
       +'<label>Mensagem do WhatsApp (use {nome} se quiser)</label><textarea rows="3" data-rich data-vars="nome,empresa,email,link" data-max="1000" oninput="state.editing.steps['+i+'].text=this.value">'+esc(step.text||'')+'</textarea>';
+  }else if(step.type==='email'){
+    body='<p class="muted" style="line-height:1.6">Envia e-mail pela caixa da sua empresa. Configure antes em Integrações → E-mail (SMTP). Sem SMTP, o passo é pulado e registrado, sem travar a conversa.</p>'
+      +'<label>Destinatário</label><select onchange="state.editing.steps['+i+'].toMode=this.value;render()">'
+      +[['lead','E-mail do lead/contato coletado no fluxo'],['fixed','E-mail fixo']].map(function(o){return '<option value="'+o[0]+'"'+((step.toMode||'lead')===o[0]?' selected':'')+'>'+o[1]+'</option>'}).join('')+'</select>'
+      +((step.toMode==='fixed')?'<label>E-mail fixo</label><input value="'+esc(step.to||'')+'" oninput="state.editing.steps['+i+'].to=this.value" placeholder="contato@suaempresa.com.br">':'')
+      +'<label>Assunto</label><input data-rich data-vars="nome,empresa" maxlength="200" value="'+esc(step.subject||'')+'" oninput="state.editing.steps['+i+'].subject=this.value" placeholder="Obrigado pelo contato, {nome}!">'
+      +'<label>Formato do corpo</label><select onchange="state.editing.steps['+i+'].mode=this.value;render()">'
+      +[['text','Texto (editor visual)'],['html','HTML (código)']].map(function(o){return '<option value="'+o[0]+'"'+((step.mode||'text')===o[0]?' selected':'')+'>'+o[1]+'</option>'}).join('')+'</select>'
+      +(step.mode==='html'
+        ?'<label>HTML do e-mail (use {nome}, {empresa}, {email}, {link})</label><textarea rows="8" oninput="state.editing.steps['+i+'].body=this.value" placeholder="<p>Olá, {nome}!</p>">'+esc(step.body||'')+'</textarea><p class="muted">Scripts e códigos perigosos são removidos automaticamente no envio.</p>'
+        :'<label>Corpo do e-mail</label><textarea rows="6" data-rich data-vars="nome,empresa,email,link" oninput="state.editing.steps['+i+'].body=this.value" placeholder="Olá, {nome}! Obrigado pelo contato com a {empresa}.">'+esc(step.body||'')+'</textarea>');
   }else if(step.type==='webhook'){
     body='<p class="muted" style="line-height:1.6">Avisa outra ferramenta (POST JSON) com os dados coletados até aqui. Deixe a URL vazia para usar o webhook de Integrações.</p>'
       +'<label>URL do webhook (opcional)</label><input value="'+esc(step.url||'')+'" oninput="state.editing.steps['+i+'].url=this.value" placeholder="https://...">';
@@ -8148,6 +8258,7 @@ function setStepType(i,type){
   var defaults={message:{type:'message',text:'',buttons:[]},collect:{type:'collect',field:'nome',prompt:''},
     tag:{type:'tag',tag:''},link:{type:'link',text:'',url:''},whatsapp:{type:'whatsapp',text:''},
     webhook:{type:'webhook',url:''},sheets:{type:'sheets'},zapier:{type:'zapier'},crm:{type:'crm'},
+    email:{type:'email',toMode:'lead',to:'',subject:'',mode:'text',body:''},
     ai:{type:'ai',prompt:'',fallback:''},calendar:{type:'calendar',text:'Agende aqui:'},
     setfield:{type:'setfield',field:'interesse',value:''}};
   var old=state.editing.steps[i];
@@ -8159,7 +8270,7 @@ function addStep(){state.editing.steps.push({type:'message',text:'',buttons:[]})
 
 var STEP_LABELS={message:'💬 Mensagem',collect:'✎ Coletar dado',tag:'🏷 Tag',link:'🔗 Link final',
   whatsapp:'🟢 WhatsApp',webhook:'⇄ Webhook',sheets:'▦ Google Sheets',zapier:'⚡ Zapier/Make',
-  crm:'◎ CRM',ai:'✦ Agente de IA',calendar:'▤ Agendamento',setfield:'✎ Salvar dado',save:'✎ Salvar dado'};
+  crm:'◎ CRM',email:'✉ Enviar e-mail',ai:'✦ Agente de IA',calendar:'▤ Agendamento',setfield:'✎ Salvar dado',save:'✎ Salvar dado'};
 function ensureStepIds(c){
   c.steps.forEach(function(st,i){
     if(!st.id)st.id='step-'+Date.now().toString(36)+'-'+i;
@@ -8175,7 +8286,7 @@ function editCampaignVisual(id){
   render();
 }
 function stepSummary(st){
-  return st.text||st.prompt||st.tag||st.url||st.value||(st.buttons&&st.buttons.join(' · '))||'Clique para editar';
+  return st.subject||st.text||st.prompt||st.tag||st.url||st.value||(st.buttons&&st.buttons.join(' · '))||'Clique para editar';
 }
 function flowArrows(c){
   var paths='';
@@ -8237,6 +8348,7 @@ function addFlowStep(type){
   var defaults={message:{type:'message',text:'',buttons:[]},collect:{type:'collect',field:'nome',prompt:''},
     tag:{type:'tag',tag:''},link:{type:'link',text:'',url:''},whatsapp:{type:'whatsapp',text:''},
     webhook:{type:'webhook',url:''},sheets:{type:'sheets'},zapier:{type:'zapier'},crm:{type:'crm'},
+    email:{type:'email',toMode:'lead',to:'',subject:'',mode:'text',body:''},
     ai:{type:'ai',prompt:'',fallback:''},calendar:{type:'calendar',text:'Agende aqui:'},
     setfield:{type:'setfield',field:'interesse',value:''}};
   var st=Object.assign({},defaults[type]||defaults.message);
@@ -9098,6 +9210,29 @@ function asaasCard(it){
     +'<div style="display:flex;gap:9px;flex-wrap:wrap"><button class="btn" onclick="saveAsaas()">Salvar</button>'
     +'<button class="btn ghost" onclick="testAsaas()">Testar conexão</button></div></div>';
 }
+function emailSmtpCard(it){
+  var m=it.emailSmtp||{};
+  return '<div class="card"><div class="row"><div><h2>E-mail (SMTP) '+infoBtn('email-smtp')+'</h2></div>'
+    +'<div style="flex:0 0 auto">'+intStatus(m.configured)+'</div></div>'
+    +'<label>Servidor SMTP</label><input id="emHost" value="'+esc(m.host||'')+'" placeholder="ex.: smtp.hostinger.com">'
+    +'<div class="row"><div><label>Porta</label><input id="emPort" type="number" value="'+esc(m.port||587)+'"></div>'
+    +'<div><label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin-top:34px"><input type="checkbox" id="emSecure" style="width:auto;margin:0"'+(m.secure?' checked':'')+'> SSL (porta 465)</label></div></div>'
+    +'<label>Usuário</label><input id="emUser" value="'+esc(m.user||'')+'" placeholder="contato@suaempresa.com.br">'
+    +'<label>Senha do e-mail</label><input id="emPass" type="password" autocomplete="off" placeholder="'+(m.hasPass?'Senha configurada — deixe vazio para manter':'Senha da caixa de e-mail')+'">'
+    +'<label>Remetente (de)</label><input id="emFrom" value="'+esc(m.from||'')+'" placeholder="Sua Empresa <contato@suaempresa.com.br>">'
+    +'<div style="display:flex;gap:9px;flex-wrap:wrap;margin-top:10px"><button class="btn" onclick="saveEmailSmtp()">Salvar</button>'
+    +'<button class="btn ghost" onclick="testEmailSmtp()">Enviar e-mail de teste</button></div></div>';
+}
+function saveEmailSmtp(){
+  saveIntegration({emailSmtp:{host:document.getElementById('emHost').value,
+    port:Number(document.getElementById('emPort').value),secure:document.getElementById('emSecure').checked,
+    user:document.getElementById('emUser').value,pass:document.getElementById('emPass').value,
+    from:document.getElementById('emFrom').value}},'Pronto! E-mail salvo.');
+}
+async function testEmailSmtp(){
+  try{await api(scoped('/api/integrations/email/test'),{method:'POST',body:'{}'});
+    toast('E-mail de teste enviado para você. Confira a caixa de entrada.')}catch(e){toast(e.message)}
+}
 function saveAsaas(){
   saveIntegration({asaas:{environment:document.getElementById('asaasEnv').value,
     apiKey:document.getElementById('asaasKey').value,
@@ -9111,7 +9246,7 @@ async function viewIntegrations(el){
   var d=await api(scoped('/api/integrations'));var it=d.integrations;
   if(!isAdmin()){
     el.innerHTML='<h1>Integrações</h1><p class="subtitle">Configure aqui o recebimento das suas vendas pelo chat.</p>'
-      +'<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr))">'+asaasCard(it)+'</div>';
+      +'<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr))">'+asaasCard(it)+emailSmtpCard(it)+'</div>';
     return;
   }
   var ev=function(name,label){
@@ -9200,7 +9335,7 @@ async function viewIntegrations(el){
     +'<button class="btn" onclick="saveAi()">Salvar</button>'
     +'<button class="btn ghost" onclick="testIntegration(\\'ai\\')">Testar chave</button></div></div>'
 
-    +asaasCard(it)
+    +asaasCard(it)+emailSmtpCard(it)
     +'<div class="card"><div class="row"><div><h2>Atendimento: follow-up, horário e respostas rápidas '+infoBtn('atendimento')+'</h2>'
     +'</div>'
     +'<div style="flex:0 0 auto">'+intStatus(it.followUp.enabled||it.businessHours.enabled)+'</div></div>'
