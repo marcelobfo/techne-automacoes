@@ -3223,6 +3223,131 @@ function applyPaymentStatus(workspace, payment, event) {
   }
 }
 
+
+function activateWorkspaceBilling(workspace, sub, reason) {
+  if (!workspace) return false;
+  if (!Array.isArray(db.subscriptions)) db.subscriptions = [];
+  const rec = sub || db.subscriptions.find((x) => x.workspaceId === workspace.id);
+  if (rec) {
+    rec.status = 'active';
+    rec.pastDueSince = null;
+    rec.updatedAt = now();
+  }
+  const wasActive = Boolean(workspace.active);
+  workspace.active = true;
+  workspace.pendingPayment = false;
+  if (!wasActive) {
+    audit(null, 'billing.activated',
+      `Pagamento confirmado (${reason || 'Asaas'}): "${workspace.name}" ativado.`, workspace.id);
+  }
+  return true;
+}
+
+let billingSyncRunning = false;
+let billingSyncLastAt = 0;
+/* Rede de segurança: webhook pode não chegar (URL/token/eventos no Asaas)
+ * ou chegar sem vínculo completo (checkout cria cliente/assinatura novos).
+ * Consulta só assinaturas não ativas, no máximo a cada 2 min no automático. */
+async function syncBillingSubscriptions(reason, force) {
+  const b = billingSettings();
+  if (!b.apiKey || billingSyncRunning) return { updated: 0, activated: 0, skipped: true };
+  const nowMs = Date.now();
+  if (!force && nowMs - billingSyncLastAt < 2 * 60 * 1000) {
+    return { updated: 0, activated: 0, skipped: true };
+  }
+  const pending = (db.subscriptions || []).filter((sub) =>
+    sub && sub.status !== 'active' && sub.status !== 'cancelled' &&
+    (sub.checkoutId || sub.subscriptionId || sub.customerId)).slice(0, 50);
+  if (!pending.length) { billingSyncLastAt = nowMs; return { updated: 0, activated: 0 }; }
+  billingSyncRunning = true;
+  billingSyncLastAt = nowMs;
+  let updated = 0; let activated = 0;
+  try {
+    for (const sub of pending) {
+      const ws = db.workspaces.find((w) => w.id === sub.workspaceId);
+      if (!ws) continue;
+      const wasActive = sub.status === 'active' && ws.active;
+      try {
+        if (sub.checkoutPaidAt && sub.status !== 'active') {
+          activateWorkspaceBilling(ws, sub, 'checkout pago');
+        }
+        if (sub.checkoutId) {
+          const co = await asaasFetch(`/checkouts/${encodeURIComponent(sub.checkoutId)}`);
+          if (co.ok && co.data) {
+            const d = co.data;
+            const sid = d.subscription || (d.subscriptionData || {}).id ||
+              (d.subscription && d.subscription.id) || '';
+            if (sid && typeof sid === 'string') sub.subscriptionId = sid;
+            const cid = d.customer || (d.customerData || {}).id || '';
+            if (cid && typeof cid === 'string' && !sub.customerId) sub.customerId = cid;
+            if (String(d.status || '').toUpperCase() === 'PAID') {
+              sub.checkoutPaidAt = sub.checkoutPaidAt || now();
+              sub.lastPaymentStatus = 'CHECKOUT_PAID';
+              activateWorkspaceBilling(ws, sub, 'checkout pago');
+            }
+          } else {
+            console.log(`[asaas] sync checkout http=${co.status} workspace=${ws.slug}`);
+          }
+        }
+        if (!sub.subscriptionId && sub.customerId) {
+          const r = await asaasFetch(
+            `/subscriptions?customer=${encodeURIComponent(sub.customerId)}&limit=20`);
+          const list = r.ok && Array.isArray(r.data.data) ? r.data.data : [];
+          const match = list.find((x) => x.externalReference === ws.id) || list[0];
+          if (match && match.id) {
+            sub.subscriptionId = match.id;
+            if (match.customer) sub.customerId = match.customer;
+            if (match.nextDueDate) sub.nextDueDate = match.nextDueDate;
+          }
+        }
+        const payments = new Map();
+        const collect = (list) => {
+          for (const pay of list || []) if (pay && pay.id) payments.set(pay.id, pay);
+        };
+        if (sub.subscriptionId) {
+          const r = await asaasFetch(
+            `/subscriptions/${encodeURIComponent(sub.subscriptionId)}/payments`);
+          if (r.ok) collect(r.data.data);
+        }
+        if (sub.customerId) {
+          const r = await asaasFetch(
+            `/payments?customer=${encodeURIComponent(sub.customerId)}&limit=20`);
+          if (r.ok) collect(r.data.data);
+        }
+        {
+          const r = await asaasFetch(
+            `/payments?externalReference=${encodeURIComponent(ws.id)}&limit=20`);
+          if (r.ok) collect(r.data.data);
+        }
+        for (const payment of payments.values()) {
+          if (payment.subscription && sub.subscriptionId &&
+              payment.subscription !== sub.subscriptionId &&
+              payment.externalReference !== ws.id) continue;
+          if (payment.subscription && !sub.subscriptionId) {
+            sub.subscriptionId = payment.subscription;
+          }
+          if (payment.customer && !sub.customerId) sub.customerId = payment.customer;
+          upsertPaymentRecord(ws.id, payment, 'SYNC');
+          applyPaymentStatus(ws, payment, '');
+          updated += 1;
+        }
+        if (sub.checkoutPaidAt && sub.status !== 'active') {
+          activateWorkspaceBilling(ws, sub, 'checkout pago');
+        }
+        sub.updatedAt = now();
+        if (!wasActive && sub.status === 'active' && ws.active) activated += 1;
+      } catch (err) {
+        console.error(`[asaas] sync workspace=${ws.slug}:`, err.message);
+      }
+    }
+    saveDb();
+    console.log(`[asaas] sync (${reason || 'auto'}) pendentes=${pending.length} faturas=${updated} ativadas=${activated}`);
+  } finally {
+    billingSyncRunning = false;
+  }
+  return { updated, activated };
+}
+
 /* Modelos de imagem (criativos): '' = automático = melhor disponível na API
  * do provedor (família Nano Banana no Gemini), com fallback para o padrão
  * conhecido. Só entram nomes que a API listar ou o padrão atual. */
@@ -4780,6 +4905,7 @@ async function handleApi(req, res, url) {
     if (user.role !== 'admin') return sendJson(res, 403, { ok: false, error: 'Apenas o super admin.' });
     const b = billingSettings();
     if (req.method === 'GET' && !parts[3]) {
+      void syncBillingSubscriptions('financeiro');
       return sendJson(res, 200, {
         billing: { enabled: Boolean(b.enabled), environment: b.environment,
           planName: b.planName, planValue: b.planValue, hasApiKey: Boolean(b.apiKey),
@@ -4879,32 +5005,8 @@ async function handleApi(req, res, url) {
     }
     if (req.method === 'POST' && parts[3] === 'sync') {
       if (!b.apiKey) return sendJson(res, 400, { ok: false, error: 'Configure a chave do Asaas primeiro.' });
-      let updated = 0;
-      for (const sub of db.subscriptions || []) {
-        if (!sub.subscriptionId && sub.checkoutId) {
-          try {
-            const co = await asaasFetch(`/checkouts/${encodeURIComponent(sub.checkoutId)}`);
-            if (co.ok && co.data) {
-              const sid = co.data.subscription || (co.data.subscriptionData || {}).id || '';
-              if (sid) sub.subscriptionId = sid;
-              if (String(co.data.status || '').toUpperCase() === 'PAID') sub.checkoutPaidAt = sub.checkoutPaidAt || now();
-            }
-          } catch { /* segue */ }
-        }
-        if (!sub.subscriptionId) continue;
-        try {
-          const r = await asaasFetch(`/subscriptions/${encodeURIComponent(sub.subscriptionId)}/payments`);
-          if (!r.ok || !Array.isArray(r.data.data)) continue;
-          const ws = db.workspaces.find((w) => w.id === sub.workspaceId);
-          for (const payment of r.data.data) {
-            upsertPaymentRecord(sub.workspaceId, payment, 'SYNC');
-            applyPaymentStatus(ws, payment, '');
-            updated += 1;
-          }
-        } catch { /* segue para a próxima */ }
-      }
-      saveDb();
-      return sendJson(res, 200, { ok: true, updated });
+      const r = await syncBillingSubscriptions('manual', true);
+      return sendJson(res, 200, { ok: true, updated: r.updated, activated: r.activated });
     }
     return sendJson(res, 404, { ok: false, error: 'Rota não encontrada.' });
   }
@@ -10279,10 +10381,14 @@ async function handleRequest(req, res) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ ok: true }));
     }
-    if (url.pathname === '/webhook/asaas' && req.method === 'POST') {
+    if (['/webhook/asaas', '/webhook/asaas/', '/api/asaas/webhook', '/api/webhook/asaas']
+        .includes(url.pathname) && req.method === 'POST') {
       const b = billingSettings();
       const token = req.headers['asaas-access-token'] || '';
       if (b.webhookToken && token !== b.webhookToken) {
+        console.error('[asaas] webhook recusado: token divergente do Financeiro ' +
+          '(header asaas-access-token ' + (token ? 'presente, diferente' : 'ausente') +
+          '). Confira URL/token no Asaas.');
         res.writeHead(401, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify({ ok: false }));
       }
@@ -10323,7 +10429,11 @@ async function handleRequest(req, res) {
         const sub = (db.subscriptions || []).find((x) => x.workspaceId === ws.id);
         if (sub) {
           if (checkout && checkout.id) sub.checkoutId = sub.checkoutId || checkout.id;
-          if (event === 'CHECKOUT_PAID') { sub.checkoutPaidAt = now(); sub.lastPaymentStatus = 'CHECKOUT_PAID'; }
+          if (checkout && checkout.customer && !sub.customerId) sub.customerId = checkout.customer;
+          if (event === 'CHECKOUT_PAID') {
+            sub.checkoutPaidAt = now(); sub.lastPaymentStatus = 'CHECKOUT_PAID';
+            activateWorkspaceBilling(ws, sub, 'checkout pago');
+          }
           if (event === 'CHECKOUT_CANCELED') sub.checkoutCancelledAt = now();
           if (event === 'CHECKOUT_EXPIRED') sub.checkoutExpiredAt = now();
           if (subscription && subscription.id) {
@@ -10348,8 +10458,13 @@ async function handleRequest(req, res) {
         if (sub) { sub.status = 'cancelled'; sub.cancelledAt = sub.cancelledAt || now(); sub.updatedAt = now(); }
         audit(null, 'billing.subscription_cancelled', `Assinatura de "${ws.name}" cancelada no Asaas.`, ws.id);
       }
-      console.log(`[asaas] webhook evento=${event} workspace=${ws ? ws.slug : '?'}`);
+      console.log(`[asaas] webhook evento=${event} workspace=${ws ? ws.slug : 'NAO-VINCULADO'}` +
+        ` checkout=${(checkout && checkout.id) || '-'} assinatura=${(subscription && subscription.id) || (payment && payment.subscription) || '-'}` +
+        ` pagamento=${(payment && payment.id) || '-'} cliente=${(payment && payment.customer) || (subscription && subscription.customer) || (checkout && checkout.customer) || '-'}`);
       saveDb();
+      if (!ws || event === 'CHECKOUT_PAID' || event === 'SUBSCRIPTION_CREATED') {
+        void syncBillingSubscriptions('webhook', true);
+      }
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ ok: true }));
     }
@@ -10448,6 +10563,8 @@ dbReady.then(() => server.listen(PORT, () => {
   void runBroadcastScheduler();
   maybeDailyBackup();
   setInterval(maybeDailyBackup, 6 * 3600 * 1000).unref();
+  setTimeout(() => { void syncBillingSubscriptions('startup', true); }, 20 * 1000).unref();
+  setInterval(() => { void syncBillingSubscriptions('auto'); }, 3 * 60 * 1000).unref();
   console.log(`Techne Automações ouvindo na porta ${PORT} (dados em ${DATA_DIR}, banco: ${databaseKind()})`);
   if (!ADMIN_EMAIL || !ADMIN_PASSWORD) {
     console.log('Aviso: ADMIN_EMAIL/ADMIN_PASSWORD não definidos; nenhum administrador será criado e o login ficará indisponível.');
