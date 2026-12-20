@@ -3134,11 +3134,12 @@ function asaasError(data, status) {
   return e ? (e.description || e.code || 'Erro no Asaas') : `Asaas respondeu HTTP ${status}`;
 }
 function cleanAsaasKey(v) { return String(v || '').trim().replace(/^["']|["']$/g, '').replace(/\s+/g, ''); }
+function asaasKeyProblem(v) { const k = cleanAsaasKey(v); if (!k) return null; if (!k.startsWith('$aact_')) return 'Essa chave não parece ser do Asaas (ela começa com $aact_). Confira em Asaas → Integrações → API.'; if (k.length < 40) return 'A chave parece incompleta (curta demais, ' + k.length + ' caracteres). Copie a chave inteira do Asaas, sem cortar nenhum caractere.'; return null; }
 async function testAsaasConnection(apiKey, environment) {
   const key = cleanAsaasKey(apiKey);
   const env = environment === 'production' ? 'production' : 'sandbox';
   if (!key) return { status: 400, error: 'Informe a chave de API do Asaas antes de testar.' };
-  if (!key.startsWith('$aact_')) return { status: 400, error: 'Essa chave não parece ser do Asaas (ela começa com $aact_). Confira em Asaas → Integrações → API e cole a chave completa.' };
+  const problem = asaasKeyProblem(key); if (problem) return { status: 400, error: problem };
   const base = process.env.ASAAS_API_BASE ? process.env.ASAAS_API_BASE.replace(/\/$/, '')
     : (env === 'production' ? 'https://api.asaas.com/v3' : 'https://api-sandbox.asaas.com/v3');
   let res;
@@ -4732,6 +4733,8 @@ async function handleApi(req, res, url) {
     }
     if (req.method === 'PUT' && !parts[3]) {
       const body = await readBody(req);
+      const keyProblem = asaasKeyProblem(body.apiKey);
+      if (keyProblem) return sendJson(res, 400, { ok: false, error: keyProblem });
       b.enabled = Boolean(body.enabled);
       b.environment = body.environment === 'production' ? 'production' : 'sandbox';
       b.planName = String(body.planName || 'Plano Techne Automações').trim().slice(0, 120);
@@ -5582,6 +5585,8 @@ async function handleApi(req, res, url) {
         }
       }
       if (body.asaas && typeof body.asaas === 'object') {
+        const keyProblem = asaasKeyProblem(body.asaas.apiKey);
+        if (keyProblem) return sendJson(res, 400, { ok: false, error: keyProblem });
         if (cleanAsaasKey(body.asaas.apiKey)) it.asaas.apiKey = cleanAsaasKey(body.asaas.apiKey);
         if (body.asaas.clearApiKey) it.asaas.apiKey = '';
         it.asaas.environment = body.asaas.environment === 'production' ? 'production' : 'sandbox';
