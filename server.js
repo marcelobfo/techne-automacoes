@@ -1,5 +1,5 @@
 'use strict';
-/* v2026-12-20 fluxo ativo/pausado + rascunho */
+/* v2026-12-20 tres planos: Essencial 149, IA 249 destaque, Pro 399; IA integrada com limite */
 /*
  * Techne Automações — plataforma multi-cliente (multi-tenant) de automação
  * de Instagram da Techne Digital. Aplicação original, sem dependências
@@ -212,9 +212,10 @@ function publicIntegrations(workspace) {
       goalReachedCount: db.conversations.filter((c) => c.workspaceId === workspace.id && c.goalReached).length,
       knowledgeFiles: (Array.isArray(it.ai.knowledgeFiles) ? it.ai.knowledgeFiles : [])
         .map((f) => ({ name: f.name, size: f.size, text: f.text })),
-      hasApiKey: Boolean(it.ai.apiKey || (db.settings && db.settings.creativeAi && db.settings.creativeAi.apiKey)),
+      hasApiKey: Boolean(resolveAi(workspace).apiKey),
+      ownApiKey: Boolean(it.ai.apiKey), aiUsage: aiUsageStatus(workspace),
       channels: { instagram: true, comments: false, whatsapp: false, messenger: false, ...(it.ai.channels || {}) },
-      configured: Boolean(it.ai.enabled && (it.ai.apiKey || (db.settings && db.settings.creativeAi && db.settings.creativeAi.apiKey))) },
+      configured: Boolean(it.ai.enabled && resolveAi(workspace).apiKey) },
     quickReplies: it.quickReplies || [], followUp: it.followUp, businessHours: it.businessHours,
     asaas: { environment: it.asaas.environment || 'sandbox', hasApiKey: Boolean(it.asaas.apiKey),
       hasWebhookToken: Boolean(it.asaas.webhookToken), configured: Boolean(it.asaas.apiKey),
@@ -1083,13 +1084,21 @@ function knowledgeChunks(knowledge, query) {
   return use.join('\n\n').slice(0, 6000);
 }
 
-function resolveAi(workspace) {
+function resolveAiWithSource(workspace) {
   const ai = getIntegrations(workspace).ai;
-  if (ai.apiKey) return ai;
+  if (ai.apiKey) return { ai, source: 'own' };
   const c = db.settings && db.settings.creativeAi;
-  if (c && c.apiKey) return { ...ai, provider: c.provider || 'gemini', apiKey: c.apiKey, model: ai.model && ai.provider === c.provider ? ai.model : '' };
-  return ai;
+  if (c && c.apiKey) {
+    const allowance = planAiAllowance(workspace);
+    if (!allowance.included) {
+      return { ai: { ...ai, apiKey: '' }, source: 'none', blockedByPlan: true };
+    }
+    return { ai: { ...ai, provider: c.provider || 'gemini', apiKey: c.apiKey,
+      model: ai.model && ai.provider === c.provider ? ai.model : '' }, source: 'platform' };
+  }
+  return { ai, source: 'none' };
 }
+function resolveAi(workspace) { return resolveAiWithSource(workspace).ai; }
 
 
 /* ===== Uso e custos: tokens de IA, imagens e WhatsApp ===== */
@@ -1109,7 +1118,7 @@ function recordUsage(workspace, kind, extra = {}) {
     kind, provider: extra.provider || '', model: extra.model || '',
     inputTokens: Number(extra.inputTokens) || 0, outputTokens: Number(extra.outputTokens) || 0,
     totalTokens: Number(extra.totalTokens) || ((Number(extra.inputTokens) || 0) + (Number(extra.outputTokens) || 0)),
-    count: Number(extra.count) || 1, at: now() });
+    count: Number(extra.count) || 1, source: extra.source || '', at: now() });
   db.usage = db.usage.slice(0, 20000);
   saveDb();
 }
@@ -1118,17 +1127,23 @@ function usageSummary(workspaceId, month) {
   const m = month || monthKey(now());
   const rows = (db.usage || []).filter((u) => u.workspaceId === workspaceId && monthKey(u.at) === m);
   const sum = { month: m, aiCalls: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0,
-    images: 0, captions: 0, whatsappSent: 0, whatsappReceived: 0, costUsd: 0 };
+    images: 0, captions: 0, whatsappSent: 0, whatsappReceived: 0, costUsd: 0,
+    platformTokens: 0, platformImages: 0, ownTokens: 0, ownImages: 0 };
   const prices = usagePrices();
   for (const u of rows) {
     if (u.kind === 'ai_text' || u.kind === 'ai_caption') {
       sum.aiCalls += 1; sum.inputTokens += u.inputTokens; sum.outputTokens += u.outputTokens;
       sum.totalTokens += u.totalTokens;
+      if (u.source === 'platform') sum.platformTokens += u.totalTokens;
+      else if (u.source === 'own') sum.ownTokens += u.totalTokens;
       if (u.kind === 'ai_caption') sum.captions += 1;
       const inp = prices[(u.provider || 'gemini') + 'InputPer1M'] || 0;
       const out = prices[(u.provider || 'gemini') + 'OutputPer1M'] || 0;
       sum.costUsd += (u.inputTokens / 1e6) * inp + (u.outputTokens / 1e6) * out;
-    } else if (u.kind === 'ai_image') { sum.images += u.count; sum.costUsd += u.count * (prices.imageEach || 0); }
+    } else if (u.kind === 'ai_image') { sum.images += u.count;
+      if (u.source === 'platform') sum.platformImages += u.count;
+      else if (u.source === 'own') sum.ownImages += u.count;
+      sum.costUsd += u.count * (prices.imageEach || 0); }
     else if (u.kind === 'whatsapp_sent') { sum.whatsappSent += u.count; sum.costUsd += u.count * (prices.whatsappPerMessage || 0); }
     else if (u.kind === 'whatsapp_received') { sum.whatsappReceived += u.count; }
   }
@@ -1136,13 +1151,41 @@ function usageSummary(workspaceId, month) {
   sum.costBrl = Math.round(sum.costUsd * (prices.usdBrl || 5.4) * 100) / 100;
   return sum;
 }
-function usageLimitHit(workspace, kind) {
+/* Limites de tokens/imagens valem só para a IA integrada (token da
+ * plataforma). Quem usa a própria chave nunca é bloqueado por limite
+ * de plano — o custo é dele, direto no provedor. */
+function usageLimitHit(workspace, kind, source) {
   const limits = workspace.usageLimits || {};
   const sum = usageSummary(workspace.id);
-  if (kind === 'tokens' && limits.monthlyTokens > 0 && sum.totalTokens >= limits.monthlyTokens) return true;
-  if (kind === 'images' && limits.monthlyImages > 0 && sum.images >= limits.monthlyImages) return true;
   if (kind === 'whatsapp' && limits.monthlyWhatsapp > 0 && sum.whatsappSent >= limits.monthlyWhatsapp) return true;
+  if (source !== 'platform') return false;
+  const allowance = planAiAllowance(workspace);
+  if (kind === 'tokens') {
+    if (!allowance.included) return true;
+    if (allowance.monthlyTokens > 0 && sum.platformTokens >= allowance.monthlyTokens) return true;
+    if (limits.monthlyTokens > 0 && sum.platformTokens >= limits.monthlyTokens) return true;
+  }
+  if (kind === 'images') {
+    if (!allowance.included) return true;
+    if (allowance.monthlyImages > 0 && sum.platformImages >= allowance.monthlyImages) return true;
+    if (limits.monthlyImages > 0 && sum.platformImages >= limits.monthlyImages) return true;
+  }
   return false;
+}
+function notifyAiLimit(workspace, kind) {
+  const month = monthKey(now());
+  if (!workspace.aiLimitNotified || workspace.aiLimitNotified.month !== month) {
+    workspace.aiLimitNotified = { month, kinds: [] };
+  }
+  if (workspace.aiLimitNotified.kinds.includes(kind)) return;
+  workspace.aiLimitNotified.kinds.push(kind);
+  const plan = workspacePlan(workspace);
+  recordEvent(workspace.id, 'ai_limit', '⚠ Limite da IA integrada atingido',
+    'O limite mensal de ' + (kind === 'images' ? 'imagens' : 'tokens') +
+    ' do plano ' + (plan ? plan.name : '') + ' acabou e a IA integrada pausou até o mês que vem. ' +
+    'Para continuar agora: faça upgrade em Minha assinatura ou cadastre sua própria chave de IA em Integrações.',
+    'sistema', { section: 'subscription' });
+  saveDb();
 }
 
 
@@ -1425,9 +1468,14 @@ async function runFollowUps() {
 
 async function aiReply(workspace, userText, extraInstructions = '', conv = null) {
   if (automationsBlocked(workspace)) return null;
-  const ai = resolveAi(workspace);
+  const resolvedAi = resolveAiWithSource(workspace);
+  const ai = resolvedAi.ai;
   if (!ai.enabled || !ai.apiKey) return null;
-  if (usageLimitHit(workspace, 'tokens')) { console.log('[uso] limite mensal de tokens atingido workspace=' + workspace.slug); return null; }
+  if (usageLimitHit(workspace, 'tokens', resolvedAi.source)) {
+    console.log('[uso] limite mensal da IA integrada atingido workspace=' + workspace.slug);
+    notifyAiLimit(workspace, 'tokens');
+    return null;
+  }
   const provider = ai.provider || 'openai';
   let instructions = (ai.instructions || '').trim() ||
     `Você é o atendimento automático da empresa ${workspace.name} no Instagram. ` +
@@ -1487,7 +1535,7 @@ async function aiReply(workspace, userText, extraInstructions = '', conv = null)
       }
       if (!res || !res.ok) return null;
       const um = data.usageMetadata || {};
-      recordUsage(workspace, 'ai_text', { provider: 'gemini', model: usedModel,
+      recordUsage(workspace, 'ai_text', { provider: 'gemini', model: usedModel, source: resolvedAi.source,
         inputTokens: um.promptTokenCount, outputTokens: um.candidatesTokenCount, totalTokens: um.totalTokenCount });
       const parts = data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts;
       text = Array.isArray(parts) ? parts.map((p) => p.text || '').join('').trim() : '';
@@ -1503,7 +1551,7 @@ async function aiReply(workspace, userText, extraInstructions = '', conv = null)
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) { console.log(`[integracoes] IA claude workspace=${workspace.slug}: HTTP ${res.status}`); return null; }
-      recordUsage(workspace, 'ai_text', { provider: 'claude', model: effectiveAiModel('claude', ai.model),
+      recordUsage(workspace, 'ai_text', { provider: 'claude', model: effectiveAiModel('claude', ai.model), source: resolvedAi.source,
         inputTokens: data.usage && data.usage.input_tokens, outputTokens: data.usage && data.usage.output_tokens });
       text = Array.isArray(data.content)
         ? data.content.filter((b) => b.type === 'text').map((b) => b.text).join('').trim() : '';
@@ -1523,7 +1571,7 @@ async function aiReply(workspace, userText, extraInstructions = '', conv = null)
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) { console.log(`[integracoes] IA openai workspace=${workspace.slug}: HTTP ${res.status}`); return null; }
-      recordUsage(workspace, 'ai_text', { provider: 'openai', model: effectiveAiModel('openai', ai.model),
+      recordUsage(workspace, 'ai_text', { provider: 'openai', model: effectiveAiModel('openai', ai.model), source: resolvedAi.source,
         inputTokens: data.usage && data.usage.prompt_tokens, outputTokens: data.usage && data.usage.completion_tokens,
         totalTokens: data.usage && data.usage.total_tokens });
       text = data.choices && data.choices[0] && data.choices[0].message &&
@@ -3188,6 +3236,108 @@ function billingSettings() {
     apiKey: '', webhookToken: '', planName: 'Plano Techne Automações', planValue: 147, plans: [] };
   return db.settings.billing;
 }
+/* ===== Planos da plataforma (3 planos, editáveis no Financeiro) =====
+ * Essencial: automação completa, IA só com a chave do próprio cliente.
+ * IA (destaque): IA integrada com token da plataforma e limite mensal.
+ * Pro: limites maiores + suporte prioritário.
+ * Contatos ilimitados nos três, sem custo por contato.
+ * Assinaturas antigas (planName legado, sem planId do catálogo) não são
+ * alteradas: seguem com o comportamento anterior. */
+const DEFAULT_PLAN_CATALOG = [
+  { id: 'essencial', name: 'Essencial', value: 149, featured: false,
+    description: 'Automação completa para atender e vender, com a sua própria chave de IA.',
+    aiIncluded: false, aiPosts: false, monthlyTokens: 0, monthlyImages: 0,
+    features: ['Instagram e WhatsApp oficiais (API da Meta)',
+      'Contatos ilimitados, sem custo por contato',
+      'Fluxos automáticos com editor visual arrasta e solta',
+      'Agendamento de posts, Reels e carrosséis',
+      'Disparos segmentados por tag e vendas com Pix no chat',
+      'Caixa de entrada unificada, alertas e leads em Kanban',
+      'Agente de IA com a sua chave (Gemini, OpenAI ou Claude)'] },
+  { id: 'ia', name: 'IA', value: 249, featured: true,
+    description: 'Tudo do Essencial com a IA já integrada, sem configurar chave.',
+    aiIncluded: true, aiPosts: true, monthlyTokens: 1000000, monthlyImages: 30,
+    features: ['Tudo do plano Essencial',
+      'Contatos ilimitados, sem custo por contato',
+      'Agente de IA integrada (sem configurar chave)',
+      '1.000.000 de tokens de IA por mês inclusos',
+      '30 imagens de criativos com IA por mês',
+      'Criação de posts e legendas com IA',
+      'Acabou o limite? Use sua chave ou faça upgrade'] },
+  { id: 'pro', name: 'Pro', value: 399, featured: false,
+    description: 'Para quem vende muito: limites maiores de IA e suporte prioritário.',
+    aiIncluded: true, aiPosts: true, monthlyTokens: 3000000, monthlyImages: 100,
+    features: ['Tudo do plano IA',
+      'Contatos ilimitados, sem custo por contato',
+      '3.000.000 de tokens de IA por mês inclusos',
+      '100 imagens de criativos com IA por mês',
+      'Suporte prioritário da Techne',
+      'Ideal para alto volume de conversas'] },
+];
+function sanitizePlan(p, i) {
+  const base = DEFAULT_PLAN_CATALOG[i] || {};
+  const features = Array.isArray(p.features)
+    ? p.features.map((f) => String(f || '').trim().slice(0, 140)).filter(Boolean).slice(0, 12)
+    : (base.features || []);
+  return {
+    id: slugify(String(p.id || base.id || ('plano-' + (i + 1)))).slice(0, 40),
+    name: String(p.name || base.name || '').trim().slice(0, 80),
+    value: Math.max(1, Number(p.value) || Number(base.value) || 1),
+    description: String(p.description != null ? p.description : (base.description || '')).trim().slice(0, 240),
+    featured: Boolean(p.featured),
+    aiIncluded: Boolean(p.aiIncluded),
+    aiPosts: Boolean(p.aiPosts),
+    monthlyTokens: Math.max(0, Math.floor(Number(p.monthlyTokens) || 0)),
+    monthlyImages: Math.max(0, Math.floor(Number(p.monthlyImages) || 0)),
+    features,
+  };
+}
+function planCatalog() {
+  const b = billingSettings();
+  if (!Array.isArray(b.planCatalog) || !b.planCatalog.length) {
+    b.planCatalog = DEFAULT_PLAN_CATALOG.map((p, i) => sanitizePlan(p, i));
+  }
+  return b.planCatalog.map((p, i) => sanitizePlan(p, i));
+}
+function workspaceSubscription(workspace) {
+  return (db.subscriptions || []).find((x) => x.workspaceId === workspace.id) || null;
+}
+function workspacePlan(workspace) {
+  const sub = workspaceSubscription(workspace);
+  if (!sub) return null;
+  return planCatalog().find((p) => (sub.planId && p.id === sub.planId) ||
+    (!sub.planId && p.name === sub.planName)) || null;
+}
+/* Direito à IA integrada (token da plataforma) deste workspace.
+ * Sem assinatura (espaço da Techne e clientes criados manualmente antes
+ * dos planos) e assinatura legada: comportamento anterior, sem limite
+ * de plano. Plano do catálogo: vale o que o plano diz. */
+function planAiAllowance(workspace) {
+  if (workspace.id === TECHNE_WORKSPACE_ID) {
+    return { included: true, monthlyTokens: 0, monthlyImages: 0, unlimited: true, plan: null };
+  }
+  const sub = workspaceSubscription(workspace);
+  if (!sub) return { included: true, monthlyTokens: 0, monthlyImages: 0, unlimited: true, plan: null };
+  const plan = workspacePlan(workspace);
+  if (!plan) return { included: true, monthlyTokens: 0, monthlyImages: 0, unlimited: true, plan: null, legacy: true };
+  return { included: Boolean(plan.aiIncluded), monthlyTokens: plan.monthlyTokens,
+    monthlyImages: plan.monthlyImages, unlimited: false, plan };
+}
+function aiUsageStatus(workspace) {
+  const allowance = planAiAllowance(workspace);
+  const sum = usageSummary(workspace.id);
+  const pct = (used, limit) => limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : 0;
+  return {
+    planId: allowance.plan ? allowance.plan.id : null,
+    planName: allowance.plan ? allowance.plan.name : null,
+    aiIncluded: allowance.included, unlimited: Boolean(allowance.unlimited),
+    monthlyTokens: allowance.monthlyTokens, usedTokens: sum.platformTokens,
+    tokensPct: pct(sum.platformTokens, allowance.monthlyTokens),
+    monthlyImages: allowance.monthlyImages, usedImages: sum.platformImages,
+    imagesPct: pct(sum.platformImages, allowance.monthlyImages),
+    ownTokens: sum.ownTokens, ownImages: sum.ownImages,
+  };
+}
 function asaasBase() {
   // Override existe só para testes locais com mock.
   if (process.env.ASAAS_API_BASE) return process.env.ASAAS_API_BASE.replace(/\/$/, '');
@@ -3692,32 +3842,55 @@ function creativeAiSettings() {
 }
 function resolveCreativeKey(workspace) {
   const c = creativeAiSettings();
-  if (c.apiKey) return { provider: c.provider || 'gemini', apiKey: c.apiKey, model: c.model || '' };
-  if (c.useAgentToken) {
-    const ai = getIntegrations(workspace).ai;
-    if (ai.apiKey) return { provider: ai.provider || 'openai', apiKey: ai.apiKey, model: '' };
+  const ownAi = getIntegrations(workspace).ai;
+  const own = ownAi.apiKey
+    ? { provider: ownAi.provider || 'openai', apiKey: ownAi.apiKey, model: '', source: 'own' } : null;
+  let platform = null;
+  if (c.apiKey) {
+    platform = { provider: c.provider || 'gemini', apiKey: c.apiKey, model: c.model || '', source: 'platform' };
+  } else if (c.useAgentToken) {
     const techne = db.workspaces.find((w) => w.id === TECHNE_WORKSPACE_ID);
     if (techne && techne.id !== workspace.id) {
       const tai = getIntegrations(techne).ai;
-      if (tai.apiKey) return { provider: tai.provider || 'openai', apiKey: tai.apiKey, model: '' };
+      if (tai.apiKey) platform = { provider: tai.provider || 'openai', apiKey: tai.apiKey, model: '', source: 'platform' };
+    } else if (workspace.id === TECHNE_WORKSPACE_ID && own) {
+      platform = { ...own, source: 'platform' };
     }
   }
+  const allowance = planAiAllowance(workspace);
+  if (platform && allowance.included) {
+    if (!usageLimitHit(workspace, 'images', 'platform')) return platform;
+    if (own) return own; // limite da integrada acabou: segue na chave do cliente
+    return { ...platform, limitExceeded: true };
+  }
+  if (own) return own;
+  if (platform && !allowance.included) return { blockedByPlan: true, source: 'none' };
   return null;
 }
 function aiPostsAllowed(user, workspace) {
   if (user.role === 'admin') return true;
   const b = billingSettings();
-  const sub = (db.subscriptions || []).find((x) => x.workspaceId === workspace.id);
+  const sub = workspaceSubscription(workspace);
   if (!sub || (sub.status !== 'active' && automationsBlocked(workspace))) return false;
   if (sub.status !== 'active' && workspaceBlockInfo(workspace)) return false;
+  const plan = workspacePlan(workspace);
+  if (plan) {
+    // Plano com IA integrada, ou qualquer plano com a chave própria do cliente.
+    return Boolean(plan.aiPosts || plan.aiIncluded || getIntegrations(workspace).ai.apiKey);
+  }
   if (sub.planName && sub.planName === b.planName) return Boolean(b.baseAiPosts);
-  const plan = (Array.isArray(b.plans) ? b.plans : []).find((p) => p.name === sub.planName);
-  return Boolean(plan && plan.aiPosts);
+  const legacy = (Array.isArray(b.plans) ? b.plans : []).find((p) => p.name === sub.planName);
+  return Boolean(legacy && legacy.aiPosts);
 }
 async function generateCreativeImage(workspace, prompt) {
-  if (usageLimitHit(workspace, 'images')) throw new Error('Limite mensal de imagens com IA atingido para este cliente. Fale com a Techne para ampliar.');
   const cfg = resolveCreativeKey(workspace);
-  if (!cfg) throw new Error('Token de IA não configurado. O admin precisa cadastrar em Financeiro → Criativos com IA.');
+  if (!cfg || cfg.blockedByPlan) {
+    throw new Error('Seu plano usa a sua própria chave de IA. Cadastre em Integrações → Agente de IA ou faça upgrade para o plano IA em Minha assinatura.');
+  }
+  if (cfg.limitExceeded) {
+    notifyAiLimit(workspace, 'images');
+    throw new Error('Limite mensal de imagens da IA integrada atingido. Faça upgrade em Minha assinatura ou cadastre sua própria chave de IA em Integrações.');
+  }
   const fullPrompt = 'Crie um criativo quadrado para post de Instagram, profissional e chamativo, ' +
     'sem texto pequeno ilegível. Negócio: ' + workspace.name + '. Pedido: ' + prompt;
   if (cfg.provider === 'openai') {
@@ -3731,7 +3904,7 @@ async function generateCreativeImage(workspace, prompt) {
     if (!res.ok || !data.data || !data.data[0] || !data.data[0].b64_json) {
       throw new Error('A OpenAI não gerou a imagem (HTTP ' + res.status + '). Confira o token/modelo.');
     }
-    recordUsage(workspace, 'ai_image', { provider: 'openai', model: cfg.model || IMAGE_DEFAULT_MODEL.openai });
+    recordUsage(workspace, 'ai_image', { provider: 'openai', model: cfg.model || IMAGE_DEFAULT_MODEL.openai, source: cfg.source });
     return Buffer.from(data.data[0].b64_json, 'base64');
   }
   if (cfg.provider === 'gemini') {
@@ -3752,7 +3925,7 @@ async function generateCreativeImage(workspace, prompt) {
       const img = Array.isArray(parts) ? parts.find((p) => p.inlineData && p.inlineData.data) : null;
       if (res.ok && img) {
         const um = data.usageMetadata || {};
-        recordUsage(workspace, 'ai_image', { provider: 'gemini', model,
+        recordUsage(workspace, 'ai_image', { provider: 'gemini', model, source: cfg.source,
           inputTokens: um.promptTokenCount, outputTokens: um.candidatesTokenCount, totalTokens: um.totalTokenCount });
         return Buffer.from(img.inlineData.data, 'base64');
       }
@@ -3766,7 +3939,8 @@ async function generateCreativeImage(workspace, prompt) {
 }
 async function generateCaption(workspace, prompt, dayIndex) {
   const cfg = resolveCreativeKey(workspace);
-  if (!cfg) return '';
+  if (!cfg || cfg.blockedByPlan || cfg.limitExceeded) return '';
+  if (usageLimitHit(workspace, 'tokens', cfg.source)) { notifyAiLimit(workspace, 'tokens'); return ''; }
   const ask = 'Escreva uma legenda curta e vendedora para Instagram (português, com emojis moderados e ' +
     '3 a 5 hashtags) para a empresa ' + workspace.name + ', sobre: ' + prompt +
     (dayIndex ? ' (variação do dia ' + (dayIndex + 1) + ', diferente das anteriores)' : '') +
@@ -3783,7 +3957,7 @@ async function generateCaption(workspace, prompt, dayIndex) {
           const parts = data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts;
           const text = Array.isArray(parts) ? parts.map((p) => p.text || '').join('').trim() : '';
           if (text) { const um = data.usageMetadata || {};
-            recordUsage(workspace, 'ai_caption', { provider: 'gemini', model,
+            recordUsage(workspace, 'ai_caption', { provider: 'gemini', model, source: cfg.source,
               inputTokens: um.promptTokenCount, outputTokens: um.candidatesTokenCount, totalTokens: um.totalTokenCount });
             return text.slice(0, 2200); }
           console.log('[criativo] legenda gemini ' + model + ': HTTP ' + res.status);
@@ -4211,9 +4385,7 @@ async function handleApi(req, res, url) {
   }
 
   if (resource === 'plans' && req.method === 'GET') {
-    const b = billingSettings();
-    return sendJson(res, 200, { plans: [{ id: 'base', name: b.planName, value: Number(b.planValue) || 147 }]
-      .concat(Array.isArray(b.plans) ? b.plans : []) });
+    return sendJson(res, 200, { plans: planCatalog() });
   }
 
   /* ---------- cadastro público com checkout (Asaas) ---------- */
@@ -4286,10 +4458,11 @@ async function handleApi(req, res, url) {
         externalReference: ws.id, notificationDisabled: false } });
       if (!cust.ok) return sendJson(res, 422, { ok: false, error: 'O Asaas recusou o cadastro para cobrança: ' + asaasError(cust.data, cust.status) });
       const due = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
-      const chosenPlan = (Array.isArray(b.plans) ? b.plans : [])
-        .find((p) => p.id === String(body.planId || ''));
-      const planValue = chosenPlan ? Number(chosenPlan.value) : (Number(b.planValue) || 147);
-      const planName = chosenPlan ? chosenPlan.name : (b.planName || 'Techne Automações');
+      const catalog = planCatalog();
+      const chosenPlan = catalog.find((p) => p.id === String(body.planId || '')) ||
+        catalog.find((p) => p.featured) || catalog[0];
+      const planValue = Number(chosenPlan.value);
+      const planName = 'Techne Automações ' + chosenPlan.name;
       // Forma de pagamento escolhida pelo cliente. Cartão usa o Checkout
       // recorrente do Asaas (chargeTypes RECURRENT só aceita CREDIT_CARD);
       // Pix/boleto usam assinatura com billingType definido. Nunca UNDEFINED:
@@ -4349,10 +4522,10 @@ async function handleApi(req, res, url) {
       if (!Array.isArray(db.subscriptions)) db.subscriptions = [];
       db.subscriptions.unshift({ workspaceId: ws.id, customerId: cust.data.id,
         subscriptionId, checkoutId, checkoutUrl, paymentMethod, status: 'pending',
-        value: planValue, planName, cycle: 'MONTHLY', nextDueDate: due,
+        value: planValue, planName, planId: chosenPlan.id, cycle: 'MONTHLY', nextDueDate: due,
         lastPaymentStatus: first ? first.status : '', createdAt: now(), updatedAt: now() });
       if (first) upsertPaymentRecord(ws.id, first, 'PAYMENT_CREATED');
-      audit(null, 'billing.signup', `Cadastro de "${company}" aguardando pagamento (assinatura mensal).`, ws.id);
+      audit(null, 'billing.signup', `Cadastro de "${company}" aguardando pagamento (plano ${chosenPlan.name}, ${formatBRL(planValue)}/mês).`, ws.id);
       audit(clientUser, 'privacy.consent_recorded',
         `Aceite dos Termos/Privacidade (versão ${consent.termsVersion}) registrado no cadastro de "${company}".`,
         ws.id);
@@ -4909,7 +5082,7 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { capabilities: {
       whatsappConfigured: Boolean(it.whatsapp.phoneNumberId && it.whatsapp.token),
       calendarConfigured: Boolean(it.calendar.link),
-      aiConfigured: Boolean(it.ai.enabled && (it.ai.apiKey || (db.settings && db.settings.creativeAi && db.settings.creativeAi.apiKey))),
+      aiConfigured: Boolean(it.ai.enabled && resolveAi(workspace).apiKey),
     } });
   }
 
@@ -5123,7 +5296,7 @@ async function handleApi(req, res, url) {
 
   if (resource === 'creative') {
     if (!aiPostsAllowed(user, workspace)) {
-      return sendJson(res, 403, { ok: false, error: 'Criação automática de posts é um recurso do plano com IA. Faça upgrade em Minha assinatura ou fale com a Techne.' });
+      return sendJson(res, 403, { ok: false, error: 'Criação de posts com IA: no plano Essencial, cadastre sua própria chave em Integrações; nos planos IA e Pro ela já vem integrada. Upgrade em Minha assinatura.' });
     }
     if (req.method === 'POST' && parts[2] === 'generate') {
       const body = await readBody(req);
@@ -5137,7 +5310,7 @@ async function handleApi(req, res, url) {
         saveDb();
         return sendJson(res, 201, { ok: true, mediaUrl, caption });
       } catch (err) {
-        return sendJson(res, 502, { ok: false, error: err.message });
+        return sendJson(res, 422, { ok: false, error: err.message });
       }
     }
     if (req.method === 'POST' && parts[2] === 'caption') {
@@ -5190,6 +5363,7 @@ async function handleApi(req, res, url) {
       const list = user.role === 'admin' ? db.workspaces : [workspace];
       return sendJson(res, 200, { month, prices: usagePrices(),
         workspaces: list.map((w) => ({ id: w.id, name: w.name, limits: w.usageLimits || {},
+          planName: (workspacePlan(w) || {}).name || null, aiUsage: aiUsageStatus(w),
           summary: usageSummary(w.id, month) })) });
     }
     if (req.method === 'PUT' && !parts[2]) {
@@ -5219,13 +5393,14 @@ async function handleApi(req, res, url) {
 
   if (resource === 'subscription') {
     const b = billingSettings();
-    const plans = [{ id: 'base', name: b.planName, value: Number(b.planValue) || 147, description: 'Plano principal' }]
-      .concat(Array.isArray(b.plans) ? b.plans : []);
-    const sub = (db.subscriptions || []).find((x) => x.workspaceId === workspace.id) || null;
+    const plans = planCatalog();
+    const sub = workspaceSubscription(workspace);
     if (req.method === 'GET' && !parts[2]) {
       return sendJson(res, 200, {
         subscription: sub ? { status: sub.status, value: sub.value, planName: sub.planName || b.planName,
+          planId: sub.planId || null,
           nextDueDate: sub.nextDueDate || '', lastPaymentStatus: sub.lastPaymentStatus || '' } : null,
+        aiUsage: aiUsageStatus(workspace),
         billingBlock: workspaceBlockInfo(workspace),
         manualUnlockUntil: workspace.manualUnlockUntil || null,
         plans,
@@ -5258,7 +5433,8 @@ async function handleApi(req, res, url) {
         if (!r.ok) return sendJson(res, 502, { ok: false, error: asaasError(r.data, r.status) });
       }
       sub.value = Number(plan.value);
-      sub.planName = plan.name;
+      sub.planName = 'Techne Automações ' + plan.name;
+      sub.planId = plan.id;
       // Não reativa sem pagamento: cancelled/past_due só volta a active
       // quando o Asaas confirmar (webhook) ou o admin liberar manualmente.
       sub.updatedAt = now();
@@ -5279,7 +5455,7 @@ async function handleApi(req, res, url) {
           planName: b.planName, planValue: b.planValue, hasApiKey: Boolean(b.apiKey),
           hasWebhookToken: Boolean(b.webhookToken),
           webhookUrl: (process.env.APP_URL || 'https://automacoes.technedigital.com.br') + '/webhook/asaas',
-          plans: Array.isArray(b.plans) ? b.plans : [],
+          plans: Array.isArray(b.plans) ? b.plans : [], planCatalog: planCatalog(),
           creativeAi: { provider: creativeAiSettings().provider, model: creativeAiSettings().model,
             effectiveModel: creativeAiSettings().model ||
               IMAGE_DEFAULT_MODEL[creativeAiSettings().provider] || IMAGE_DEFAULT_MODEL.gemini,
@@ -5330,6 +5506,12 @@ async function handleApi(req, res, url) {
         })).filter((p) => p.name && p.value > 0);
       }
       if (body.baseAiPosts != null) b.baseAiPosts = Boolean(body.baseAiPosts);
+      if (Array.isArray(body.planCatalog) && body.planCatalog.length) {
+        const seen = new Set();
+        b.planCatalog = body.planCatalog.slice(0, 6).map((p, i) => sanitizePlan(p, i))
+          .filter((p) => p.name && p.value > 0 && !seen.has(p.id) && seen.add(p.id));
+        if (!b.planCatalog.length) b.planCatalog = DEFAULT_PLAN_CATALOG.map((p, i) => sanitizePlan(p, i));
+      }
       if (body.creativeAi && typeof body.creativeAi === 'object') {
         const c = creativeAiSettings();
         c.provider = ['gemini', 'openai', 'claude'].includes(body.creativeAi.provider) ? body.creativeAi.provider : 'gemini';
@@ -6559,10 +6741,15 @@ function handleSeoRoute(req, res, url) {
       '- Integrações: Google Sheets, Zapier, Make, RD Station, Mailchimp,',
       '  ActiveCampaign, Leadlovers, webhook e calendário (Google Agenda/Calendly)',
       '- Multiusuário com papéis, 2FA, auditoria, backup e LGPD',
+      '- Contatos ilimitados, sem custo por contato (diferente de ferramentas que cobram por contato ativo)',
       '',
       '## Preço',
-      'Plano Techne Automações: R$ 149/mês por empresa, sem fidelidade,',
-      'pagamento por cartão de crédito (renova sozinho), Pix ou boleto.',
+      'Três planos mensais por empresa, sem fidelidade, com contatos',
+      'ilimitados e sem custo por contato em todos eles:',
+      ...planCatalog().map((pl) => '- ' + pl.name + ': R$ ' + pl.value + '/mês — ' + pl.description +
+        (pl.aiIncluded ? ' IA integrada com até ' + pl.monthlyTokens.toLocaleString('pt-BR') +
+          ' tokens e ' + pl.monthlyImages + ' imagens de IA por mês.' : ' IA com a chave do próprio cliente.')),
+      'Pagamento por cartão de crédito (renova sozinho), Pix ou boleto.',
       'Cadastro: ' + SITE_URL + '/cadastro',
       '',
       '## Comparativo honesto',
@@ -6645,7 +6832,7 @@ const PAGE = `<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Techne Automações — Automação de Instagram e WhatsApp com IA para empresas</title>
-<meta name="description" content="Automação de Instagram e WhatsApp para empresas: agente de IA que atende no direct e no WhatsApp, vendas com Pix no chat, agendamento de posts e Reels e leads organizados. Alternativa brasileira ao ManyChat, em português e em real, por R$ 149/mês.">
+<meta name="description" content="Automação de Instagram e WhatsApp para empresas: agente de IA que atende no direct e no WhatsApp, vendas com Pix no chat, agendamento de posts e Reels e leads organizados. Alternativa brasileira ao ManyChat, em português e em real, Planos a partir de R$ 149/mês, com contatos ilimitados e IA integrada no plano IA.">
 <meta name="keywords" content="automação instagram, automação whatsapp, agente de ia, chatbot instagram, manychat alternativa, automação de atendimento, vendas no instagram, pix no chat, agendamento de posts, leads instagram">
 <meta name="robots" content="index,follow,max-image-preview:large,max-snippet:-1">
 <meta name="author" content="Techne Digital">
@@ -6671,7 +6858,7 @@ const PAGE = `<!doctype html>
 <meta name="twitter:description" content="Conheça a Techne Automações: seu Instagram e WhatsApp atendendo e vendendo sozinhos, com agente de IA, Pix no chat, agendamento de posts e leads organizados. Automação oficial via API da Meta, em português e em real.">
 <meta name="twitter:image" content="https://automacoes.technedigital.com.br/og-image.png">
 <meta name="twitter:image:alt" content="Techne Automações — automação de Instagram e WhatsApp com IA">
-<script type="application/ld+json">{"@context": "https://schema.org", "@graph": [{"@type": "Organization", "@id": "https://automacoes.technedigital.com.br/#org", "name": "Techne Digital", "url": "https://automacoes.technedigital.com.br/", "logo": "https://automacoes.technedigital.com.br/favicon-512.png", "slogan": "Seja Notado. Seja Lembrado."}, {"@type": "WebSite", "@id": "https://automacoes.technedigital.com.br/#site", "url": "https://automacoes.technedigital.com.br/", "name": "Techne Automações", "inLanguage": "pt-BR", "publisher": {"@id": "https://automacoes.technedigital.com.br/#org"}}, {"@type": "SoftwareApplication", "name": "Techne Automações", "applicationCategory": "BusinessApplication", "operatingSystem": "Web", "url": "https://automacoes.technedigital.com.br/", "inLanguage": "pt-BR", "description": "Automação de Instagram e WhatsApp para empresas: agente de IA que atende no direct e no WhatsApp, vendas com Pix no chat, agendamento de posts e Reels e leads organizados. Alternativa brasileira ao ManyChat, em português e em real, por R$ 149/mês.", "featureList": ["Automação de Instagram (direct e comentários)", "WhatsApp oficial via API da Meta", "Agente de IA com base de conhecimento", "Vendas com Pix no chat", "Agendamento de posts e Reels", "Leads em Kanban e caixa de entrada unificada", "Editor visual de fluxos", "Integrações com CRM e Google Sheets"], "offers": {"@type": "Offer", "price": "149", "priceCurrency": "BRL", "url": "https://automacoes.technedigital.com.br/cadastro", "availability": "https://schema.org/InStock"}, "provider": {"@id": "https://automacoes.technedigital.com.br/#org"}}, {"@type": "FAQPage", "mainEntity": [{"@type": "Question", "name": "Isso pode bloquear minha conta do Instagram?", "acceptedAnswer": {"@type": "Answer", "text": "Não. A Techne Automações usa a API oficial da Meta, a mesma via das ferramentas aprovadas. Nada de robô paralelo ou senha compartilhada com terceiros."}}, {"@type": "Question", "name": "Preciso saber programar?", "acceptedAnswer": {"@type": "Answer", "text": "Não. Você monta o fluxo clicando: palavra-chave, mensagem, botões e coleta de dados."}}, {"@type": "Question", "name": "Quanto custa a Techne Automações?", "acceptedAnswer": {"@type": "Answer", "text": "O plano custa R$ 149 por mês por empresa, sem fidelidade, com pagamento por cartão de crédito, Pix ou boleto."}}, {"@type": "Question", "name": "Posso cancelar quando quiser?", "acceptedAnswer": {"@type": "Answer", "text": "Pode. A assinatura é mensal, sem fidelidade, e o cancelamento é feito dentro da plataforma."}}, {"@type": "Question", "name": "Funciona para o meu tipo de negócio?", "acceptedAnswer": {"@type": "Answer", "text": "Loja, clínica, prestador de serviço, infoproduto e restaurante: se o cliente chama no direct, comenta nos posts ou chama no WhatsApp, a automação trabalha por você."}}, {"@type": "Question", "name": "E se eu atendo vários clientes?", "acceptedAnswer": {"@type": "Answer", "text": "Cada cliente tem o espaço dele, isolado: campanhas, leads e agendamentos separados, sem mistura de dados."}}]}]}</script>
+<script type="application/ld+json">{"@context": "https://schema.org", "@graph": [{"@type": "Organization", "@id": "https://automacoes.technedigital.com.br/#org", "name": "Techne Digital", "url": "https://automacoes.technedigital.com.br/", "logo": "https://automacoes.technedigital.com.br/favicon-512.png", "slogan": "Seja Notado. Seja Lembrado."}, {"@type": "WebSite", "@id": "https://automacoes.technedigital.com.br/#site", "url": "https://automacoes.technedigital.com.br/", "name": "Techne Automações", "inLanguage": "pt-BR", "publisher": {"@id": "https://automacoes.technedigital.com.br/#org"}}, {"@type": "SoftwareApplication", "name": "Techne Automações", "applicationCategory": "BusinessApplication", "operatingSystem": "Web", "url": "https://automacoes.technedigital.com.br/", "inLanguage": "pt-BR", "description": "Automação de Instagram e WhatsApp para empresas: agente de IA que atende no direct e no WhatsApp, vendas com Pix no chat, agendamento de posts e Reels e leads organizados. Alternativa brasileira ao ManyChat, em português e em real, com contatos ilimitados e planos a partir de R$ 149/mês.", "featureList": ["Automação de Instagram (direct e comentários)", "WhatsApp oficial via API da Meta", "Agente de IA com base de conhecimento", "Vendas com Pix no chat", "Agendamento de posts e Reels", "Leads em Kanban e caixa de entrada unificada", "Editor visual de fluxos", "Integrações com CRM e Google Sheets"], "offers": [{"@type": "Offer", "name": "Essencial", "price": "149", "priceCurrency": "BRL", "url": "https://automacoes.technedigital.com.br/cadastro?plano=essencial", "availability": "https://schema.org/InStock", "description": "Automação completa com contatos ilimitados, sem custo por contato; IA com a chave do próprio cliente."}, {"@type": "Offer", "name": "IA", "price": "249", "priceCurrency": "BRL", "url": "https://automacoes.technedigital.com.br/cadastro?plano=ia", "availability": "https://schema.org/InStock", "description": "Tudo do Essencial com IA integrada: 1.000.000 de tokens e 30 imagens de IA por mês, contatos ilimitados."}, {"@type": "Offer", "name": "Pro", "price": "399", "priceCurrency": "BRL", "url": "https://automacoes.technedigital.com.br/cadastro?plano=pro", "availability": "https://schema.org/InStock", "description": "Limites maiores de IA integrada (3.000.000 de tokens e 100 imagens por mês), suporte prioritário e contatos ilimitados."}], "provider": {"@id": "https://automacoes.technedigital.com.br/#org"}}, {"@type": "FAQPage", "mainEntity": [{"@type": "Question", "name": "Isso pode bloquear minha conta do Instagram?", "acceptedAnswer": {"@type": "Answer", "text": "Não. A Techne Automações usa a API oficial da Meta, a mesma via das ferramentas aprovadas. Nada de robô paralelo ou senha compartilhada com terceiros."}}, {"@type": "Question", "name": "Preciso saber programar?", "acceptedAnswer": {"@type": "Answer", "text": "Não. Você monta o fluxo clicando: palavra-chave, mensagem, botões e coleta de dados."}}, {"@type": "Question", "name": "Quanto custa a Techne Automações?", "acceptedAnswer": {"@type": "Answer", "text": "São três planos por empresa, sem fidelidade: Essencial R$ 149/mês (IA com a sua chave), IA R$ 249/mês (IA integrada com 1.000.000 de tokens e 30 imagens por mês) e Pro R$ 399/mês (limites maiores e suporte prioritário). Todos com contatos ilimitados, sem custo por contato. Pagamento por cartão de crédito, Pix ou boleto."}}, {"@type": "Question", "name": "Posso cancelar quando quiser?", "acceptedAnswer": {"@type": "Answer", "text": "Pode. A assinatura é mensal, sem fidelidade, e o cancelamento é feito dentro da plataforma."}}, {"@type": "Question", "name": "Funciona para o meu tipo de negócio?", "acceptedAnswer": {"@type": "Answer", "text": "Loja, clínica, prestador de serviço, infoproduto e restaurante: se o cliente chama no direct, comenta nos posts ou chama no WhatsApp, a automação trabalha por você."}}, {"@type": "Question", "name": "E se eu atendo vários clientes?", "acceptedAnswer": {"@type": "Answer", "text": "Cada cliente tem o espaço dele, isolado: campanhas, leads e agendamentos separados, sem mistura de dados."}}]}]}</script>
 <style>
   :root{
     --bg:#f6f7f9;--panel:#ffffff;--ink:#14213d;--text:#1c2733;--muted:#66788c;
@@ -7365,6 +7552,14 @@ const PAGE = `<!doctype html>
     background:#e7f6ec;color:#15803d;font-weight:900;font-size:12px;display:grid;place-items:center;margin-top:1px}
   .plan-card .btn-cta{width:100%;min-height:52px;font-size:16px}
   .plan-card .plan-safe{text-align:center;color:#5b6b82;font-size:12.5px;margin:12px 0 0;line-height:1.5}
+  .plans-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:18px;align-items:stretch;margin-top:26px}
+  .plans-grid .plan-card{display:flex;flex-direction:column}
+  .plans-grid .plan-list{flex:1}
+  .plan-card.featured{border:2px solid #22a7c9;box-shadow:0 18px 44px rgba(14,116,144,.35);position:relative}
+  .plan-card .plan-badge{position:absolute;top:-14px;left:50%;transform:translateX(-50%);background:#0e7490;color:#fff;
+    font-size:12px;font-weight:850;letter-spacing:.06em;padding:6px 14px;border-radius:999px;white-space:nowrap}
+  .plan-card.featured .plan-tag{background:#0e7490;color:#fff;border-color:#0e7490}
+  @media(max-width:900px){.plans-grid{grid-template-columns:1fr}.plan-card.featured{order:-1}}
   .pricing-wrap{display:grid;grid-template-columns:minmax(0,1fr) minmax(320px,440px);
     gap:40px;align-items:center}
   .pricing-copy p{color:#aebdd2;line-height:1.65;max-width:560px}
@@ -7408,7 +7603,7 @@ const PAGE = `<!doctype html>
           <a href="/cadastro" class="btn-cta" style="text-decoration:none">Assinar agora →</a>
           <a href="#plano" class="btn-ghost-dark" style="text-decoration:none">Quero aproveitar</a>
         </div>
-        <p class="cta-note">R$ 149/mês por empresa · sem fidelidade · automação oficial via API da Meta</p>
+        <p class="cta-note">Planos a partir de R$ 149/mês · contatos ilimitados, sem custo por contato · sem fidelidade</p>
         <div class="hero-points"><span>Agente de IA</span><span>Pix no chat</span><span>Agendamento de posts</span><span>Leads organizados</span></div>
       </div>
       <aside class="hero-chat" aria-label="Conversa automática do agente de IA com um cliente">
@@ -7481,44 +7676,71 @@ const PAGE = `<!doctype html>
     <div class="landing-section">
       <h2>O que é a Techne Automações?</h2>
       <p>A <strong>Techne Automações</strong> é uma plataforma brasileira de <strong>automação de Instagram e WhatsApp para empresas</strong>, com <strong>agente de IA</strong> que atende no direct, nos comentários e no WhatsApp oficial (API da Meta), <strong>vendas com Pix no chat</strong>, <strong>agendamento de posts e Reels</strong> e leads organizados em Kanban. É uma alternativa brasileira ao ManyChat: em português, cobrada em real e com suporte local.</p>
-      <p><strong>Preço:</strong> R$ 149/mês por empresa, sem fidelidade, no cartão de crédito, Pix ou boleto. <strong>Para quem:</strong> lojas, clínicas, prestadores de serviço, restaurantes, infoprodutos e agências que atendem vários clientes, cada um em espaço isolado.</p>
+      <p><strong>Preço:</strong> Essencial R$ 149/mês, IA R$ 249/mês com IA integrada e Pro R$ 399/mês, por empresa, sem fidelidade, com <strong>contatos ilimitados e sem custo por contato</strong> em todos os planos, no cartão de crédito, Pix ou boleto. <strong>Para quem:</strong> lojas, clínicas, prestadores de serviço, restaurantes, infoprodutos e agências que atendem vários clientes, cada um em espaço isolado.</p>
       <p>Na prática: o cliente comenta “EU QUERO”, recebe resposta em segundos no direct, deixa nome e WhatsApp, tira dúvidas com a IA treinada nas informações da sua empresa e pode pagar por Pix sem sair da conversa — enquanto seus posts saem sozinhos no horário programado.</p>
     </div>
 
     <div class="landing-section" id="plano">
-      <div class="pricing-wrap">
-        <div class="pricing-copy">
-          <h2>Um plano só, tudo incluso</h2>
-          <p>Sem pegadinha de contato ativo, sem cobrar em dólar e sem precisar montar quebra-cabeça de ferramentas. Você assina, conecta o Instagram e o WhatsApp da empresa e a automação começa a trabalhar no mesmo dia.</p>
-          <ul>
-            <li>Atendimento automático dia e noite, inclusive fim de semana</li>
-            <li>Comentário vira conversa, conversa vira lead, lead vira venda no Pix</li>
-            <li>Conteúdo agendado publicando sozinho no horário de pico</li>
-            <li>Você só entra para fechar a venda e atender quem precisa de gente</li>
+      <h2>Planos para cada momento da sua empresa</h2>
+      <p>Sem pegadinha de contato ativo e sem cobrar em dólar: <strong>contatos ilimitados, sem custo por contato</strong>, em todos os planos. Você assina, conecta o Instagram e o WhatsApp da empresa e a automação começa a trabalhar no mesmo dia.</p>
+      <div class="plans-grid" id="plansGrid">
+        <aside class="plan-card" data-plan-card="essencial" aria-label="Plano Essencial">
+          <span class="plan-tag">Para começar</span>
+          <h2>Essencial</h2>
+          <p class="plan-sub">Automação completa para atender e vender, com a sua própria chave de IA.</p>
+          <div class="plan-price"><span class="cur">R$</span><span class="val" data-plan-price>149</span><span class="per">/mês</span></div>
+          <p class="plan-note">por empresa · sem fidelidade · cancele quando quiser</p>
+          <ul class="plan-list">
+            <li>Instagram e WhatsApp oficiais (API da Meta)</li>
+            <li><strong>Contatos ilimitados, sem custo por contato</strong></li>
+            <li>Fluxos automáticos com editor visual arrasta e solta</li>
+            <li>Agendamento de posts, Reels e carrosséis</li>
+            <li>Disparos segmentados por tag</li>
+            <li>Vendas com Pix direto no chat</li>
+            <li>Caixa de entrada unificada e leads em Kanban</li>
+            <li>Agente de IA com a sua chave (Gemini, OpenAI ou Claude)</li>
           </ul>
-          <div class="cta-row"><a href="/cadastro" class="btn-cta" style="text-decoration:none">Quero aproveitar →</a></div>
-          <p class="cta-note">Pagamento por cartão de crédito, Pix ou boleto · cancele quando quiser, dentro da plataforma</p>
-        </div>
-      <aside class="plan-card" aria-label="Plano Techne Automações">
-        <span class="plan-tag">Plano completo</span>
-        <h2>Techne Automações</h2>
-        <p class="plan-sub">Instagram e WhatsApp atendendo e vendendo sozinhos, em um painel só.</p>
-        <div class="plan-price"><span class="cur">R$</span><span class="val">149</span><span class="per">/mês</span></div>
-        <p class="plan-note">por empresa · sem fidelidade · cancele quando quiser</p>
-        <ul class="plan-list">
-          <li>Instagram e WhatsApp oficiais (API da Meta)</li>
-          <li>Agente de IA que atende no direct, comentários e WhatsApp</li>
-          <li>Fluxos automáticos com editor visual arrasta e solta</li>
-          <li>Agendamento de posts, Reels e carrosséis</li>
-          <li>Disparos segmentados por tag</li>
-          <li>Vendas com Pix direto no chat</li>
-          <li>Caixa de entrada unificada e alertas em tempo real</li>
-          <li>Leads organizados em Kanban, com tags e origem</li>
-        </ul>
-        <a href="/cadastro" class="btn-cta" style="text-decoration:none">Assinar agora →</a>
-        <p class="plan-safe">Cartão de crédito, Pix ou boleto · automação oficial, sem risco para a sua conta</p>
-      </aside>
+          <a href="/cadastro?plano=essencial" class="btn-cta" style="text-decoration:none">Assinar o Essencial →</a>
+          <p class="plan-safe">Cartão de crédito, Pix ou boleto</p>
+        </aside>
+        <aside class="plan-card featured" data-plan-card="ia" aria-label="Plano IA">
+          <span class="plan-badge">MAIS ESCOLHIDO</span>
+          <span class="plan-tag">IA integrada</span>
+          <h2>IA</h2>
+          <p class="plan-sub">Tudo do Essencial com a IA já integrada, sem configurar chave.</p>
+          <div class="plan-price"><span class="cur">R$</span><span class="val" data-plan-price>249</span><span class="per">/mês</span></div>
+          <p class="plan-note">por empresa · sem fidelidade · cancele quando quiser</p>
+          <ul class="plan-list">
+            <li>Tudo do plano Essencial</li>
+            <li><strong>Contatos ilimitados, sem custo por contato</strong></li>
+            <li>Agente de IA integrada, sem configurar chave</li>
+            <li>1.000.000 de tokens de IA por mês inclusos</li>
+            <li>30 imagens de criativos com IA por mês</li>
+            <li>Criação de posts e legendas com IA</li>
+            <li>Acabou o limite? Use sua chave ou faça upgrade</li>
+          </ul>
+          <a href="/cadastro?plano=ia" class="btn-cta" style="text-decoration:none">Assinar agora →</a>
+          <p class="plan-safe">Cartão de crédito, Pix ou boleto · automação oficial, sem risco para a sua conta</p>
+        </aside>
+        <aside class="plan-card" data-plan-card="pro" aria-label="Plano Pro">
+          <span class="plan-tag">Alto volume</span>
+          <h2>Pro</h2>
+          <p class="plan-sub">Para quem vende muito: limites maiores de IA e suporte prioritário.</p>
+          <div class="plan-price"><span class="cur">R$</span><span class="val" data-plan-price>399</span><span class="per">/mês</span></div>
+          <p class="plan-note">por empresa · sem fidelidade · cancele quando quiser</p>
+          <ul class="plan-list">
+            <li>Tudo do plano IA</li>
+            <li><strong>Contatos ilimitados, sem custo por contato</strong></li>
+            <li>3.000.000 de tokens de IA por mês inclusos</li>
+            <li>100 imagens de criativos com IA por mês</li>
+            <li>Suporte prioritário da Techne</li>
+            <li>Ideal para alto volume de conversas</li>
+          </ul>
+          <a href="/cadastro?plano=pro" class="btn-cta" style="text-decoration:none">Assinar o Pro →</a>
+          <p class="plan-safe">Cartão de crédito, Pix ou boleto</p>
+        </aside>
       </div>
+      <p class="cta-note" style="text-align:center;margin-top:18px">Pagamento por cartão de crédito, Pix ou boleto · cancele quando quiser, dentro da plataforma</p>
     </div>
 
     <div class="landing-section">
@@ -7531,7 +7753,7 @@ const PAGE = `<!doctype html>
         <details><summary>Funciona para o meu tipo de negócio?</summary>
           <p>Loja, clínica, prestador de serviço, infoproduto, restaurante: se o seu cliente chama no direct ou comenta nos posts, a automação trabalha por você.</p></details>
         <details><summary>Quanto custa?</summary>
-          <p>O plano custa R$ 149 por mês por empresa, sem fidelidade, com pagamento por cartão de crédito, Pix ou boleto. Tudo incluso: Instagram, WhatsApp, agente de IA, fluxos, agendamento, disparos por tag, Pix no chat, caixa de entrada e leads.</p></details>
+          <p>São três planos por empresa, sem fidelidade: <strong>Essencial R$ 149/mês</strong> (automação completa, IA com a sua chave), <strong>IA R$ 249/mês</strong> (IA integrada com 1.000.000 de tokens e 30 imagens por mês) e <strong>Pro R$ 399/mês</strong> (limites maiores e suporte prioritário). Todos com contatos ilimitados, sem custo por contato. Pagamento por cartão de crédito, Pix ou boleto.</p></details>
         <details><summary>Posso cancelar quando quiser?</summary>
           <p>Pode. A assinatura é mensal, sem fidelidade, e o cancelamento é feito por você mesmo dentro da plataforma.</p></details>
         <details><summary>E se eu atendo vários clientes?</summary>
@@ -7541,7 +7763,7 @@ const PAGE = `<!doctype html>
 
     <div class="final-cta">
       <h2>Seu próximo cliente já está no seu direct.</h2>
-      <p>Ative a automação hoje por R$ 149/mês e pare de perder venda por demora na resposta. Leva poucos minutos para começar.</p>
+      <p>Ative a automação hoje a partir de R$ 149/mês, com contatos ilimitados, e pare de perder venda por demora na resposta. Leva poucos minutos para começar.</p>
       <div class="cta-row" style="justify-content:center">
         <a href="/cadastro" class="btn-cta" style="text-decoration:none">Assinar agora →</a>
         <button class="btn-ghost-dark" onclick="openLogin()">Entrar na plataforma</button>
@@ -7675,7 +7897,7 @@ var HELP_TEXTS={
 'activecampaign':{t:'ActiveCampaign',h:'<p>Lead novo vira contato com tag, pronto para as automações.</p><p>Onde pegar: ActiveCampaign → Settings → Developer. Lá estão a URL da conta e a chave de API. Cole aqui, confira a tag aplicada e envie um lead de teste.</p>'},
 'leadlovers':{t:'Leadlovers',h:'<p>Lead novo entra direto na máquina/funil que você escolher.</p><p>Onde pegar: Leadlovers → perfil → Preferências → Token Web API. O código da máquina aparece na URL da máquina; o da sequência é opcional. Cole aqui e envie um lead de teste.</p>'},
 'financeiro-asaas':{t:'Configuração do Asaas (assinaturas)',h:'<p>É esta chave que cobra a mensalidade dos clientes da plataforma. Pagamento confirmado ativa a conta do cliente automaticamente.</p><ol><li>No Asaas, em <strong>Integrações → API</strong>, copie a chave e cole aqui.</li><li>Crie um token de webhook aqui.</li><li>No Asaas, em <strong>Integrações → Webhooks</strong>, cadastre esta URL com o mesmo token, envio sequencial ligado:</li></ol><p><code>{url}</code></p><p>Eventos para marcar:</p><ul><li>CHECKOUT_PAID, CHECKOUT_CANCELED, CHECKOUT_EXPIRED</li><li>SUBSCRIPTION_CREATED, SUBSCRIPTION_DELETED, SUBSCRIPTION_INACTIVATED</li><li>PAYMENT_CREATED, PAYMENT_CONFIRMED, PAYMENT_RECEIVED</li><li>PAYMENT_OVERDUE, PAYMENT_REFUNDED, PAYMENT_CHARGEBACK_REQUESTED</li></ul><p>Página pública de cadastro: <code>/cadastro</code>. Use sandbox para testar e produção para dinheiro real. Se a chave já estiver no card Asaas de Integrações, selecione aquele espaço no topo e reaproveite sem colar de novo.</p>'},
-'planos-extras':{t:'Planos extras (upgrade)',h:'<p>Além do plano principal, cadastre planos maiores para o cliente fazer upgrade em Minha assinatura.</p><p>Marque <strong>Posts com IA</strong> nos planos que incluem a criação automática de criativos.</p>'},
+'planos-extras':{t:'Planos da plataforma',h:'<p>Os três planos vendidos no cadastro e na home: <strong>Essencial</strong> (IA só com a chave do cliente), <strong>IA</strong> (destaque, IA integrada com limite mensal de tokens e imagens) e <strong>Pro</strong> (limites maiores).</p><p>Contatos ilimitados, sem custo por contato, em todos.</p><p>Editar nome, preço ou limites vale para novos cadastros e trocas de plano; assinaturas existentes não mudam sozinhas.</p><p>Ao atingir o limite, a IA integrada pausa até o mês seguinte e o cliente é avisado para fazer upgrade ou usar a própria chave, que nunca é bloqueada.</p>'},
 'criativos-ia':{t:'Criativos com IA (token do admin)',h:'<p>Token usado para gerar os posts com IA dos clientes.</p><p>Sem token aqui, a plataforma usa o token já cadastrado no agente de IA. Gemini e OpenAI geram imagem; Claude só legenda.</p><p>No modelo, o automático escolhe o melhor disponível na sua chave.</p>'},
 'google-login':{t:'Login social (Google)',h:'<p>Permite entrar com a conta Google, sem senha da plataforma.</p><ol><li>No Google Cloud Console, crie um cliente OAuth do tipo aplicativo da Web.</li><li>Cadastre este redirecionamento autorizado:</li></ol><p><code>{url}</code></p><p>Cole aqui o Client ID e o Client Secret. Quem entra com Google e ainda não é cliente cai direto no cadastro/checkout.</p>'},
 'assinaturas':{t:'Assinaturas',h:'<p>Status de cada cliente: <strong>Aprovado/Ativo</strong>, <strong>Aguardando pagamento</strong>, <strong>Em atraso</strong> ou <strong>Desativado</strong>.</p><p>A sincronização com o Asaas é automática: pagamento confirmado ativa a conta sozinho. Se algo ficar pendente, clique em <strong>Verificar pagamento agora</strong> na linha do cliente.</p><p><strong>Liberar 7 dias</strong> destrava temporariamente; <strong>Bloquear</strong> pausa as automações na hora.</p>'},
@@ -10001,7 +10223,7 @@ async function viewBilling(el){
     +'<div class="grid"><div class="card"><div class="muted">Assinaturas ativas</div><div class="metric">'+active+'</div></div>'
     +'<div class="card"><div class="muted">Aguardando pagamento</div><div class="metric">'+pending+'</div></div>'
     +'<div class="card"><div class="muted">Em atraso</div><div class="metric">'+overdue+'</div></div>'
-    +'<div class="card"><div class="muted">Receita mensal prevista</div><div class="metric" style="font-size:26px">'+money(active*b.planValue)+'</div></div></div>'
+    +'<div class="card"><div class="muted">Receita mensal prevista</div><div class="metric" style="font-size:26px">'+money(d.subscriptions.filter(function(x){return x.status===\'active\'}).reduce(function(a,x){return a+(Number(x.value)||0)},0))+'</div></div></div>'
 
     +'<div class="card" style="margin:16px 0"><h2>Configuração do Asaas '+infoBtn('financeiro-asaas',{url:b.webhookUrl})+'</h2>'
     +'<label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin:10px 0">'
@@ -10009,8 +10231,9 @@ async function viewBilling(el){
     +'<div class="row"><div><label>Ambiente</label><select id="billEnv">'
     +'<option value="sandbox"'+(b.environment==='sandbox'?' selected':'')+'>Sandbox (testes)</option>'
     +'<option value="production"'+(b.environment==='production'?' selected':'')+'>Produção (dinheiro real)</option></select></div>'
-    +'<div><label>Nome do plano</label><input id="billPlanName" value="'+esc(b.planName)+'"></div>'
-    +'<div><label>Valor mensal (R$)</label><input id="billPlanValue" type="number" step="0.01" min="1" value="'+esc(b.planValue)+'"></div></div>'
+    +'<div><label>Nome do plano legado</label><input id="billPlanName" value="'+esc(b.planName)+'"></div>'
+    +'<div><label>Valor legado (R$)</label><input id="billPlanValue" type="number" step="0.01" min="1" value="'+esc(b.planValue)+'"></div></div>'
+    +'<p class="muted" style="line-height:1.6">Nome/valor legados só identificam assinaturas antigas. Os planos vendidos são os três abaixo.</p>'
     +'<label>Chave de API do Asaas</label><input id="billApiKey" type="password" autocomplete="off" placeholder="'
     +(b.hasApiKey?'Chave configurada — deixe vazio para manter':'$aact_... (Integrações → API no painel do Asaas)')+'">'
     +'<label>Token do webhook</label><input id="billWebhookToken" type="password" autocomplete="off" placeholder="'
@@ -10025,15 +10248,20 @@ async function viewBilling(el){
         +'<input type="checkbox" id="copyEnableSignup" style="width:auto;margin:0"> Também ligar o cadastro online com checkout</label>'
         +'<button class="btn ghost" onclick="copyBillingAsaas()">Usar a mesma chave do card Asaas</button></div>'
       : '<p class="muted" style="line-height:1.6">Dica: se você já preencheu o card Asaas em Integrações, selecione aquele espaço no topo e esta tela oferece reaproveitar a mesma chave aqui.</p>')
-    +'<h3 style="margin:20px 0 6px">Planos extras (upgrade) '+infoBtn('planos-extras')+'</h3>'
-    +'<div id="extraPlans">'+(b.plans||[]).map(function(p,i){
-        return '<div class="row" style="margin-bottom:8px"><div><input data-plan-name="'+i+'" value="'+esc(p.name)+'" placeholder="Nome do plano"></div>'
-          +'<div><input data-plan-value="'+i+'" type="number" step="0.01" min="1" value="'+esc(p.value)+'" placeholder="Valor/mês"></div>'
-          +'<div><input data-plan-desc="'+i+'" value="'+esc(p.description||'')+'" placeholder="Descrição curta"></div>'
-          +'<label style="display:flex;gap:7px;align-items:center;cursor:pointer;white-space:nowrap">'
-          +'<input type="checkbox" data-plan-ai="'+i+'" style="width:auto;margin:0"'+(p.aiPosts?' checked':'')+'> Posts com IA</label></div>';
+    +'<h3 style="margin:20px 0 6px">Planos da plataforma '+infoBtn('planos-extras')+'</h3>'
+    +'<p class="muted" style="line-height:1.6">Essencial, IA (destaque) e Pro — contatos ilimitados, sem custo por contato, em todos. Limites valem só para a IA integrada; a chave própria do cliente nunca é bloqueada.</p>'
+    +'<div id="planCatalog">'+(b.planCatalog||[]).map(function(p,i){
+        return '<div class="card" style="box-shadow:none;margin-bottom:10px" data-catalog-plan="'+esc(p.id)+'">'
+          +'<div class="row"><div><label>Nome</label><input data-cat-name="'+i+'" value="'+esc(p.name)+'"></div>'
+          +'<div><label>Preço/mês (R$)</label><input data-cat-value="'+i+'" type="number" step="0.01" min="1" value="'+esc(p.value)+'"></div>'
+          +'<div><label>Tokens IA integrada/mês</label><input data-cat-tokens="'+i+'" type="number" min="0" step="1000" value="'+esc(p.monthlyTokens||0)+'"></div>'
+          +'<div><label>Imagens IA/mês</label><input data-cat-images="'+i+'" type="number" min="0" value="'+esc(p.monthlyImages||0)+'"></div></div>'
+          +'<label>Descrição</label><input data-cat-desc="'+i+'" value="'+esc(p.description||'')+'">'
+          +'<div style="display:flex;gap:16px;flex-wrap:wrap;margin-top:10px">'
+          +'<label style="display:flex;gap:7px;align-items:center;cursor:pointer"><input type="checkbox" data-cat-included="'+i+'" style="width:auto;margin:0"'+(p.aiIncluded?' checked':'')+'> IA integrada</label>'
+          +'<label style="display:flex;gap:7px;align-items:center;cursor:pointer"><input type="checkbox" data-cat-posts="'+i+'" style="width:auto;margin:0"'+(p.aiPosts?' checked':'')+'> Posts com IA</label>'
+          +'<label style="display:flex;gap:7px;align-items:center;cursor:pointer"><input type="checkbox" data-cat-featured="'+i+'" style="width:auto;margin:0"'+(p.featured?' checked':'')+'> Destaque</label></div></div>';
       }).join('')+'</div>'
-    +'<button class="btn ghost small" onclick="addExtraPlan()">+ Adicionar plano</button>'
     +'<h3 style="margin:20px 0 6px">Criativos com IA (token do admin) '+infoBtn('criativos-ia')+'</h3>'
     +'<div class="row"><div><label>Provedor</label><select id="creativeProvider" onchange="loadCreativeModels()">'
     +'<option value="gemini"'+(b.creativeAi.provider==='gemini'?' selected':'')+'>Google Gemini</option>'
@@ -10050,8 +10278,6 @@ async function viewBilling(el){
     +(b.creativeAi.hasApiKey?'Token configurado — deixe vazio para manter':'Cole o token do provedor')+'">'
     +'<label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin:10px 0">'
     +'<input type="checkbox" id="creativeUseAgent" style="width:auto;margin:0"'+(b.creativeAi.useAgentToken?' checked':'')+'> Se não houver token aqui, usar o token do agente de IA</label>'
-    +'<label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin:10px 0">'
-    +'<input type="checkbox" id="baseAiPosts" style="width:auto;margin:0"'+(b.baseAiPosts?' checked':'')+'> Plano principal inclui criação automática de posts com IA</label>'
     +'<h3 style="margin:20px 0 6px">Login social (Google) '+infoBtn('google-login',{url:b.social.googleRedirectUri})+'</h3>'
     +'<label>Google Client ID</label><input id="googleClientId" value="'+esc(b.social.googleClientId)+'" placeholder="...apps.googleusercontent.com">'
     +'<label>Google Client Secret</label><input id="googleClientSecret" type="password" autocomplete="off" placeholder="'
@@ -10122,24 +10348,18 @@ async function loadCreativeModels(){
     if(info)info.textContent='Não consegui buscar a lista agora; o automático continua funcionando.';
   }
 }
-function addExtraPlan(){
-  var wrap=document.getElementById('extraPlans');var i=wrap.children.length;
-  var div=document.createElement('div');div.className='row';div.style.marginBottom='8px';
-  div.innerHTML='<div><input data-plan-name="'+i+'" placeholder="Nome do plano"></div>'
-    +'<div><input data-plan-value="'+i+'" type="number" step="0.01" min="1" placeholder="Valor/mês"></div>'
-    +'<div><input data-plan-desc="'+i+'" placeholder="Descrição curta"></div>'
-    +'<label style="display:flex;gap:7px;align-items:center;cursor:pointer;white-space:nowrap">'
-    +'<input type="checkbox" data-plan-ai="'+i+'" style="width:auto;margin:0"> Posts com IA</label>';
-  wrap.appendChild(div);
-}
-function collectExtraPlans(){
-  var plans=[];var names=document.querySelectorAll('[data-plan-name]');
-  names.forEach(function(input){
-    var i=input.getAttribute('data-plan-name');
-    var value=document.querySelector('[data-plan-value="'+i+'"]').value;
-    var desc=document.querySelector('[data-plan-desc="'+i+'"]').value;
-    var ai=document.querySelector('[data-plan-ai="'+i+'"]');
-    if(input.value.trim()&&Number(value)>0)plans.push({id:'plano-'+i,name:input.value.trim(),value:Number(value),description:desc.trim(),aiPosts:Boolean(ai&&ai.checked)});
+function collectPlanCatalog(){
+  var plans=[];var cards=document.querySelectorAll('[data-catalog-plan]');
+  cards.forEach(function(card,i){
+    var q=function(sel){return card.querySelector(sel)};
+    var name=q('[data-cat-name]').value.trim();
+    var value=Number(q('[data-cat-value]').value)||0;
+    if(name&&value>0)plans.push({id:card.getAttribute('data-catalog-plan'),name:name,value:value,
+      description:q('[data-cat-desc]').value.trim(),
+      monthlyTokens:Number(q('[data-cat-tokens]').value)||0,
+      monthlyImages:Number(q('[data-cat-images]').value)||0,
+      aiIncluded:q('[data-cat-included]').checked,aiPosts:q('[data-cat-posts]').checked,
+      featured:q('[data-cat-featured]').checked});
   });
   return plans;
 }
@@ -10152,10 +10372,9 @@ async function saveBilling(){
       planValue:Number(document.getElementById('billPlanValue').value),
       apiKey:document.getElementById('billApiKey').value,
       webhookToken:document.getElementById('billWebhookToken').value,
-      plans:collectExtraPlans(),
+      planCatalog:collectPlanCatalog(),
       googleClientId:document.getElementById('googleClientId').value,
       googleClientSecret:document.getElementById('googleClientSecret').value,
-      baseAiPosts:document.getElementById('baseAiPosts').checked,
       creativeAi:{provider:document.getElementById('creativeProvider').value,
         model:document.getElementById('creativeModel').value,
         apiKey:document.getElementById('creativeApiKey').value,
@@ -10207,11 +10426,15 @@ async function viewUsage(el){
     +metric(fmtBrl(tot.costBrl),'Custo estimado no mês',fmtUsd(tot.costUsd))
     +'</div>';
   html+='<div class="card" style="margin-top:6px;padding:22px"><h2 style="margin:0 0 16px">Por cliente</h2><div class="table-wrap"><table><thead><tr>'
-    +'<th>Cliente</th><th>Tokens (entrada/saída)</th><th>Imagens</th><th>WhatsApp env./rec.</th><th>Custo est.</th>'
+    +'<th>Cliente</th><th>Plano / IA integrada</th><th>Tokens (entrada/saída)</th><th>Imagens</th><th>WhatsApp env./rec.</th><th>Custo est.</th>'
     +(isAdmin()?'<th>Limite tokens/mês</th><th>Limite imagens/mês</th><th>Limite WhatsApp/mês</th>':'')
     +'</tr></thead><tbody>';
-  d.workspaces.forEach(function(w){var s=w.summary,l=w.limits||{};
-    html+='<tr><td><strong>'+esc(w.name)+'</strong></td>'
+  d.workspaces.forEach(function(w){var s=w.summary,l=w.limits||{},u=w.aiUsage||{};
+    var planCell=u.unlimited?'Sem limite de plano'
+      :(!u.aiIncluded?esc(u.planName||w.planName||'—')+' · IA com chave própria'
+      :esc(u.planName||'—')+'<br>'+fmtNum(u.usedTokens)+' / '+fmtNum(u.monthlyTokens)+' tokens ('+(u.tokensPct||0)+'%)'
+        +'<br>'+fmtNum(u.usedImages)+' / '+fmtNum(u.monthlyImages)+' imagens ('+(u.imagesPct||0)+'%)');
+    html+='<tr><td><strong>'+esc(w.name)+'</strong></td><td>'+planCell+'</td>'
       +'<td>'+fmtNum(s.totalTokens)+' <span class="muted">('+fmtNum(s.inputTokens)+' / '+fmtNum(s.outputTokens)+')</span></td>'
       +'<td>'+fmtNum(s.images)+'</td><td>'+fmtNum(s.whatsappSent)+' / '+fmtNum(s.whatsappReceived)+'</td>'
       +'<td>'+fmtBrl(s.costBrl)+'<br><span class="muted">'+fmtUsd(s.costUsd)+'</span></td>';
@@ -10222,7 +10445,8 @@ async function viewUsage(el){
     }
     html+='</tr>'});
   html+='</tbody></table></div>'
-    +(isAdmin()?'<p class="muted">Limite 0 = sem limite. Ao atingir, o agente/imagens/WhatsApp daquele cliente param até o mês seguinte.</p>':'')
+    +'<p class="muted">Limites de tokens/imagens valem só para a IA integrada do plano. Quem usa a própria chave de IA não é bloqueado. Contatos ilimitados, sem custo por contato.</p>'
+    +(isAdmin()?'<p class="muted">Limite manual 0 = sem limite extra. Ao atingir, a IA integrada/WhatsApp daquele cliente param até o mês seguinte.</p>':'')
     +'</div>';
   if(isAdmin()){
     var p=d.prices;
@@ -10269,12 +10493,26 @@ async function viewSubscription(el){
       +'</div>'
       :'<div class="card" style="margin-bottom:16px"><p class="muted">Nenhuma assinatura ativa nesta conta. '
         +'Se você é cliente da Techne, fale com a gente para ativar.</p></div>')
+    +(d.aiUsage&&!d.aiUsage.unlimited
+      ?'<div class="card" style="margin-bottom:16px"><h2>Uso da IA integrada neste mês</h2>'
+        +(d.aiUsage.aiIncluded
+          ?'<p><strong>'+fmtNum(d.aiUsage.usedTokens)+'</strong> de '+fmtNum(d.aiUsage.monthlyTokens)+' tokens ('+d.aiUsage.tokensPct+'%)'
+            +' · <strong>'+fmtNum(d.aiUsage.usedImages)+'</strong> de '+fmtNum(d.aiUsage.monthlyImages)+' imagens ('+d.aiUsage.imagesPct+'%)</p>'
+            +'<div style="height:10px;background:var(--line);border-radius:99px;overflow:hidden"><div style="height:100%;width:'+d.aiUsage.tokensPct+'%;background:var(--accent)"></div></div>'
+            +'<p class="muted" style="line-height:1.6">Ao atingir o limite, a IA integrada pausa até o mês seguinte. Para continuar, faça upgrade ou cadastre sua própria chave em Integrações — ela nunca é bloqueada.</p>'
+          :'<p class="muted" style="line-height:1.6">Seu plano usa a sua própria chave de IA (sem limite da plataforma). Nos planos IA e Pro a IA já vem integrada.</p>')
+        +'</div>'
+      :'')
     +'<div class="card" style="margin-bottom:16px"><h2>Planos disponíveis</h2>'
+    +'<p class="muted">Contatos ilimitados, sem custo por contato, em todos os planos.</p>'
     +'<div class="grid">'+d.plans.map(function(p){
-        var current=sub&&Number(sub.value)===Number(p.value)&&sub.status!=='cancelled';
-        return '<div class="card" style="box-shadow:none"><div style="font-weight:850">'+esc(p.name)+'</div>'
+        var current=sub&&sub.status!=='cancelled'&&(sub.planId?p.id===sub.planId:Number(sub.value)===Number(p.value));
+        return '<div class="card" style="box-shadow:none'+(p.featured?';border:2px solid var(--accent)':'')+'">'
+          +(p.featured?'<span class="badge on">★ Mais escolhido</span> ':'')
+          +'<div style="font-weight:850">'+esc(p.name)+'</div>'
           +'<div class="metric" style="font-size:26px">'+money(p.value)+'<span style="font-size:14px;color:var(--muted)">/mês</span></div>'
           +(p.description?'<p class="muted">'+esc(p.description)+'</p>':'')
+          +((p.features||[]).length?'<ul style="margin:10px 0;padding-left:18px;line-height:1.7">'+p.features.map(function(f){return '<li>'+esc(f)+'</li>'}).join('')+'</ul>':'')
           +(current?'<span class="badge on">● Plano atual</span>'
             :'<button class="btn small" onclick="changePlan(\\''+p.id+'\\')">'
               +((sub&&Number(p.value)>Number(sub.value))?'Fazer upgrade':'Mudar para este plano')+'</button>')
@@ -11364,7 +11602,7 @@ async function reset(){
 
 const SIGNUP_PAGE = `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Criar conta — Techne Automações | Automação de Instagram e WhatsApp com IA</title><meta name="description" content="Crie sua conta na Techne Automações e automatize Instagram e WhatsApp com agente de IA, Pix no chat e agendamento de posts. R$ 149/mês, sem fidelidade."><link rel="canonical" href="https://automacoes.technedigital.com.br/cadastro"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><style>
+<title>Criar conta — Techne Automações | Automação de Instagram e WhatsApp com IA</title><meta name="description" content="Crie sua conta na Techne Automações e automatize Instagram e WhatsApp com agente de IA, Pix no chat e agendamento de posts. Planos a partir de R$ 149/mês, contatos ilimitados e IA integrada no plano IA, sem fidelidade."><link rel="canonical" href="https://automacoes.technedigital.com.br/cadastro"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><style>
 *{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#f6f7f9;color:#1c2733;display:grid;place-items:center;min-height:100vh;padding:20px}
 .card{background:#fff;border:1px solid #e3e8ef;border-radius:16px;padding:30px;max-width:460px;width:100%}
 h1{font-size:23px;margin:0 0 8px}p{color:#5b6b7d;line-height:1.6}
@@ -11393,6 +11631,7 @@ select{width:100%;padding:12px;border:1px solid #cfd9e4;border-radius:10px;font-
 <div><label>UF</label><select id="state"><option value="">Selecione</option><option value="AC">AC</option><option value="AL">AL</option><option value="AP">AP</option><option value="AM">AM</option><option value="BA">BA</option><option value="CE">CE</option><option value="DF">DF</option><option value="ES">ES</option><option value="GO">GO</option><option value="MA">MA</option><option value="MT">MT</option><option value="MS">MS</option><option value="MG">MG</option><option value="PA">PA</option><option value="PB">PB</option><option value="PR">PR</option><option value="PE">PE</option><option value="PI">PI</option><option value="RJ">RJ</option><option value="RN">RN</option><option value="RS">RS</option><option value="RO">RO</option><option value="RR">RR</option><option value="SC">SC</option><option value="SP">SP</option><option value="SE">SE</option><option value="TO">TO</option></select></div></div>
 <label>Senha</label><input id="password" type="password" placeholder="Mínimo 10 caracteres, com letra e número">
 <label>Plano</label><select id="planId" style="width:100%;padding:12px;border:1px solid #cfd9e4;border-radius:10px;font-size:15px;background:#fff"></select>
+<p id="planInfo" style="font-size:13px;margin:8px 0 0"></p>
 <label>Forma de pagamento da assinatura</label><select id="paymentMethod" style="width:100%;padding:12px;border:1px solid #cfd9e4;border-radius:10px;font-size:15px;background:#fff">
 <option value="CREDIT_CARD">Cartão de crédito (renova sozinho todo mês)</option>
 <option value="PIX">Pix (nova cobrança todo mês)</option>
@@ -11408,10 +11647,22 @@ select{width:100%;padding:12px;border:1px solid #cfd9e4;border-radius:10px;font-
   if(q.get('nome'))document.getElementById('name').value=q.get('nome');
   if(q.get('email'))document.getElementById('email').value=q.get('email');
   fetch('/api/plans').then(function(r){return r.json()}).then(function(d){
-    var sel=document.getElementById('planId');
-    sel.innerHTML=(d.plans||[]).map(function(p){
-      return '<option value="'+p.id+'">'+p.name+' — R$ '+Number(p.value).toLocaleString('pt-BR',{minimumFractionDigits:2})+'/mês</option>';
+    var sel=document.getElementById('planId');var plans=d.plans||[];
+    sel.innerHTML=plans.map(function(p){
+      return '<option value="'+p.id+'">'+p.name+' — R$ '+Number(p.value).toLocaleString('pt-BR',{minimumFractionDigits:2})+'/mês'+(p.featured?' ★ mais escolhido':'')+'</option>';
     }).join('')||'<option value="">Plano mensal</option>';
+    var wanted=q.get('plano');
+    var chosen=plans.filter(function(p){return p.id===wanted})[0]
+      ||plans.filter(function(p){return p.featured})[0]||plans[0];
+    if(chosen)sel.value=chosen.id;
+    function showInfo(){
+      var p=plans.filter(function(x){return x.id===sel.value})[0];
+      document.getElementById('planInfo').textContent=p
+        ?(p.description+' Contatos ilimitados, sem custo por contato.'
+          +(p.aiIncluded?' IA integrada: '+Number(p.monthlyTokens).toLocaleString('pt-BR')+' tokens e '+p.monthlyImages+' imagens/mês.':''))
+        :'';
+    }
+    sel.addEventListener('change',showInfo);showInfo();
   }).catch(function(){});
 })();
 function phoneDigits(v){var d=String(v||'').replace(/\\D/g,'');
