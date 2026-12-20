@@ -3156,6 +3156,47 @@ async function testAsaasConnection(apiKey, environment) {
   if (res.status === 401 || res.status === 403) return { status: 400, error: 'O Asaas recusou a chave no ambiente ' + (env === 'production' ? 'Produção' : 'Sandbox') + ': ' + asaasError(data, res.status) + ' Se a chave é da sua conta real, selecione Produção; chave de teste só funciona em Sandbox. Confira também se colou a chave completa, sem espaços.' };
   return { status: 400, error: 'O Asaas respondeu: ' + asaasError(data, res.status) };
 }
+const PAID_PAYMENT_STATUSES = ['CONFIRMED', 'RECEIVED', 'RECEIVED_IN_CASH'];
+function paymentCents(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.round(n * 100) : null;
+}
+function paymentDateKey(v) { return String(v || '').slice(0, 10); }
+function isPaidPaymentStatus(status) {
+  return PAID_PAYMENT_STATUSES.includes(String(status || '').toUpperCase()) ||
+    status === 'CHECKOUT_PAID';
+}
+/* O checkout pode gerar, no Asaas, um pagamento com ID diferente da fatura
+ * local criada no cadastro (cliente/assinatura novos via customerData).
+ * Sem fundir os dois registros, a assinatura ativa e a fatura antiga segue
+ * "Aguardando pagamento" no Financeiro (caso real 20/12). A fusão exige
+ * mesmo workspace, mesmo valor e mesmo vencimento, fatura local ainda não
+ * paga e algum vínculo compatível (assinatura, checkout, cliente, forma de
+ * pagamento ou externalReference) — nunca só valor solto. */
+function findLocalInvoiceToMerge(workspaceId, payment) {
+  if (!workspaceId || !payment || !payment.id) return null;
+  const cents = paymentCents(payment.value);
+  const due = paymentDateKey(payment.dueDate);
+  if (cents == null || !due) return null;
+  const candidates = (db.payments || []).filter((rec) =>
+    rec.workspaceId === workspaceId && rec.id !== payment.id &&
+    paymentCents(rec.value) === cents && paymentDateKey(rec.dueDate) === due);
+  if (!candidates.length) return null;
+  const sub = (db.subscriptions || []).find((x) => x.workspaceId === workspaceId);
+  const scored = candidates.map((rec) => {
+    let score = 0;
+    if (payment.subscription && rec.subscriptionId === payment.subscription) score += 4;
+    if (payment.checkoutSession && rec.checkoutSession === payment.checkoutSession) score += 4;
+    if (sub && sub.checkoutId && rec.checkoutSession === sub.checkoutId) score += 3;
+    if (payment.customer && rec.customerId === payment.customer) score += 3;
+    if (payment.externalReference && rec.externalReference === payment.externalReference) score += 3;
+    if (payment.billingType && rec.billingType === payment.billingType) score += 2;
+    if (sub && sub.subscriptionId && rec.subscriptionId === sub.subscriptionId) score += 2;
+    if (sub && sub.customerId && rec.customerId === sub.customerId) score += 1;
+    return { rec, score };
+  }).filter((x) => x.score > 0).sort((a, b) => b.score - a.score);
+  return scored.length ? scored[0].rec : null;
+}
 function upsertPaymentRecord(workspaceId, payment, event) {
   if (!Array.isArray(db.payments)) db.payments = [];
   if (!Array.isArray(db.contacts)) db.contacts = [];
@@ -3165,11 +3206,23 @@ function upsertPaymentRecord(workspaceId, payment, event) {
   if (!Array.isArray(db.events)) db.events = [];
   if (!db.settings.social) db.settings.social = { googleClientId: '', googleClientSecret: '' };
   if (!db.settings.creativeAi) db.settings.creativeAi = { provider: 'gemini', apiKey: '', model: '', useAgentToken: true };
-  let rec = db.payments.find((p) => p.id === payment.id);
+  let rec = db.payments.find((x) => x.id === payment.id);
+  if (!rec && workspaceId) rec = findLocalInvoiceToMerge(workspaceId, payment);
   if (!rec) { rec = { id: payment.id, workspaceId }; db.payments.unshift(rec); }
+  if (rec.id !== payment.id) {
+    rec.previousLocalId = rec.previousLocalId || rec.id;
+    rec.id = payment.id;
+  }
   rec.workspaceId = workspaceId || rec.workspaceId;
   rec.subscriptionId = payment.subscription || rec.subscriptionId || '';
-  rec.status = payment.status || rec.status || '';
+  rec.customerId = payment.customer || rec.customerId || '';
+  rec.checkoutSession = payment.checkoutSession || rec.checkoutSession || '';
+  rec.externalReference = payment.externalReference || rec.externalReference || '';
+  // Um registro já pago não volta para pendente por uma consulta antiga.
+  if (!(isPaidPaymentStatus(rec.status) && !isPaidPaymentStatus(payment.status) &&
+      payment.status !== 'REFUNDED' && payment.status !== 'CHARGEBACK_REQUESTED')) {
+    rec.status = payment.status || rec.status || '';
+  }
   rec.value = payment.value != null ? payment.value : rec.value;
   rec.dueDate = payment.dueDate || rec.dueDate || '';
   rec.invoiceUrl = payment.invoiceUrl || rec.invoiceUrl || '';
@@ -3180,18 +3233,69 @@ function upsertPaymentRecord(workspaceId, payment, event) {
   db.payments = db.payments.slice(0, 1000);
   return rec;
 }
+/* Assinatura ativada por evidência do Asaas (checkout PAID ou pagamento
+ * confirmado localizado) precisa refletir na fatura correspondente, mesmo
+ * quando o pagamento real tem outro ID. Só atualiza a fatura local de mesmo
+ * valor/vencimento (ou a pendente mais recente do plano) e guarda a
+ * evidência usada — sem evidência, nada é marcado como pago. */
+function reconcilePaidInvoice(workspace, sub, evidence) {
+  if (!workspace || !evidence) return null;
+  if (!Array.isArray(db.payments)) db.payments = [];
+  const status = isPaidPaymentStatus(evidence.status) ? evidence.status : 'CONFIRMED';
+  if (evidence.id) {
+    return upsertPaymentRecord(workspace.id, { ...evidence, status }, evidence.event || 'SYNC');
+  }
+  const cents = paymentCents(evidence.value != null ? evidence.value : (sub && sub.value));
+  const due = paymentDateKey(evidence.dueDate || (sub && sub.nextDueDate));
+  const pending = (db.payments || []).filter((rec) =>
+    rec.workspaceId === workspace.id && !isPaidPaymentStatus(rec.status) &&
+    (cents == null || paymentCents(rec.value) === cents));
+  let rec = due ? pending.find((x) => paymentDateKey(x.dueDate) === due) : null;
+  if (!rec && pending.length === 1) rec = pending[0];
+  if (!rec) return null;
+  rec.status = status;
+  if (evidence.billingType) rec.billingType = evidence.billingType;
+  else if (sub && sub.paymentMethod) rec.billingType = rec.billingType || sub.paymentMethod;
+  rec.paidAt = evidence.paidAt || rec.paidAt || now();
+  if (sub && sub.subscriptionId) rec.subscriptionId = rec.subscriptionId || sub.subscriptionId;
+  if (sub && sub.customerId) rec.customerId = rec.customerId || sub.customerId;
+  if (sub && sub.checkoutId) rec.checkoutSession = rec.checkoutSession || sub.checkoutId;
+  rec.reconciledBy = evidence.source || 'asaas';
+  rec.lastEvent = evidence.event || rec.lastEvent || 'SYNC';
+  rec.updatedAt = now();
+  return rec;
+}
+function refreshLastPaymentStatus(workspace, sub) {
+  if (!workspace || !sub) return;
+  const mine = (db.payments || []).filter((x) => x.workspaceId === workspace.id);
+  const paid = mine.find((x) => isPaidPaymentStatus(x.status));
+  if (paid) {
+    sub.lastPaymentStatus = paid.status === 'CHECKOUT_PAID' ? 'CONFIRMED' : paid.status;
+    sub.lastPaidPaymentId = paid.id;
+    sub.lastPaidAt = paid.paidAt || sub.lastPaidAt || null;
+  } else if (sub.checkoutPaidAt) {
+    sub.lastPaymentStatus = 'CONFIRMED';
+  } else if (mine.length && !isPaidPaymentStatus(sub.lastPaymentStatus)) {
+    sub.lastPaymentStatus = mine[0].status || sub.lastPaymentStatus || '';
+  }
+}
 function applyPaymentStatus(workspace, payment, event) {
   if (!workspace) return;
   if (!Array.isArray(db.subscriptions)) db.subscriptions = [];
   let sub = db.subscriptions.find((x) => x.workspaceId === workspace.id);
   if (!sub) { sub = { workspaceId: workspace.id }; db.subscriptions.unshift(sub); }
-  sub.lastPaymentStatus = payment.status || sub.lastPaymentStatus || '';
-  sub.updatedAt = now();
-  const paid = ['CONFIRMED', 'RECEIVED', 'RECEIVED_IN_CASH'].includes(payment.status) ||
+  const paid = PAID_PAYMENT_STATUSES.includes(payment.status) ||
     ['PAYMENT_CONFIRMED', 'PAYMENT_RECEIVED'].includes(event);
+  const effective = paid && !PAID_PAYMENT_STATUSES.includes(payment.status)
+    ? { ...payment, status: 'CONFIRMED' } : payment;
+  const rec = payment.id ? upsertPaymentRecord(workspace.id, effective, event) : null;
+  sub.updatedAt = now();
   if (paid) {
     sub.status = 'active';
     sub.pastDueSince = null;
+    sub.lastPaymentStatus = effective.status;
+    sub.lastPaidPaymentId = payment.id || sub.lastPaidPaymentId || '';
+    sub.lastPaidAt = effective.paymentDate || effective.clientPaymentDate || now();
     workspace.pendingPayment = false;
     if (!workspace.active) {
       workspace.active = true;
@@ -3199,15 +3303,16 @@ function applyPaymentStatus(workspace, payment, event) {
     }
   } else if (payment.status === 'OVERDUE' || event === 'PAYMENT_OVERDUE') {
     if (sub.status !== 'past_due' || !sub.pastDueSince) sub.pastDueSince = now();
-    sub.status = 'past_due';
+    if (sub.status !== 'active') sub.status = 'past_due';
     if (payment.dueDate) sub.nextDueDate = payment.dueDate;
     audit(null, 'billing.overdue', `Fatura vencida de "${workspace.name}".`, workspace.id);
   } else if (['REFUNDED', 'CHARGEBACK_REQUESTED'].includes(payment.status)) {
     sub.status = 'refunded';
+    sub.lastPaymentStatus = payment.status;
   }
+  refreshLastPaymentStatus(workspace, sub);
   const overdue = payment.status === 'OVERDUE' || event === 'PAYMENT_OVERDUE';
   if (paid || overdue) {
-    const rec = (db.payments || []).find((x) => x.id === payment.id);
     const flag = paid ? 'confirmedEmailAt' : 'overdueEmailAt';
     if (!rec || !rec[flag]) {
       if (rec) rec[flag] = now();
@@ -3224,8 +3329,7 @@ function applyPaymentStatus(workspace, payment, event) {
   }
 }
 
-
-function activateWorkspaceBilling(workspace, sub, reason) {
+function activateWorkspaceBilling(workspace, sub, reason, evidence) {
   if (!workspace) return false;
   if (!Array.isArray(db.subscriptions)) db.subscriptions = [];
   const rec = sub || db.subscriptions.find((x) => x.workspaceId === workspace.id);
@@ -3233,6 +3337,15 @@ function activateWorkspaceBilling(workspace, sub, reason) {
     rec.status = 'active';
     rec.pastDueSince = null;
     rec.updatedAt = now();
+    // Ativação sempre vem de evidência do Asaas (checkout pago, assinatura
+    // do checkout ou pagamento confirmado): a fatura correspondente
+    // reflete o pagamento junto, sem esperar outra sincronização.
+    reconcilePaidInvoice(workspace, rec, evidence || {
+      status: 'CONFIRMED', value: rec.value,
+      billingType: rec.paymentMethod || '', paidAt: rec.checkoutPaidAt || now(),
+      source: reason || 'asaas', event: 'SYNC',
+    });
+    refreshLastPaymentStatus(workspace, rec);
   }
   const wasActive = Boolean(workspace.active);
   workspace.active = true;
@@ -3351,7 +3464,11 @@ async function syncOneSubscription(sub, ws) {
       if (recent.ok) collect(recent.data.data);
     }
     let paidFound = false;
-    for (const payment of payments.values()) {
+    // Pendentes primeiro, pagos por último: o status final da última
+    // fatura nunca volta para "aguardando" depois de um pagamento pago.
+    const orderedPayments = [...payments.values()].sort((a, b) =>
+      (paidStatuses.includes(a.status) ? 1 : 0) - (paidStatuses.includes(b.status) ? 1 : 0));
+    for (const payment of orderedPayments) {
       const relevant =
         payment.externalReference === ws.id ||
         (sub.checkoutId && payment.checkoutSession === sub.checkoutId) ||
@@ -3374,7 +3491,20 @@ async function syncOneSubscription(sub, ws) {
     if (sub.checkoutPaidAt && sub.status !== 'active') {
       activateWorkspaceBilling(ws, sub, 'checkout pago');
     }
-    if (sub.status === 'active') { ws.active = true; ws.pendingPayment = false; }
+    if (sub.status === 'active') {
+      ws.active = true; ws.pendingPayment = false;
+      // Assinatura ativa + fatura local pendente = inconsistência do caso
+      // do print: reconcilia com a evidência já localizada nesta sync.
+      if (paidFound || sub.checkoutPaidAt) {
+        reconcilePaidInvoice(ws, sub, {
+          status: 'CONFIRMED', value: sub.value,
+          billingType: sub.paymentMethod || '',
+          paidAt: sub.checkoutPaidAt || sub.lastPaidAt || now(),
+          source: 'sincronizacao', event: 'SYNC',
+        });
+      }
+      refreshLastPaymentStatus(ws, sub);
+    }
   } catch (err) {
     errors.push(String(err.message || err).slice(0, 160));
     console.error(`[asaas] sync workspace=${ws.slug}:`, err.message);
@@ -3406,8 +3536,14 @@ async function syncBillingSubscriptions(reason, force, onlyWorkspaceId) {
     if (!sub) return false;
     if (onlyWorkspaceId) return sub.workspaceId === onlyWorkspaceId;
     if (sub.status === 'cancelled') return false;
+    if (force) return true;
     const ws = db.workspaces.find((w) => w.id === sub.workspaceId);
-    return sub.status !== 'active' || !ws || !ws.active || ws.pendingPayment;
+    if (sub.status !== 'active' || !ws || !ws.active || ws.pendingPayment) return true;
+    // Ativa mas com fatura local pendente (print 20/12): sincroniza as
+    // duas juntas até a fatura refletir o pagamento confirmado.
+    return (db.payments || []).some((x) => x.workspaceId === sub.workspaceId &&
+      !isPaidPaymentStatus(x.status) && x.status !== 'REFUNDED' &&
+      x.status !== 'CHARGEBACK_REQUESTED');
   }).slice(0, 50);
   billingSyncRunning = true;
   billingSyncLastAt = nowMs;
@@ -9391,7 +9527,7 @@ async function testIntegration(kind){
 
 function money(v){return 'R$ '+Number(v||0).toLocaleString('pt-BR',{minimumFractionDigits:2})}
 function payStatusBadge(st){
-  var map={PENDING:['Aguardando pagamento','off'],CONFIRMED:['Confirmado','on'],RECEIVED:['Recebido','on'],
+  var map={PENDING:['Aguardando pagamento','off'],CONFIRMED:['Confirmado','on'],CHECKOUT_PAID:['Confirmado','on'],RECEIVED:['Recebido','on'],
     RECEIVED_IN_CASH:['Recebido','on'],OVERDUE:['Vencido','off'],REFUNDED:['Estornado','off'],
     active:['Aprovado / Ativo','on'],pending:['Aguardando pagamento','warn'],past_due:['Em atraso','off'],cancelled:['Cancelada','off'],refunded:['Estornada','off']};
   var m=map[st]||[st||'—','neutral'];
