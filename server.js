@@ -1,4 +1,5 @@
 'use strict';
+/* v2026-12-20 fluxo ativo/pausado + rascunho */
 /*
  * Techne Automações — plataforma multi-cliente (multi-tenant) de automação
  * de Instagram da Techne Digital. Aplicação original, sem dependências
