@@ -6443,6 +6443,30 @@ const PAGE = `<!doctype html>
     display:flex;gap:14px;align-items:center;flex-wrap:wrap}
   .cookie-banner p{margin:0;flex:1;min-width:220px;font-size:14px;line-height:1.55;color:var(--muted)}
   .cookie-banner[hidden]{display:none}
+
+  .info-btn{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;margin-left:7px;
+    border-radius:50%;border:1.5px solid var(--accent);color:var(--accent);background:transparent;
+    font-size:12px;font-weight:800;font-style:italic;font-family:Georgia,serif;cursor:pointer;
+    vertical-align:middle;padding:0;line-height:1;flex:none}
+  .info-btn:hover,.info-btn:focus-visible{background:var(--accent);color:#fff;outline:none}
+  h1 .info-btn{width:24px;height:24px;font-size:14px}
+  #helpBackdrop{position:fixed;inset:0;background:rgba(10,18,32,.45);z-index:300;display:none}
+  #helpBackdrop.open{display:block}
+  #helpPop{position:fixed;z-index:301;background:var(--panel);color:var(--text);border:1px solid var(--line);
+    border-radius:14px;box-shadow:0 18px 44px rgba(15,23,42,.30);padding:18px 20px 14px;
+    width:min(400px,calc(100vw - 24px));max-height:min(70vh,560px);overflow-y:auto;display:none}
+  #helpPop.open{display:block}
+  #helpPop h3{margin:0 28px 10px 0;font-size:16px;color:var(--ink)}
+  #helpPop p{margin:0 0 10px;line-height:1.6;font-size:14px;color:var(--text)}
+  #helpPop ul,#helpPop ol{margin:0 0 10px;padding-left:20px;line-height:1.6;font-size:14px}
+  #helpPop li{margin-bottom:5px}
+  #helpPop code{word-break:break-all}
+  #helpPop .help-close{position:absolute;top:10px;right:10px;width:30px;height:30px;border-radius:50%;
+    border:1px solid var(--line);background:var(--panel);color:var(--muted);cursor:pointer;font-size:15px;line-height:1}
+  #helpPop .help-close:hover{color:var(--ink)}
+  @media (max-width:640px){
+    #helpPop{left:12px!important;right:12px;top:auto!important;bottom:12px;width:auto;max-height:72vh}
+  }
   #toast{position:fixed;right:18px;bottom:18px;z-index:60;background:var(--ink);
     color:#fff;font-weight:700;border-radius:12px;padding:13px 17px;box-shadow:0 10px 30px rgba(16,24,40,.25);
     opacity:0;transform:translateY(10px);pointer-events:none;transition:all .25s ease;max-width:min(420px,90vw)}
@@ -7115,6 +7139,126 @@ var SECTIONS=[
 ];
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){
   return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+
+/* ===== Ajuda "i": instrucoes de configuracao em popover ===== */
+var HELP_VARS={};
+var HELP_TEXTS={
+'campanhas':{t:'Campanhas e fluxos',h:'<p>Cada campanha espera uma palavra-chave no direct ou num comentário e conduz a conversa passo a passo até virar lead.</p><ul><li><strong>Editor visual:</strong> arraste os cards e ligue as setinhas.</li><li><strong>Editar fluxo:</strong> o mesmo fluxo em lista.</li><li>Pausar não apaga nada: a campanha só para de responder.</li></ul><p>Teste antes no Simulador para ver a conversa como o seguidor vê.</p>'},
+'editor-fluxo':{t:'Editor visual de fluxos',h:'<p>Arraste os cards para organizar. Para ligar um passo ao próximo, clique no círculo de saída do card e depois no card de destino.</p><p>Clique num card para editar o conteúdo dele ao lado. Use <strong>Expandir editor</strong> para trabalhar em tela cheia e <strong>Esc</strong> para sair.</p><p>Passos úteis: mensagem com botões, coletar nome/WhatsApp/e-mail, tag, link, WhatsApp, webhook, planilha, CRM, agente de IA e agendamento.</p>'},
+'inbox':{t:'Caixa de entrada',h:'<p>Todas as conversas do Instagram, WhatsApp, Messenger e do simulador num lugar só.</p><p>Ao <strong>assumir uma conversa</strong>, a IA e os fluxos automáticos pausam nela e você responde manualmente pelo mesmo canal. Devolva para a automação quando terminar.</p>'},
+'leads':{t:'Leads capturados',h:'<p>Quem deixou nome, WhatsApp ou e-mail nas conversas aparece aqui, com a rede de origem.</p><p>Arraste os cards entre as colunas conforme o atendimento avança. Clique num card para ver a ficha completa, o histórico da conversa e suas anotações.</p>'},
+'vendas':{t:'Vendas pelo chat',h:'<p>Cadastre os produtos aqui. Na conversa, o agente apresenta o catálogo e, ao fechar o pedido, gera o Pix usando a <strong>sua chave do Asaas</strong> (Integrações → Asaas) e o dinheiro cai direto na sua conta.</p><p>Quando o cliente paga, o pedido é marcado como pago, o lead vai para <strong>Ganho</strong> e você recebe um alerta.</p><p>Sem a chave do Asaas configurada, o agente apresenta o catálogo mas não gera o Pix.</p>'},
+'instagram':{t:'Conectar o Instagram',h:'<p>Clique em <strong>Conectar Instagram</strong> e entre com a conta do Facebook que administra a Página vinculada ao Instagram profissional da empresa.</p><p>Autorize as permissões pedidas: são elas que permitem responder directs e comentários e publicar os posts agendados, tudo pela API oficial da Meta.</p><p>Se aparecer mais de uma conta, escolha a da empresa. Para trocar de conta depois, use <strong>Reconectar</strong>.</p>'},
+'instagram-manual':{t:'Conexão manual (contingência)',h:'<p>Use só se o login oficial ainda não estiver liberado.</p><ol><li>No painel da Meta, gere um token de acesso da conta profissional.</li><li>Cole aqui o ID da conta, o @ e o token.</li><li>Salve: o token fica guardado sem exibição e usado só neste espaço.</li></ol>'},
+'instagram-webhook':{t:'Webhook da Meta',h:'<p>No app da Meta, cadastre a URL do webhook mostrada nesta tela e assine os campos:</p><ul><li><code>messages</code></li><li><code>messaging_postbacks</code></li><li><code>comments</code></li></ul><p>Os eventos são roteados automaticamente para o cliente dono da conta, e cada conta conectada é assinada nos webhooks pela plataforma.</p><p>Login unificado com a configuração personalizada do app. Permissões: <code>instagram_basic</code>, <code>instagram_manage_messages</code>, <code>instagram_manage_comments</code>, <code>instagram_content_publish</code> e permissões de Página.</p>'},
+'agendamentos':{t:'Agendamentos',h:'<p>Programe Reels, posts e carrosséis: a plataforma publica sozinha no Instagram conectado, no horário escolhido, e também na Página do Facebook vinculada se a opção estiver marcada.</p><p>Envie o arquivo do seu aparelho ou cole um link público. Na prévia você vê como o post vai ficar.</p><p>Depois de publicado, as métricas (visualizações, curtidas, comentários) aparecem aqui para você saber o que mais rendeu.</p>'},
+'criativo-post':{t:'Criar post com IA',h:'<p>Descreva o post do seu negócio (ex.: “sexta da pizza, foto apetitosa, promoção de hoje”) e a IA cria a imagem e a legenda já com o nome da empresa.</p><p>Você pode gerar um post só ou uma sequência de vários dias. Confira a prévia, ajuste a legenda se quiser e agende.</p>'},
+'webhook':{t:'Webhook de saída',h:'<p>Avisamos outra ferramenta (POST JSON) quando um lead é criado/atualizado ou uma conversa começa.</p><ol><li>Cole a URL de destino da ferramenta.</li><li>Marque os eventos que quer receber.</li><li>Salve e clique em <strong>Enviar teste</strong> para conferir a chegada.</li></ol>'},
+'whatsapp':{t:'WhatsApp (Meta Cloud API)',h:'<p>Envie mensagem para os leads direto da tela de Leads, pelo número oficial da empresa. Texto livre só dentro da janela de 24h desde a última mensagem do cliente; fora dela, use um template aprovado.</p><p>Onde pegar os dados: no app da Meta, em WhatsApp → Configuração da API, ficam o <strong>Phone number ID</strong> e o <strong>ID da conta (WABA)</strong>. O token permanente é gerado em Configurações do negócio → Usuários do sistema, com as permissões de mensagens e gerenciamento do WhatsApp.</p><p>Você pode cadastrar vários números: com o canal WhatsApp ligado no agente de IA, ele responde em todos eles.</p>'},
+'agente-ia':{t:'Agente de IA',h:'<p>Quando nenhuma campanha casar com a mensagem, a IA responde com as instruções da empresa. Campanhas têm prioridade sobre a IA.</p><ol><li>Escolha o provedor e cole a chave dele (fica guardada sem exibição).</li><li>Marque os canais: Instagram, comentários, WhatsApp e Messenger.</li><li>Escreva as instruções e a meta da conversa.</li><li>Alimente a base de conhecimento: quanto mais completa, menos a IA inventa. Atualize quando preços ou regras mudarem.</li></ol><p>Arquivos da base: textos, tabelas de preço, cardápio e FAQ em .txt, .md, .csv ou .json, até 10. O agente busca o trecho certo para cada pergunta.</p><p>Webhooks já cadastrados no app da Meta: WhatsApp <code>/webhook/whatsapp</code> e Messenger <code>/webhook/messenger</code>, com o mesmo token de verificação do Instagram.</p>'},
+'asaas-vendas':{t:'Asaas — vendas pelo chat',h:'<p>Sua chave do Asaas para gerar Pix na conversa e receber direto na sua conta. Cada empresa usa a sua chave.</p><ol><li>No Asaas, em <strong>Integrações → API</strong>, copie a chave e cole aqui.</li><li>Escolha o ambiente: sandbox para testar, produção para valer.</li><li>Crie um token de webhook aqui e cadastre no Asaas, em <strong>Integrações → Webhooks</strong>, esta URL com o mesmo token e os eventos de pagamento:</li></ol><p><code>{url}</code></p><p>É esse webhook que avisa a plataforma quando o Pix é pago. Depois clique em <strong>Testar conexão</strong>.</p>'},
+'atendimento':{t:'Follow-up, horário e respostas rápidas',h:'<p><strong>Follow-up:</strong> quem parou de responder recebe uma mensagem de retomada depois das horas escolhidas, uma vez por rodada e dentro da janela de 24h.</p><p><strong>Horário de atendimento:</strong> fora do horário e dos dias marcados, o cliente recebe a mensagem configurada, uma vez por conversa ao dia.</p><p><strong>Respostas rápidas:</strong> textos prontos, um por linha, que aparecem na Caixa de entrada para responder com um clique.</p>'},
+'calendario':{t:'Calendário / agendamento',h:'<p>Cole o link do Google Agenda, Calendly ou similar. Campanhas com a opção ligada incluem “Agende aqui: link” na mensagem final, e o agente usa o link ao marcar horários.</p><p><strong>Endereço secreto iCal:</strong> no Google Agenda, vá em Configurações → sua agenda → Integrar agenda → Endereço secreto no formato iCal. Cole aqui para o agente consultar os horários ocupados. Não compartilhe esse link.</p><p><strong>Calendly:</strong> o token de acesso pessoal e a URI do tipo de evento permitem ao agente consultar os horários livres.</p>'},
+'sheets':{t:'Google Sheets',h:'<p>Cada lead novo cai direto na sua planilha, com nome, WhatsApp, e-mail, tags, campanha e origem.</p><ol><li>Na planilha, abra <strong>Extensões → Apps Script</strong>.</li><li>Publique como <strong>App da Web</strong>, com acesso para qualquer pessoa.</li><li>Cole aqui a URL gerada e clique em <strong>Enviar teste</strong>.</li></ol>'},
+'zapier':{t:'Zapier e Make',h:'<p>Conecte com milhares de ferramentas pelo gatilho de webhook. Cada lead novo dispara o seu fluxo.</p><ol><li>No Zapier, crie um Zap com <strong>Webhooks by Zapier → Catch Hook</strong> (ou, no Make, um cenário com <strong>Custom webhook</strong>).</li><li>Cole aqui a URL do gatilho.</li><li>Salve e envie um teste.</li></ol>'},
+'rdstation':{t:'RD Station',h:'<p>Lead novo vira conversão na Base de Leads e pode disparar automações no RD.</p><p>Onde pegar a chave: RD Station → App Store → Gerar chave de API. Cole a chave aqui, confira o identificador da conversão e envie um lead de teste.</p>'},
+'mailchimp':{t:'Mailchimp',h:'<p>Lead novo entra na sua audiência com nome e tags.</p><p>Onde pegar: Mailchimp → Account → Extras → API Keys → Create A Key. O ID da audiência fica em Audience → Settings. Cole os dois aqui e envie um lead de teste.</p>'},
+'activecampaign':{t:'ActiveCampaign',h:'<p>Lead novo vira contato com tag, pronto para as automações.</p><p>Onde pegar: ActiveCampaign → Settings → Developer. Lá estão a URL da conta e a chave de API. Cole aqui, confira a tag aplicada e envie um lead de teste.</p>'},
+'leadlovers':{t:'Leadlovers',h:'<p>Lead novo entra direto na máquina/funil que você escolher.</p><p>Onde pegar: Leadlovers → perfil → Preferências → Token Web API. O código da máquina aparece na URL da máquina; o da sequência é opcional. Cole aqui e envie um lead de teste.</p>'},
+'financeiro-asaas':{t:'Configuração do Asaas (assinaturas)',h:'<p>É esta chave que cobra a mensalidade dos clientes da plataforma. Pagamento confirmado ativa a conta do cliente automaticamente.</p><ol><li>No Asaas, em <strong>Integrações → API</strong>, copie a chave e cole aqui.</li><li>Crie um token de webhook aqui.</li><li>No Asaas, em <strong>Integrações → Webhooks</strong>, cadastre esta URL com o mesmo token, envio sequencial ligado:</li></ol><p><code>{url}</code></p><p>Eventos para marcar:</p><ul><li>CHECKOUT_PAID, CHECKOUT_CANCELED, CHECKOUT_EXPIRED</li><li>SUBSCRIPTION_CREATED, SUBSCRIPTION_DELETED, SUBSCRIPTION_INACTIVATED</li><li>PAYMENT_CREATED, PAYMENT_CONFIRMED, PAYMENT_RECEIVED</li><li>PAYMENT_OVERDUE, PAYMENT_REFUNDED, PAYMENT_CHARGEBACK_REQUESTED</li></ul><p>Página pública de cadastro: <code>/cadastro</code>. Use sandbox para testar e produção para dinheiro real. Se a chave já estiver no card Asaas de Integrações, selecione aquele espaço no topo e reaproveite sem colar de novo.</p>'},
+'planos-extras':{t:'Planos extras (upgrade)',h:'<p>Além do plano principal, cadastre planos maiores para o cliente fazer upgrade em Minha assinatura.</p><p>Marque <strong>Posts com IA</strong> nos planos que incluem a criação automática de criativos.</p>'},
+'criativos-ia':{t:'Criativos com IA (token do admin)',h:'<p>Token usado para gerar os posts com IA dos clientes.</p><p>Sem token aqui, a plataforma usa o token já cadastrado no agente de IA. Gemini e OpenAI geram imagem; Claude só legenda.</p><p>No modelo, o automático escolhe o melhor disponível na sua chave.</p>'},
+'google-login':{t:'Login social (Google)',h:'<p>Permite entrar com a conta Google, sem senha da plataforma.</p><ol><li>No Google Cloud Console, crie um cliente OAuth do tipo aplicativo da Web.</li><li>Cadastre este redirecionamento autorizado:</li></ol><p><code>{url}</code></p><p>Cole aqui o Client ID e o Client Secret. Quem entra com Google e ainda não é cliente cai direto no cadastro/checkout.</p>'},
+'assinaturas':{t:'Assinaturas',h:'<p>Status de cada cliente: <strong>Aprovado/Ativo</strong>, <strong>Aguardando pagamento</strong>, <strong>Em atraso</strong> ou <strong>Desativado</strong>.</p><p>A sincronização com o Asaas é automática: pagamento confirmado ativa a conta sozinho. Se algo ficar pendente, clique em <strong>Verificar pagamento agora</strong> na linha do cliente.</p><p><strong>Liberar 7 dias</strong> destrava temporariamente; <strong>Bloquear</strong> pausa as automações na hora.</p>'},
+'disparos':{t:'Disparos de campanha',h:'<p>Importe contatos, segmente por tag e programe campanhas no WhatsApp ou Instagram.</p><p>Importação: CSV com colunas <code>nome;whatsapp;email;tags</code> (aceita vírgula ou ponto e vírgula). Quem responder PARE ou SAIR sai automaticamente dos próximos disparos.</p><p>No WhatsApp, texto livre só alcança quem falou com você nas últimas 24h. Para os demais, use um template aprovado pela Meta.</p>'},
+'templates':{t:'Templates do WhatsApp',h:'<p>Mensagens pré-aprovadas pela Meta para marketing e utilidade. São elas que alcançam quem está fora da janela de 24h.</p><p>Crie o template aqui e ele vai para aprovação da Meta. Depois de aprovado, ele aparece na lista para usar nos disparos. Use <code>{{1}}</code> no texto para o primeiro nome do contato.</p>'},
+'contatos':{t:'Contatos',h:'<p>Sua base para disparos e campanhas: importe, busque e organize por tags.</p><p>Importação: CSV com colunas <code>nome;whatsapp;email;tags</code> ou cole a lista direto. Contatos repetidos são atualizados, não duplicados.</p>'},
+'uso-custos':{t:'Uso e custos',h:'<p>Consumo do mês medido pela plataforma: tokens reais que o Gemini, OpenAI ou Claude reportam a cada resposta, imagens geradas e mensagens de WhatsApp.</p><p>O custo é uma estimativa pelos preços configurados nesta tela. A fatura oficial é a do provedor de IA e da Meta.</p><p>Você pode definir limites mensais por cliente para segurar o consumo.</p>'},
+'precos-uso':{t:'Preços para estimativa',h:'<p>Preços usados só para estimar o custo na tela. Ajuste quando o provedor mudar a tabela.</p><p>Valores em dólar: tokens de entrada e saída por milhão, custo por imagem e por mensagem de WhatsApp enviada, mais a cotação do dólar para converter.</p>'},
+'clientes':{t:'Clientes da Techne',h:'<p>Cada cliente tem o próprio espaço, login e Instagram conectado. Você enxerga e gerencia todos; eles só veem os dados deles.</p><p>Ao cadastrar, o cliente recebe uma senha temporária e troca no primeiro acesso.</p>'},
+'assinatura-cliente':{t:'Minha assinatura',h:'<p>Seu plano mensal, próximo vencimento e faturas.</p><p>Você pode trocar de plano ou cancelar quando quiser, sem fidelidade. No cancelamento, o acesso continua até o fim do período já pago.</p>'},
+'favicon':{t:'Favicon do site',h:'<p>Ícone que aparece na aba do navegador, nos favoritos e ao compartilhar o link.</p><p>Envie uma imagem quadrada (PNG, JPG, WEBP, SVG ou ICO, até 2 MB), de preferência 512×512. Para voltar ao ícone padrão da Techne, use o botão de restaurar.</p>'},
+'lgpd':{t:'Privacidade e seus dados',h:'<p>Você pode exportar os dados deste espaço e solicitar a exclusão definitiva da conta.</p><p>A exportação baixa um arquivo com campanhas, leads, contatos e conversas, sem senhas nem chaves. A exclusão apaga o espaço e todos os dados dele, após confirmação.</p>'},
+'modelos-email':{t:'Modelos de e-mail',h:'<p>Textos dos e-mails automáticos: recuperação de senha, boas-vindas e avisos de pagamento.</p><p>Use as variáveis indicadas em cada modelo, como nome e link, que são trocadas pelos dados reais no envio.</p>'},
+'smtp':{t:'E-mail da plataforma (SMTP)',h:'<p>Servidor que envia os e-mails da plataforma: recuperação de senha, boas-vindas e avisos de pagamento.</p><ol><li>Preencha servidor, porta, usuário e senha da caixa de e-mail.</li><li>Salve e envie um e-mail de teste para conferir.</li></ol><p>Sem SMTP configurado, os e-mails não saem e a recuperação de senha não funciona para o cliente.</p>'},
+'2fa':{t:'Segurança da conta',h:'<p>A verificação em duas etapas (2FA) pede um código do app autenticador além da senha, protegendo a conta mesmo se a senha vazar.</p><p>Guarde os códigos de recuperação em lugar seguro: são eles que destravam o acesso se você perder o celular. Aqui você também vê e revoga as sessões ativas.</p>'},
+'backup':{t:'Banco de dados e backup',h:'<p>Backup automático diário no servidor, com a retenção configurada nesta tela. Você também pode baixar um backup agora e guardar fora do servidor.</p><p>Restaurar substitui todos os dados atuais. Antes, o sistema guarda automaticamente um backup do estado atual, por segurança.</p><p>Os campos de encarregado, razão social e CNPJ alimentam as páginas de Privacidade, Termos e Compartilhamento de dados.</p>'}
+};
+function infoBtn(key,vars){
+  if(vars)HELP_VARS[key]=vars;
+  return '<button type="button" class="info-btn" data-help="'+key+'" aria-label="Como funciona / como configurar" aria-haspopup="dialog" title="Como funciona">i</button>';
+}
+var helpState={key:null,pinned:false,btn:null,timer:null};
+function helpEls(){
+  var pop=document.getElementById('helpPop');
+  if(!pop){
+    var bd=document.createElement('div');bd.id='helpBackdrop';
+    bd.addEventListener('click',function(){closeHelp()});
+    document.body.appendChild(bd);
+    pop=document.createElement('div');pop.id='helpPop';pop.setAttribute('role','dialog');
+    pop.setAttribute('aria-modal','false');
+    pop.addEventListener('mouseenter',function(){clearTimeout(helpState.timer)});
+    pop.addEventListener('mouseleave',function(){if(!helpState.pinned)scheduleCloseHelp()});
+    document.body.appendChild(pop);
+  }
+  return pop;
+}
+function openHelp(btn,pin){
+  var key=btn.getAttribute('data-help');var item=HELP_TEXTS[key];if(!item)return;
+  var pop=helpEls();clearTimeout(helpState.timer);
+  var html=item.h;var vars=HELP_VARS[key]||{};
+  Object.keys(vars).forEach(function(k){html=html.split('{'+k+'}').join(esc(vars[k]))});
+  pop.innerHTML='<button type="button" class="help-close" aria-label="Fechar ajuda">✕</button>'
+    +'<h3>'+esc(item.t)+'</h3>'+html;
+  pop.querySelector('.help-close').addEventListener('click',function(){closeHelp()});
+  helpState.key=key;helpState.btn=btn;helpState.pinned=!!pin;
+  document.getElementById('helpBackdrop').classList.toggle('open',!!pin&&window.innerWidth<=640);
+  pop.classList.add('open');
+  if(window.innerWidth>640){
+    var r=btn.getBoundingClientRect();var w=pop.offsetWidth;var h=pop.offsetHeight;
+    var left=Math.min(Math.max(12,r.left-16),window.innerWidth-w-12);
+    var top=r.bottom+10;
+    if(top+h>window.innerHeight-12)top=Math.max(12,r.top-h-10);
+    pop.style.left=left+'px';pop.style.top=top+'px';
+  }else{pop.style.left='';pop.style.top='';}
+}
+function scheduleCloseHelp(){
+  clearTimeout(helpState.timer);
+  helpState.timer=setTimeout(function(){if(!helpState.pinned)closeHelp()},260);
+}
+function closeHelp(){
+  var pop=document.getElementById('helpPop');if(pop)pop.classList.remove('open');
+  var bd=document.getElementById('helpBackdrop');if(bd)bd.classList.remove('open');
+  helpState.key=null;helpState.pinned=false;helpState.btn=null;
+}
+document.addEventListener('mouseover',function(ev){
+  var btn=ev.target.closest?ev.target.closest('.info-btn'):null;
+  if(btn&&window.matchMedia('(hover:hover)').matches)openHelp(btn,helpState.pinned&&helpState.btn===btn);
+});
+document.addEventListener('mouseout',function(ev){
+  var btn=ev.target.closest?ev.target.closest('.info-btn'):null;
+  if(btn&&!helpState.pinned)scheduleCloseHelp();
+});
+document.addEventListener('click',function(ev){
+  var btn=ev.target.closest?ev.target.closest('.info-btn'):null;
+  if(btn){
+    ev.preventDefault();ev.stopPropagation();
+    if(helpState.key===btn.getAttribute('data-help')&&helpState.pinned)closeHelp();
+    else openHelp(btn,true);
+    return;
+  }
+  var pop=document.getElementById('helpPop');
+  if(pop&&pop.classList.contains('open')&&!pop.contains(ev.target))closeHelp();
+},true);
+document.addEventListener('focusin',function(ev){
+  var btn=ev.target.closest?ev.target.closest('.info-btn'):null;
+  if(btn)openHelp(btn,helpState.pinned&&helpState.btn===btn);
+});
+document.addEventListener('keydown',function(ev){
+  if(ev.key==='Escape')closeHelp();
+});
+window.addEventListener('resize',function(){closeHelp()});
+
 function fmtDate(s){if(!s)return'';return new Date(s).toLocaleString('pt-BR')}
 function initials(name){return String(name||'?').trim().split(/\\s+/).slice(0,2)
   .map(function(p){return p[0]}).join('').toUpperCase()}
@@ -7777,7 +7921,7 @@ async function viewCampaigns(el){
   var d=await api(scoped('/api/campaigns'));state.campaigns=d.campaigns;
   if(state.editing!==null&&state.visualEditor){viewFlowEditor(el);return}
   if(state.editing!==null){viewCampaignEditor(el);return}
-  el.innerHTML='<h1>Campanhas e <span class="grad">fluxos</span></h1>'
+  el.innerHTML='<h1>Campanhas e <span class="grad">fluxos</span> '+infoBtn('campanhas')+'</h1>'
     +'<p class="subtitle">Cada campanha espera uma palavra-chave e conduz a conversa até virar lead. Ative, pause e ajuste quando quiser.</p>'
     +'<p><button class="btn" onclick="newCampaign()">+ Nova campanha</button></p>'
     +(d.campaigns.length?d.campaigns.map(function(c){
@@ -7896,8 +8040,7 @@ function flowArrows(c){
 function viewFlowEditor(el){
   var c=state.editing;ensureStepIds(c);
   var sel=c.steps[state.selectedStep];
-  el.innerHTML='<h1>Editor visual — '+esc(c.name)+'</h1>'
-    +'<p class="subtitle">Arraste os cards, clique no círculo ➜ de um card e depois no card de destino para ligar a setinha. Clique num card para editar ao lado.</p>'
+  el.innerHTML='<h1>Editor visual — '+esc(c.name)+' '+infoBtn('editor-fluxo')+'</h1>'
     +'<div class="card" style="margin-bottom:14px"><div class="row">'
     +'<div><label>Nome da campanha</label><input value="'+esc(c.name)+'" oninput="state.editing.name=this.value"></div>'
     +'<div><label>Gatilho</label><select onchange="state.editing.trigger.type=this.value">'
@@ -8021,7 +8164,7 @@ async function viewSales(el){
   var d=await api(scoped('/api/products'));var o=await api(scoped('/api/orders'));
   var paid=o.orders.filter(function(x){return x.status==='pago'});
   var total=paid.reduce(function(a,x){return a+Number(x.amount||0)},0);
-  el.innerHTML='<h1>Vendas <span class="grad">pelo chat</span></h1>'
+  el.innerHTML='<h1>Vendas <span class="grad">pelo chat</span> '+infoBtn('vendas')+'</h1>'
     +'<p class="subtitle">Catálogo que o agente apresenta na conversa. Ao fechar o pedido, ele gera o Pix do seu Asaas e avisa quando pagar.</p>'
     +(!d.asaasConfigured?'<div class="card" style="border-color:#f59e0b;margin-bottom:14px"><strong>⚠️ Configure sua chave do Asaas</strong>'
       +'<p class="muted" style="margin:6px 0 10px">Sem a chave, o agente apresenta o catálogo mas não gera Pix. Cole sua chave em Integrações → Asaas (vendas pelo chat).</p>'
@@ -8073,7 +8216,7 @@ async function checkOrder(id){
 async function viewInbox(el){
   var d=await api(scoped('/api/conversations'));
   try{var ig=await api(scoped('/api/integrations'));state.quickReplies=ig.integrations.quickReplies||[]}catch(e){state.quickReplies=state.quickReplies||[]}
-  el.innerHTML='<h1>Caixa de <span class="grad">entrada</span></h1>'
+  el.innerHTML='<h1>Caixa de <span class="grad">entrada</span> '+infoBtn('inbox')+'</h1>'
     +'<p class="subtitle">Todas as conversas deste espaço, do simulador e do Instagram conectado.</p>'
     +'<div class="card">'
     +(d.conversations.length
@@ -8136,7 +8279,7 @@ async function viewLeads(el){
   state.leads=d.leads;
   var cap=await api(scoped('/api/capabilities')).catch(function(){return{capabilities:{whatsappConfigured:false}}});
   state.waConfigured=cap.capabilities.whatsappConfigured;
-  var html='<h1>Leads <span class="grad">capturados</span></h1>'
+  var html='<h1>Leads <span class="grad">capturados</span> '+infoBtn('leads')+'</h1>'
     +'<p class="subtitle">Arraste os cards entre as colunas conforme o atendimento avança. Clique num card para ver tudo que o lead deixou e o histórico da conversa.</p>';
   if(!d.leads.length){
     html+='<div class="card"><div class="empty"><div class="big">◎</div><h2>Nenhum lead ainda</h2>'
@@ -8304,7 +8447,7 @@ async function viewInstagram(el){
   el.innerHTML='<h1>Instagram <span class="grad">conectado</span></h1>'
     +'<p class="subtitle">Conecte o Instagram '+(isAdmin()?'de <strong>'+esc(s.workspace.name)+'</strong>':'da sua empresa')+' para as respostas automáticas e os posts agendados funcionarem.</p>'
     +'<div class="card" style="margin-bottom:16px"><div class="row"><div>'
-    +'<h2>'+(ig.status==='connected'?'@'+esc(ig.username||ig.accountId):'Nenhuma conta conectada')+'</h2>'
+    +'<h2>'+(ig.status==='connected'?'@'+esc(ig.username||ig.accountId):'Nenhuma conta conectada')+' '+infoBtn('instagram')+'</h2>'
     +'<p class="muted" style="margin:0;line-height:1.6">'
     +(ig.status==='connected'
       ? 'Conta conectada em '+fmtDate(ig.connectedAt)+'. Tudo pronto para responder e publicar por ela.'
@@ -8342,19 +8485,16 @@ async function viewInstagram(el){
       : '')
     +'</div>'
     +(isAdmin()?'':'<div class="card"><h2>Precisa de ajuda?</h2><p class="muted" style="line-height:1.6;margin:0">Se a conexão não concluir ou algo não responder, fale com a Techne que a gente resolve com você. Você não precisa configurar nada técnico por aqui.</p></div>')
-    +(isAdmin()?'<div class="row"><div class="card"><h2>Conexão manual (contingência)</h2>'
-    +'<p class="muted" style="line-height:1.6">Se o login oficial ainda não estiver liberado, cole o ID da conta profissional e um token de acesso gerado no painel da Meta. Ele é guardado sem exibição e usado só neste espaço.</p>'
+    +(isAdmin()?'<div class="row"><div class="card"><h2>Conexão manual (contingência) '+infoBtn('instagram-manual')+'</h2>'
     +'<label>ID da conta do Instagram</label><input id="igAccountId" placeholder="ex.: 17841400008460056">'
     +'<label>Usuário (@)</label><input id="igUsername" placeholder="ex.: techne.digital">'
     +'<label>Token de acesso</label><input id="igToken" type="password" autocomplete="off" placeholder="Cole o token aqui">'
     +'<button class="btn" onclick="connectManual()">Salvar conexão</button></div>'
-    +'<div class="card"><h2>Webhook da Meta</h2>'
-    +'<p class="muted" style="line-height:1.6">No app da Meta, cadastre esta URL e assine os campos <strong>messages</strong>, <strong>messaging_postbacks</strong> e <strong>comments</strong>. Os eventos são roteados automaticamente para o cliente dono da conta, e cada conta conectada é assinada nos webhooks pela plataforma.</p>'
+    +'<div class="card"><h2>Webhook da Meta '+infoBtn('instagram-webhook')+'</h2>'
     +(s.meta?'<p class="muted" style="line-height:1.6">App Meta: <code>'+esc(s.meta.appId||'não configurado')+'</code> · Configuração de login: <code>'+esc(s.meta.configId||'não configurada')+'</code><br>Redirect URI: <code>'+esc(s.meta.redirectUri||'não configurada')+'</code></p>':'')
     +((s.metaMissingVars&&s.metaMissingVars.length)?'<p class="muted">Variáveis faltando no servidor: <span class="warn">'+esc(s.metaMissingVars.join(', '))+'</span></p>':'')
     +'<label>URL do webhook</label><p><code>'+esc(webhookUrl)+'</code></p>'
     +'<p class="muted">Verify token: '+(s.verifyTokenConfigured?'configurado no servidor (valor não exibido por segurança).':'<span class="warn">META_VERIFY_TOKEN não definido no servidor.</span>')+'</p>'
-    +'<p class="muted" style="line-height:1.6">Login unificado da Meta com a configuração personalizada do app. Permissões: <code>instagram_basic</code>, <code>instagram_manage_messages</code> e <code>instagram_manage_comments</code>.</p>'
     +'</div></div>':'');
 }
 async function connectManual(){
@@ -8627,7 +8767,7 @@ async function viewSchedules(el){
       +(sch.error?'<div class="warn" style="font-size:12.5px;margin-top:6px;max-width:300px">'+esc(friendly(sch.error))+'</div>':'')+'</td>'
       +'<td style="white-space:nowrap">'+actions+'</td></tr>';
   }).join('');
-  el.innerHTML='<h1>Agendamentos</h1>'
+  el.innerHTML='<h1>Agendamentos '+infoBtn('agendamentos')+'</h1>'
     +'<p class="subtitle">Programe Reels e posts do Instagram conectado e a plataforma publica sozinha no horário.</p>'
     +(isAdmin()
       ? '<div class="banner">Para publicar, a conta precisa estar conectada em <strong>Instagram</strong> e o app precisa da '
@@ -8648,7 +8788,7 @@ async function viewSchedules(el){
     +'<option value="views"'+(state.scheduleSort==='views'?' selected':'')+'>Mais views</option>'
     +'</select></label></p>'
     +'<div id="aiCreativePanel" class="card hidden" style="margin-bottom:18px">'
-    +'<h2>Criar criativo com IA</h2>'
+    +'<h2>Criar criativo com IA '+infoBtn('criativo-post')+'</h2>'
     +'<p class="muted" style="line-height:1.6">Descreva o post do seu negócio e a IA cria a imagem e a legenda. '
     +'Você pode gerar um post para revisar ou programar uma sequência diária no mesmo modelo.</p>'
     +'<p class="muted" id="aiImageModelInfo" style="margin:0 0 8px"></p>'
@@ -8790,8 +8930,8 @@ async function deleteSchedule(id){
 }
 function asaasCard(it){
   var a=it.asaas||{};
-  return '<div class="card"><div class="row"><div><h2>Asaas (vendas pelo chat)</h2>'
-    +'<p class="muted" style="line-height:1.6;margin:0">Sua chave do Asaas para gerar Pix na conversa e receber direto na sua conta. Cada empresa usa a sua chave.</p></div>'
+  return '<div class="card"><div class="row"><div><h2>Asaas (vendas pelo chat) '+infoBtn('asaas-vendas',{url:a.webhookUrl||''})+'</h2>'
+    +'</div>'
     +'<div style="flex:0 0 auto">'+intStatus(a.configured)+'</div></div>'
     +'<label>Ambiente</label><select id="asaasEnv"><option value="sandbox"'+(a.environment!=='production'?' selected':'')+'>Sandbox (teste)</option>'
     +'<option value="production"'+(a.environment==='production'?' selected':'')+'>Produção</option></select>'
@@ -8799,7 +8939,6 @@ function asaasCard(it){
     +(a.hasApiKey?'Chave configurada — deixe vazio para manter':'$aact_... (Asaas → Integrações → API)')+'">'
     +'<label>Token do webhook (opcional, recomendado)</label><input id="asaasWhToken" type="password" autocomplete="off" placeholder="'
     +(a.hasWebhookToken?'Token configurado — vazio mantém':'Crie um token e use o mesmo no Asaas')+'">'
-    +'<p class="muted" style="line-height:1.6">No Asaas, em <strong>Integrações → Webhooks</strong>, cadastre esta URL (eventos de pagamento) com o mesmo token:<br><code>'+esc(a.webhookUrl||'')+'</code></p>'
     +'<p style="margin:12px 0"><a class="btn ghost small" style="text-decoration:none" target="_blank" rel="noopener" href="https://www.asaas.com/r/4806ce7a-01f0-4095-a72d-fbe8b633810b">Ainda não tem conta no Asaas? Abra com bônus de R$ 50 ↗</a></p>'
     +'<div style="display:flex;gap:9px;flex-wrap:wrap"><button class="btn" onclick="saveAsaas()">Salvar</button>'
     +'<button class="btn ghost" onclick="testAsaas()">Testar conexão</button></div></div>';
@@ -8834,8 +8973,8 @@ async function viewIntegrations(el){
     +'</div><p class="muted" id="intCount" style="margin:8px 0 0"></p></div>'
     +'<div class="grid" id="intGrid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr))">'
 
-    +'<div class="card"><div class="row"><div><h2>Webhook de saída</h2>'
-    +'<p class="muted" style="line-height:1.6;margin:0">Avisamos outra ferramenta (POST JSON) quando um lead é criado/atualizado ou uma conversa começa.</p></div>'
+    +'<div class="card"><div class="row"><div><h2>Webhook de saída '+infoBtn('webhook')+'</h2>'
+    +'</div>'
     +'<div style="flex:0 0 auto">'+intStatus(it.webhook.configured)+'</div></div>'
     +'<label>URL de destino</label><input id="whUrl" value="'+esc(it.webhook.url)+'" placeholder="https://hooks.zapier.com/...">'
     +ev('lead.criado','Lead criado/atualizado')+ev('conversa.iniciada','Conversa iniciada')
@@ -8843,15 +8982,14 @@ async function viewIntegrations(el){
     +'<button class="btn" onclick="saveWebhook()">Salvar</button>'
     +'<button class="btn ghost" onclick="testIntegration(\\'webhook\\')">Enviar teste</button></div></div>'
 
-    +'<div class="card"><div class="row"><div><h2>WhatsApp (Meta Cloud API)</h2>'
-    +'<p class="muted" style="line-height:1.6;margin:0">Envie mensagem para os leads direto da tela de Leads, pelo número oficial da empresa. Texto livre só dentro da janela de 24h.</p></div>'
+    +'<div class="card"><div class="row"><div><h2>WhatsApp (Meta Cloud API) '+infoBtn('whatsapp')+'</h2>'
+    +'</div>'
     +'<div style="flex:0 0 auto">'+intStatus(it.whatsapp.configured)+'</div></div>'
     +'<label>Phone number ID</label><input id="waPhoneId" value="'+esc(it.whatsapp.phoneNumberId)+'" placeholder="ex.: 123456789012345">'
     +'<label>ID da conta WhatsApp Business (WABA)</label><input id="waWabaId" value="'+esc(it.whatsapp.wabaId||'')+'" placeholder="Necessário para listar/criar templates aprovados">'
     +'<label>Token de acesso</label><input id="waToken" type="password" autocomplete="off" placeholder="'
     +(it.whatsapp.hasToken?'Token configurado — deixe vazio para manter':'Cole o token da Cloud API')+'">'
     +'<h3 style="margin:18px 0 6px">Outros números de WhatsApp</h3>'
-    +'<p class="muted" style="line-height:1.6">Cadastre quantos números da API da Meta quiser. Com o canal WhatsApp ligado no agente de IA, ele responde em todos eles.</p>'
     +'<div id="waNumbers">'+(it.whatsappNumbers||[]).map(function(n,i){
         return '<div class="row" style="margin-bottom:8px" data-wa-row="'+i+'">'
           +'<div><input data-wa-label="'+i+'" value="'+esc(n.label)+'" placeholder="Nome (ex.: Vendas)"></div>'
@@ -8865,8 +9003,8 @@ async function viewIntegrations(el){
     +'<button class="btn" onclick="saveWhatsapp()">Salvar</button>'
     +'<button class="btn ghost" onclick="testIntegration(\\'whatsapp\\')">Testar conexão</button></div></div>'
 
-    +'<div class="card"><div class="row"><div><h2>Agente de IA</h2>'
-    +'<p class="muted" style="line-height:1.6;margin:0">Quando nenhuma campanha casar com a mensagem do direct, a IA responde com as instruções da empresa. Campanhas têm prioridade.</p></div>'
+    +'<div class="card"><div class="row"><div><h2>Agente de IA '+infoBtn('agente-ia')+'</h2>'
+    +'</div>'
     +'<div style="flex:0 0 auto">'+intStatus(it.ai.configured,it.ai.enabled?'Ligado':'Configurado')+'</div></div>'
     +'<label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin:10px 0">'
     +'<input type="checkbox" id="aiEnabled" style="width:auto;margin:0"'+(it.ai.enabled?' checked':'')+'> Agente de IA ligado</label>'
@@ -8880,7 +9018,6 @@ async function viewIntegrations(el){
           +'<input type="checkbox" id="aiCh_'+c[0]+'" style="width:auto;margin:0"'+(on?' checked':'')+'> '+c[1]+'</label>';
       }).join('')
     +'</div>'
-    +'<p class="muted" style="line-height:1.6">Webhooks: WhatsApp <code>/webhook/whatsapp</code> · Messenger <code>/webhook/messenger</code> (mesmo token de verificação do Instagram, cadastrados no app da Meta).</p>'
     +'<label>Provedor preferencial</label><select id="aiProvider" onchange="aiProviderHint()">'
     +[['openai','OpenAI (ChatGPT)'],['gemini','Google Gemini'],['claude','Anthropic Claude']]
       .map(function(o){return '<option value="'+o[0]+'"'+(it.ai.provider===o[0]?' selected':'')+'>'+o[1]+'</option>'}).join('')+'</select>'
@@ -8901,18 +9038,16 @@ async function viewIntegrations(el){
     +esc(it.ai.instructions)+'</textarea>'
     +'<label>Base de conhecimento (RAG)</label><textarea id="aiKnowledge" rows="7" placeholder="Cole aqui preços, horários, serviços, regras, perguntas frequentes... Separe os assuntos por linha em branco: o agente busca os trechos certos para cada pergunta e responde só com base neles.">'
     +esc(it.ai.knowledge||'')+'</textarea>'
-    +'<p class="muted" style="line-height:1.6">Quanto mais completa a base, menos a IA inventa. Atualize quando preços ou regras mudarem.</p>'
     +'<label>Arquivos da base de conhecimento (até 10)</label>'
     +'<input type="file" id="kbFiles" multiple accept=".txt,.md,.csv,.json,.log,text/plain,text/markdown,text/csv,application/json" onchange="addKnowledgeFiles(this)">'
     +'<div id="kbList"></div>'
-    +'<p class="muted" style="line-height:1.6">Envie textos, tabelas de preço, cardápio, FAQ (arquivos .txt, .md, .csv ou .json, até 10). O agente busca nos arquivos o trecho certo para cada pergunta.</p>'
     +'<div style="display:flex;gap:9px;flex-wrap:wrap">'
     +'<button class="btn" onclick="saveAi()">Salvar</button>'
     +'<button class="btn ghost" onclick="testIntegration(\\'ai\\')">Testar chave</button></div></div>'
 
     +asaasCard(it)
-    +'<div class="card"><div class="row"><div><h2>Atendimento: follow-up, horário e respostas rápidas</h2>'
-    +'<p class="muted" style="line-height:1.6;margin:0">Recupere quem parou de responder, avise fora do horário e responda rápido na Caixa de entrada.</p></div>'
+    +'<div class="card"><div class="row"><div><h2>Atendimento: follow-up, horário e respostas rápidas '+infoBtn('atendimento')+'</h2>'
+    +'</div>'
     +'<div style="flex:0 0 auto">'+intStatus(it.followUp.enabled||it.businessHours.enabled)+'</div></div>'
     +'<label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin:12px 0 4px"><input type="checkbox" id="fuEnabled" style="width:auto;margin:0"'+(it.followUp.enabled?' checked':'')+'> Follow-up automático ligado</label>'
     +'<div class="row"><div><label>Esperar (horas sem resposta)</label><input id="fuHours" type="number" min="1" max="22" value="'+esc(it.followUp.hours)+'"></div>'
@@ -8929,38 +9064,34 @@ async function viewIntegrations(el){
     +'<textarea id="quickReplies" rows="4" data-rich data-vars="nome,empresa">'+esc((it.quickReplies||[]).join('\\n'))+'</textarea>'
     +'<button class="btn" onclick="saveAttendance()">Salvar atendimento</button></div>'
 
-    +'<div class="card"><div class="row"><div><h2>Calendário / agendamento</h2>'
-    +'<p class="muted" style="line-height:1.6;margin:0">Link do Google Agenda, Calendly ou similar. Campanhas com a opção ligada incluem “Agende aqui: link” na mensagem final.</p></div>'
+    +'<div class="card"><div class="row"><div><h2>Calendário / agendamento '+infoBtn('calendario')+'</h2>'
+    +'</div>'
     +'<div style="flex:0 0 auto">'+intStatus(it.calendar.configured)+'</div></div>'
     +'<label>Link de agendamento</label><input id="calLink" value="'+esc(it.calendar.link)+'" placeholder="https://calendly.com/sua-empresa">'
     +'<label>Google Agenda — endereço secreto iCal (para o agente consultar horários ocupados)</label><input id="calIcal" value="'+esc(it.calendar.icalUrl||'')+'" placeholder="https://calendar.google.com/calendar/ical/.../basic.ics">'
-    +'<p class="muted" style="line-height:1.6">No Google Agenda: Configurações → sua agenda → Integrar agenda → Endereço secreto no formato iCal. Cole aqui (não compartilhe esse link).</p>'
     +'<label>Calendly — token de acesso pessoal (opcional)</label><input id="calCalendlyToken" type="password" autocomplete="off" placeholder="'+(it.calendar.hasCalendlyToken?'Token configurado — vazio mantém':'Cole o token do Calendly')+'">'
     +'<label>Calendly — URI do tipo de evento</label><input id="calCalendlyEvent" value="'+esc(it.calendar.calendlyEventType||'')+'" placeholder="https://api.calendly.com/event_types/...">'
     +'<button class="btn" onclick="saveCalendar()">Salvar</button></div>'
 
-    +'<div class="card"><div class="row"><div><h2>Google Sheets</h2>'
-    +'<p class="muted" style="line-height:1.6;margin:0">Cada lead novo cai direto na sua planilha.</p></div>'
+    +'<div class="card"><div class="row"><div><h2>Google Sheets '+infoBtn('sheets')+'</h2>'
+    +'</div>'
     +'<div style="flex:0 0 auto">'+intStatus(it.sheets.configured)+'</div></div>'
-    +'<p class="muted" style="line-height:1.6">Como conectar: na planilha, abra <strong>Extensões → Apps Script</strong>, publique como <strong>App da Web</strong> (acesso: qualquer pessoa) e cole aqui a URL gerada. O lead chega em JSON com nome, WhatsApp, e-mail, tags, campanha e origem.</p>'
     +'<label>URL do Apps Script da planilha</label><input id="sheetsUrl" value="'+esc(it.sheets.url)+'" placeholder="https://script.google.com/macros/s/.../exec">'
     +'<div style="display:flex;gap:9px;flex-wrap:wrap;margin-top:10px">'
     +'<button class="btn" onclick="saveDest(\\'sheets\\')">Salvar</button>'
     +'<button class="btn ghost" onclick="testIntegration(\\'sheets\\')">Enviar teste</button></div></div>'
 
-    +'<div class="card"><div class="row"><div><h2>Zapier e Make</h2>'
-    +'<p class="muted" style="line-height:1.6;margin:0">Conecte com milhares de ferramentas pelo gatilho de webhook.</p></div>'
+    +'<div class="card"><div class="row"><div><h2>Zapier e Make '+infoBtn('zapier')+'</h2>'
+    +'</div>'
     +'<div style="flex:0 0 auto">'+intStatus(it.zapier.configured)+'</div></div>'
-    +'<p class="muted" style="line-height:1.6">Como conectar: no Zapier crie um Zap com <strong>Webhooks by Zapier → Catch Hook</strong> (ou no Make, um cenário com <strong>Custom webhook</strong>) e cole aqui a URL do gatilho. Cada lead novo dispara o seu fluxo.</p>'
     +'<label>URL do gatilho (Zapier/Make)</label><input id="zapierUrl" value="'+esc(it.zapier.url)+'" placeholder="https://hooks.zapier.com/hooks/catch/...">'
     +'<div style="display:flex;gap:9px;flex-wrap:wrap;margin-top:10px">'
     +'<button class="btn" onclick="saveDest(\\'zapier\\')">Salvar</button>'
     +'<button class="btn ghost" onclick="testIntegration(\\'zapier\\')">Enviar teste</button></div></div>'
 
-    +'<div class="card"><div class="row"><div><h2>RD Station</h2>'
-    +'<p class="muted" style="line-height:1.6;margin:0">Lead novo vira conversão na Base de Leads e pode disparar automações no RD.</p></div>'
+    +'<div class="card"><div class="row"><div><h2>RD Station '+infoBtn('rdstation')+'</h2>'
+    +'</div>'
     +'<div style="flex:0 0 auto">'+intStatus(it.crmProviders.rdstation.configured)+'</div></div>'
-    +'<p class="muted" style="line-height:1.6">Onde pegar: RD Station → App Store → Gerar chave de API. Cole a chave aqui.</p>'
     +'<label>Chave de API do RD Station</label><input id="rdApiKey" type="password" autocomplete="off" placeholder="'
     +(it.crmProviders.rdstation.hasApiKey?'Chave configurada — vazio mantém':'Cole a chave de API')+'">'
     +'<label>Identificador da conversão</label><input id="rdConversion" value="'+esc(it.crmProviders.rdstation.conversion)+'" placeholder="techne-automacoes">'
@@ -8968,10 +9099,9 @@ async function viewIntegrations(el){
     +'<button class="btn" onclick="saveCrmProviders()">Salvar</button>'
     +'<button class="btn ghost" onclick="testCrmProvider(\\'rdstation\\')">Enviar lead de teste</button></div></div>'
 
-    +'<div class="card"><div class="row"><div><h2>Mailchimp</h2>'
-    +'<p class="muted" style="line-height:1.6;margin:0">Lead novo entra na sua audiência com nome e tags.</p></div>'
+    +'<div class="card"><div class="row"><div><h2>Mailchimp '+infoBtn('mailchimp')+'</h2>'
+    +'</div>'
     +'<div style="flex:0 0 auto">'+intStatus(it.crmProviders.mailchimp.configured)+'</div></div>'
-    +'<p class="muted" style="line-height:1.6">Onde pegar: Mailchimp → Account → Extras → API Keys → Create A Key. O ID da audiência fica em Audience → Settings.</p>'
     +'<label>API Key do Mailchimp</label><input id="mcApiKey" type="password" autocomplete="off" placeholder="'
     +(it.crmProviders.mailchimp.hasApiKey?'Chave configurada — vazio mantém':'ex.: abc123...-us14')+'">'
     +'<label>ID da audiência (lista)</label><input id="mcListId" value="'+esc(it.crmProviders.mailchimp.listId)+'" placeholder="ex.: a1b2c3d4e5">'
@@ -8979,10 +9109,9 @@ async function viewIntegrations(el){
     +'<button class="btn" onclick="saveCrmProviders()">Salvar</button>'
     +'<button class="btn ghost" onclick="testCrmProvider(\\'mailchimp\\')">Enviar lead de teste</button></div></div>'
 
-    +'<div class="card"><div class="row"><div><h2>ActiveCampaign</h2>'
-    +'<p class="muted" style="line-height:1.6;margin:0">Lead novo vira contato com tag, pronto para as automações.</p></div>'
+    +'<div class="card"><div class="row"><div><h2>ActiveCampaign '+infoBtn('activecampaign')+'</h2>'
+    +'</div>'
     +'<div style="flex:0 0 auto">'+intStatus(it.crmProviders.activecampaign.configured)+'</div></div>'
-    +'<p class="muted" style="line-height:1.6">Onde pegar: ActiveCampaign → Settings → Developer: lá estão a URL da conta e a chave de API.</p>'
     +'<label>URL da conta</label><input id="acUrl" value="'+esc(it.crmProviders.activecampaign.accountUrl)+'" placeholder="https://suaempresa.api-us1.com">'
     +'<label>Chave de API</label><input id="acToken" type="password" autocomplete="off" placeholder="'
     +(it.crmProviders.activecampaign.hasApiToken?'Chave configurada — vazio mantém':'Cole a chave de API')+'">'
@@ -8991,10 +9120,9 @@ async function viewIntegrations(el){
     +'<button class="btn" onclick="saveCrmProviders()">Salvar</button>'
     +'<button class="btn ghost" onclick="testCrmProvider(\\'activecampaign\\')">Enviar lead de teste</button></div></div>'
 
-    +'<div class="card"><div class="row"><div><h2>Leadlovers</h2>'
-    +'<p class="muted" style="line-height:1.6;margin:0">Lead novo entra direto na máquina/funil que você escolher.</p></div>'
+    +'<div class="card"><div class="row"><div><h2>Leadlovers '+infoBtn('leadlovers')+'</h2>'
+    +'</div>'
     +'<div style="flex:0 0 auto">'+intStatus(it.crmProviders.leadlovers.configured)+'</div></div>'
-    +'<p class="muted" style="line-height:1.6">Onde pegar: Leadlovers → perfil → Preferências → Token Web API. O código da máquina aparece na URL da máquina.</p>'
     +'<label>Token Web API</label><input id="llToken" type="password" autocomplete="off" placeholder="'
     +(it.crmProviders.leadlovers.hasToken?'Token configurado — vazio mantém':'Cole o token')+'">'
     +'<div class="row"><div><label>Código da máquina</label><input id="llMachine" value="'+esc(it.crmProviders.leadlovers.machineCode)+'" placeholder="ex.: 12345"></div>'
@@ -9262,7 +9390,7 @@ async function viewBilling(el){
     +'<div class="card"><div class="muted">Em atraso</div><div class="metric">'+overdue+'</div></div>'
     +'<div class="card"><div class="muted">Receita mensal prevista</div><div class="metric" style="font-size:26px">'+money(active*b.planValue)+'</div></div></div>'
 
-    +'<div class="card" style="margin:16px 0"><h2>Configuração do Asaas</h2>'
+    +'<div class="card" style="margin:16px 0"><h2>Configuração do Asaas '+infoBtn('financeiro-asaas',{url:b.webhookUrl})+'</h2>'
     +'<label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin:10px 0">'
     +'<input type="checkbox" id="billEnabled" style="width:auto;margin:0"'+(b.enabled?' checked':'')+'> Cadastro online com checkout liberado</label>'
     +'<div class="row"><div><label>Ambiente</label><select id="billEnv">'
@@ -9274,8 +9402,6 @@ async function viewBilling(el){
     +(b.hasApiKey?'Chave configurada — deixe vazio para manter':'$aact_... (Integrações → API no painel do Asaas)')+'">'
     +'<label>Token do webhook</label><input id="billWebhookToken" type="password" autocomplete="off" placeholder="'
     +(b.hasWebhookToken?'Token configurado — deixe vazio para manter':'Crie um token e use o mesmo no webhook do Asaas')+'">'
-    +'<p class="muted" style="line-height:1.6">No painel do Asaas, em <strong>Integrações → Webhooks</strong>, cadastre esta URL com o mesmo token:<br><code>'+esc(b.webhookUrl)+'</code><br>'
-    +'Eventos: CHECKOUT_PAID, CHECKOUT_CANCELED, CHECKOUT_EXPIRED, SUBSCRIPTION_CREATED, SUBSCRIPTION_DELETED, SUBSCRIPTION_INACTIVATED, PAYMENT_CREATED, PAYMENT_CONFIRMED, PAYMENT_RECEIVED, PAYMENT_OVERDUE, PAYMENT_REFUNDED. Página de cadastro: <code>/cadastro</code></p>'
     +(wa.hasApiKey
       ? '<div style="border:1px solid var(--border,#dbe3ee);border-radius:12px;padding:14px;margin:14px 0">'
         +'<strong>Reaproveitar a chave já preenchida</strong>'
@@ -9286,8 +9412,7 @@ async function viewBilling(el){
         +'<input type="checkbox" id="copyEnableSignup" style="width:auto;margin:0"> Também ligar o cadastro online com checkout</label>'
         +'<button class="btn ghost" onclick="copyBillingAsaas()">Usar a mesma chave do card Asaas</button></div>'
       : '<p class="muted" style="line-height:1.6">Dica: se você já preencheu o card Asaas em Integrações, selecione aquele espaço no topo e esta tela oferece reaproveitar a mesma chave aqui.</p>')
-    +'<h3 style="margin:20px 0 6px">Planos extras (upgrade)</h3>'
-    +'<p class="muted">Além do plano principal, cadastre planos maiores para o cliente fazer upgrade em Minha assinatura.</p>'
+    +'<h3 style="margin:20px 0 6px">Planos extras (upgrade) '+infoBtn('planos-extras')+'</h3>'
     +'<div id="extraPlans">'+(b.plans||[]).map(function(p,i){
         return '<div class="row" style="margin-bottom:8px"><div><input data-plan-name="'+i+'" value="'+esc(p.name)+'" placeholder="Nome do plano"></div>'
           +'<div><input data-plan-value="'+i+'" type="number" step="0.01" min="1" value="'+esc(p.value)+'" placeholder="Valor/mês"></div>'
@@ -9296,9 +9421,7 @@ async function viewBilling(el){
           +'<input type="checkbox" data-plan-ai="'+i+'" style="width:auto;margin:0"'+(p.aiPosts?' checked':'')+'> Posts com IA</label></div>';
       }).join('')+'</div>'
     +'<button class="btn ghost small" onclick="addExtraPlan()">+ Adicionar plano</button>'
-    +'<h3 style="margin:20px 0 6px">Criativos com IA (token do admin)</h3>'
-    +'<p class="muted" style="line-height:1.6">Token usado para gerar os posts com IA dos clientes. '
-    +'Sem token aqui, a plataforma usa o token já cadastrado no agente de IA. Gemini e OpenAI geram imagem; Claude só legenda.</p>'
+    +'<h3 style="margin:20px 0 6px">Criativos com IA (token do admin) '+infoBtn('criativos-ia')+'</h3>'
     +'<div class="row"><div><label>Provedor</label><select id="creativeProvider" onchange="loadCreativeModels()">'
     +'<option value="gemini"'+(b.creativeAi.provider==='gemini'?' selected':'')+'>Google Gemini</option>'
     +'<option value="openai"'+(b.creativeAi.provider==='openai'?' selected':'')+'>OpenAI (ChatGPT)</option>'
@@ -9316,9 +9439,7 @@ async function viewBilling(el){
     +'<input type="checkbox" id="creativeUseAgent" style="width:auto;margin:0"'+(b.creativeAi.useAgentToken?' checked':'')+'> Se não houver token aqui, usar o token do agente de IA</label>'
     +'<label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin:10px 0">'
     +'<input type="checkbox" id="baseAiPosts" style="width:auto;margin:0"'+(b.baseAiPosts?' checked':'')+'> Plano principal inclui criação automática de posts com IA</label>'
-    +'<h3 style="margin:20px 0 6px">Login social (Google)</h3>'
-    +'<p class="muted" style="line-height:1.6">Crie um cliente OAuth no Google Cloud Console e cadastre este redirecionamento:<br><code>'+esc(b.social.googleRedirectUri)+'</code><br>'
-    +'Quem entra com Google e ainda não é cliente cai direto no cadastro/checkout.</p>'
+    +'<h3 style="margin:20px 0 6px">Login social (Google) '+infoBtn('google-login',{url:b.social.googleRedirectUri})+'</h3>'
     +'<label>Google Client ID</label><input id="googleClientId" value="'+esc(b.social.googleClientId)+'" placeholder="...apps.googleusercontent.com">'
     +'<label>Google Client Secret</label><input id="googleClientSecret" type="password" autocomplete="off" placeholder="'
     +(b.social.hasGoogleSecret?'Segredo configurado — deixe vazio para manter':'GOCSPX-...')+'">'
@@ -9327,7 +9448,7 @@ async function viewBilling(el){
     +'<button class="btn ghost" onclick="testBilling()">Testar conexão</button>'
     +'<button class="btn ghost" onclick="syncBilling()">Sincronizar faturas</button></div></div>'
 
-    +'<div class="card" style="margin-bottom:16px"><h2>Assinaturas</h2>'
+    +'<div class="card" style="margin-bottom:16px"><h2>Assinaturas '+infoBtn('assinaturas')+'</h2>'
     +(b.lastSync?'<p class="muted">Última sincronização com o Asaas: '+esc(new Date(b.lastSync.at).toLocaleString('pt-BR'))
       +' · '+esc(b.lastSync.checked)+' assinatura(s) verificada(s), '+esc(b.lastSync.activated)+' ativada(s) ('+esc(b.lastSync.environment)+').</p>'
       :'<p class="muted">Sincronização automática ligada: pagamento confirmado ativa a conta sozinho; se algo ficar pendente, use “Verificar pagamento agora”.</p>')
@@ -9465,7 +9586,7 @@ async function viewUsage(el){
   d.workspaces.forEach(function(w){var s=w.summary;tot.totalTokens+=s.totalTokens;tot.images+=s.images;
     tot.whatsappSent+=s.whatsappSent;tot.whatsappReceived+=s.whatsappReceived;tot.costUsd+=s.costUsd;
     tot.costBrl+=s.costBrl;tot.aiCalls+=s.aiCalls});
-  var html='<h1 style="margin-bottom:8px">Uso e custos</h1><p class="muted" style="line-height:1.65;margin:0 0 6px;max-width:860px">Consumo do mês '+esc(d.month)+' medido pela plataforma: tokens reais que o Gemini/OpenAI/Claude reportam a cada resposta, imagens geradas e mensagens de WhatsApp. Custo é estimativa pelos preços configurados abaixo (a fatura oficial é a do provedor/Meta).</p>'
+  var html='<h1 style="margin-bottom:8px">Uso e custos '+infoBtn('uso-custos')+'</h1><p class="muted" style="line-height:1.65;margin:0 0 6px;max-width:860px">Consumo do mês '+esc(d.month)+' medido pela plataforma: tokens reais que o Gemini/OpenAI/Claude reportam a cada resposta, imagens geradas e mensagens de WhatsApp. Custo é estimativa pelos preços configurados abaixo (a fatura oficial é a do provedor/Meta).</p>'
     +'<div class="grid" style="margin:18px 0 22px">'
     +metric(fmtNum(tot.totalTokens),'Tokens de IA no mês',fmtNum(tot.aiCalls)+' respostas do agente/legendas')
     +metric(fmtNum(tot.images),'Imagens geradas com IA','')
@@ -9492,7 +9613,7 @@ async function viewUsage(el){
     +'</div>';
   if(isAdmin()){
     var p=d.prices;
-    html+='<div class="card" style="margin-top:22px;padding:22px"><h2 style="margin:0 0 16px">Preços para estimativa (US$)</h2><div class="grid" style="margin-bottom:16px">'
+    html+='<div class="card" style="margin-top:22px;padding:22px"><h2 style="margin:0 0 16px">Preços para estimativa (US$) '+infoBtn('precos-uso')+'</h2><div class="grid" style="margin-bottom:16px">'
       +'<div><label>Gemini entrada / 1M tokens</label><input id="priceGeminiIn" type="number" step="0.01" value="'+p.geminiInputPer1M+'"></div>'
       +'<div><label>Gemini saída / 1M tokens</label><input id="priceGeminiOut" type="number" step="0.01" value="'+p.geminiOutputPer1M+'"></div>'
       +'<div><label>Imagem gerada (cada)</label><input id="priceImage" type="number" step="0.001" value="'+p.imageEach+'"></div>'
@@ -9521,7 +9642,7 @@ async function saveUsage(){
 
 async function viewSubscription(el){
   var d=await api(scoped('/api/subscription'));var sub=d.subscription;
-  el.innerHTML='<h1>Minha assinatura</h1>'
+  el.innerHTML='<h1>Minha assinatura '+infoBtn('assinatura-cliente')+'</h1>'
     +'<p class="subtitle">Seu plano mensal da Techne Automações, faturas e opções de troca ou cancelamento.</p>'
     +(d.billingBlock?'<div class="banner err">'+esc(d.billingBlock.message)+' Pague a fatura em aberto abaixo ou fale com a Techne.</div>':'')
     +(!d.billingBlock&&d.manualUnlockUntil&&new Date(d.manualUnlockUntil)>new Date()
@@ -9574,7 +9695,7 @@ var BC_STATUS={agendado:['Agendado','neutral'],enviando:['Enviando...','neutral'
 async function viewBroadcasts(el){
   var d=await api(scoped('/api/broadcasts'));
   var c=await api(scoped('/api/contacts'));
-  el.innerHTML='<h1>Disparos de campanha</h1>'
+  el.innerHTML='<h1>Disparos de campanha '+infoBtn('disparos')+'</h1>'
     +'<p class="subtitle">Importe contatos, segmente por tag e programe campanhas de marketing no WhatsApp ou Instagram — igual às grandes plataformas, em português e em real.</p>'
 
     +'<div class="card" style="margin-bottom:16px"><h2>Contatos ('+c.total+')</h2>'
@@ -9613,8 +9734,7 @@ async function viewBroadcasts(el){
     +'<div class="modal-overlay" id="templatesModal" onclick="if(event.target===this)closeTemplates()">'
     +'<div class="login-card" style="width:min(640px,94vw);max-height:88vh;overflow-y:auto">'
     +'<button class="modal-close" onclick="closeTemplates()" aria-label="Fechar">×</button>'
-    +'<h2 style="margin-top:0">Templates do WhatsApp</h2>'
-    +'<p class="muted" style="line-height:1.6">Mensagens pré-aprovadas pela Meta para marketing e utilidade — são elas que alcançam quem está fora da janela de 24h.</p>'
+    +'<h2 style="margin-top:0">Templates do WhatsApp '+infoBtn('templates')+'</h2>'
     +'<div id="templatesList"><p class="muted">Carregando...</p></div>'
     +'<h3 style="margin:20px 0 6px">Criar novo template</h3>'
     +'<label>Nome (minúsculas e underline)</label><input id="tplName" placeholder="ex.: promocao_sexta">'
@@ -9745,7 +9865,7 @@ async function viewContacts(el){
     if(q&&!((c.name||'')+' '+(c.phone||'')+' '+(c.email||'')).toLowerCase().includes(q))return false;
     return true;
   });
-  el.innerHTML='<h1>Contatos</h1>'
+  el.innerHTML='<h1>Contatos '+infoBtn('contatos')+'</h1>'
     +'<p class="subtitle">Sua base de contatos para disparos e campanhas: importe, busque e organize por tags.</p>'
     +'<div class="card" style="margin-bottom:16px"><h2>Importar contatos</h2>'
     +'<p class="muted" style="line-height:1.6">CSV com colunas <code>nome;whatsapp;email;tags</code> ou cole a lista. '
@@ -9778,7 +9898,7 @@ async function viewContacts(el){
 
 async function viewClients(el){
   var d=await api('/api/admin/clients');state.clients=d.clients;
-  el.innerHTML='<h1>Clientes da <span class="grad">Techne</span></h1>'
+  el.innerHTML='<h1>Clientes da <span class="grad">Techne</span> '+infoBtn('clientes')+'</h1>'
     +'<p class="subtitle">Cada cliente tem o próprio espaço, login e Instagram conectado. Você enxerga e gerencia todos; eles só veem os dados deles.</p>'
     +'<div class="card" style="margin-bottom:16px"><h2>Cadastrar novo cliente</h2>'
     +'<div class="row"><div><label>Empresa / cliente</label><input id="newWsName" placeholder="ex.: Clínica Sorriso"></div>'
@@ -9923,7 +10043,7 @@ async function loadFaviconCard(){
   var el=document.getElementById('faviconCard');if(!el)return;
   try{
     var d=await api('/api/admin/favicon');
-    el.innerHTML='<div class="card"><h2>Favicon do site</h2>'
+    el.innerHTML='<div class="card"><h2>Favicon do site '+infoBtn('favicon')+'</h2>'
       +'<p class="muted" style="line-height:1.6">Ícone que aparece na aba do navegador, nos favoritos e ao compartilhar. '
       +(d.custom?'Você está usando um favicon personalizado.':'Você está usando o favicon padrão da Techne Automações.')
       +'</p><p><img src="/favicon.svg?t='+Date.now()+'" alt="Favicon atual da Techne Automações" width="48" height="48" style="border-radius:10px;vertical-align:middle"> '
@@ -9933,7 +10053,7 @@ async function loadFaviconCard(){
       +'<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn" onclick="uploadFavicon()">Salvar favicon</button>'
       +(d.custom?'<button class="btn ghost" onclick="resetFavicon()">Voltar ao padrão</button>':'')
       +'</div><p class="muted" id="faviconMsg"></p></div>';
-  }catch(e){el.innerHTML='<div class="card"><h2>Favicon do site</h2><p class="warn">'+esc(e.message)+'</p></div>'}
+  }catch(e){el.innerHTML='<div class="card"><h2>Favicon do site '+infoBtn('favicon')+'</h2><p class="warn">'+esc(e.message)+'</p></div>'}
 }
 async function uploadFavicon(){
   var input=document.getElementById('faviconFile'),msg=document.getElementById('faviconMsg');
@@ -9959,7 +10079,7 @@ async function loadPrivacyCard(){
   try{
     var d=await api(scoped('/api/privacy/status'));
     var consent=d.consent;
-    var html='<div class="card"><h2>Privacidade e seus dados</h2>'
+    var html='<div class="card"><h2>Privacidade e seus dados '+infoBtn('lgpd')+'</h2>'
       +'<p class="muted" style="line-height:1.65">Termos e Política de Privacidade vigentes: '
       +'<strong>versão '+esc(d.termsVersion||'')+'</strong>'
       +(consent&&consent.termsAcceptedAt
@@ -10013,7 +10133,7 @@ async function loadEmailTemplatesCard(){
   var el=document.getElementById('emailTemplatesCard');if(!el)return;
   try{
     var d=await api('/api/admin/smtp/templates');
-    var html='<div class="card"><h2>Modelos de e-mail</h2>'
+    var html='<div class="card"><h2>Modelos de e-mail '+infoBtn('modelos-email')+'</h2>'
       +'<p class="muted" style="line-height:1.65">Textos dos e-mails automáticos. Variáveis disponíveis: '
       +'<code>{nome}</code> <code>{empresa}</code> <code>{link}</code> <code>{valor}</code> '
       +'<code>{vencimento}</code>. O envio vai em HTML e texto puro. Sem SMTP configurado, '
@@ -10055,7 +10175,7 @@ async function loadSmtpCard(){
   var el=document.getElementById('smtpCard');if(!el)return;
   try{
     var d=await api('/api/admin/smtp');var sm=d.smtp;
-    el.innerHTML='<div class="card"><h2>E-mail da plataforma (SMTP)</h2>'
+    el.innerHTML='<div class="card"><h2>E-mail da plataforma (SMTP) '+infoBtn('smtp')+'</h2>'
       +'<p class="muted" style="line-height:1.6">Usado para recuperação de senha, boas-vindas e avisos de pagamento (modelos editáveis abaixo). Banco de dados atual: <strong>'
       +(d.database==='postgres'?'Postgres':'arquivo JSON — atenção: configure DATABASE_URL')+'</strong>.</p>'
       +'<div class="row"><div><label>Servidor SMTP</label><input id="smtpHost" value="'+esc(sm.host)+'" placeholder="ex.: smtp.hostinger.com"></div>'
@@ -10114,7 +10234,7 @@ async function loadSecurityCard(){
   var el=document.getElementById('securityCard');if(!el)return;
   try{
     var d=await api('/api/security');
-    var html='<div class="card"><h2>Segurança da conta</h2>'
+    var html='<div class="card"><h2>Segurança da conta '+infoBtn('2fa')+'</h2>'
       +'<h3 style="margin:14px 0 6px">Verificação em duas etapas (2FA)</h3>';
     if(d.mustSetup2fa)html+='<div class="banner err">Ative o 2FA agora para continuar usando o painel (exigência do admin).</div>';
     if(d.totpEnabled){
@@ -10208,7 +10328,7 @@ async function loadSystemCard(){
   var el=document.getElementById('systemCard');if(!el)return;
   try{
     var d=await api('/api/admin/system');
-    el.innerHTML='<div class="card"><h2>Banco de dados e backup</h2>'
+    el.innerHTML='<div class="card"><h2>Banco de dados e backup '+infoBtn('backup')+'</h2>'
       +(d.database==='postgres'
         ?'<p><span class="badge on">● Postgres</span> <span class="muted">dados no banco, com cópia JSON no volume.</span></p>'
         :'<div class="banner err">Banco em <strong>arquivo JSON</strong> (sem Postgres). Configure <strong>DATABASE_URL</strong> no servidor para não depender só do volume.</div>')
