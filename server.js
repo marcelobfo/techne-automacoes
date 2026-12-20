@@ -3807,7 +3807,7 @@ async function handleApi(req, res, url) {
     try {
       const cust = await asaasFetch('/customers', { method: 'POST', body: {
         name: company, email: valid.email, cpfCnpj, externalReference: ws.id, notificationDisabled: false } });
-      if (!cust.ok) return sendJson(res, 502, { ok: false, error: asaasError(cust.data, cust.status) });
+      if (!cust.ok) return sendJson(res, 422, { ok: false, error: 'O Asaas recusou o cadastro para cobrança: ' + asaasError(cust.data, cust.status) });
       const due = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
       const chosenPlan = (Array.isArray(b.plans) ? b.plans : [])
         .find((p) => p.id === String(body.planId || ''));
@@ -3821,19 +3821,33 @@ async function handleApi(req, res, url) {
         ? String(body.paymentMethod) : 'CREDIT_CARD';
       let checkoutUrl = ''; let subscriptionId = ''; let checkoutId = ''; let first = null;
       if (paymentMethod === 'CREDIT_CARD') {
-        const co = await asaasFetch('/checkouts', { method: 'POST', body: {
+        const checkoutBody = {
           billingTypes: ['CREDIT_CARD'], chargeTypes: ['RECURRENT'],
-          minutesToExpire: 1440, externalReference: ws.id, customer: cust.data.id,
+          minutesToExpire: 1440, externalReference: ws.id,
           callback: { successUrl: appBaseUrl() + '/?checkout=sucesso',
             cancelUrl: appBaseUrl() + '/cadastro?checkout=cancelado',
             expiredUrl: appBaseUrl() + '/cadastro?checkout=expirado' },
           items: [{ name: planName.slice(0, 30),
             description: ('Assinatura mensal ' + planName).slice(0, 200),
             quantity: 1, value: planValue }],
-          subscription: { cycle: 'MONTHLY', nextDueDate: due + ' 12:00:00' } } });
+          subscription: { cycle: 'MONTHLY', nextDueDate: due + ' 12:00:00' } };
+        let co = await asaasFetch('/checkouts', { method: 'POST',
+          body: { ...checkoutBody, customer: cust.data.id } });
         if (!co.ok || !(co.data.link || co.data.url)) {
-          console.error('[asaas] checkout recusado http=' + co.status);
-          return sendJson(res, 502, { ok: false,
+          // Alguns cenários recusam associar o cliente já criado; tenta uma
+          // vez com customerData (nunca os dois juntos, conforme a doc).
+          console.error('[asaas] checkout com customer recusado http=' + co.status +
+            ' erro=' + asaasError(co.data, co.status));
+          co = await asaasFetch('/checkouts', { method: 'POST',
+            body: { ...checkoutBody, customerData: { name: company,
+              cpfCnpj, email: valid.email } } });
+        }
+        if (!co.ok || !(co.data.link || co.data.url)) {
+          console.error('[asaas] checkout recusado http=' + co.status +
+            ' erro=' + asaasError(co.data, co.status));
+          // 422, nunca 502: o proxy troca 502 por página HTML e a tela
+          // perde a mensagem, mostrando só erro genérico.
+          return sendJson(res, 422, { ok: false,
             error: 'Não consegui abrir o pagamento com cartão no Asaas: ' +
               asaasError(co.data, co.status) + ' Tente Pix ou boleto, ou fale com a Techne.' });
         }
@@ -3843,7 +3857,7 @@ async function handleApi(req, res, url) {
           customer: cust.data.id, billingType: paymentMethod, value: planValue,
           nextDueDate: due, cycle: 'MONTHLY', description: planName,
           externalReference: ws.id } });
-        if (!subRes.ok) return sendJson(res, 502, { ok: false, error: asaasError(subRes.data, subRes.status) });
+        if (!subRes.ok) return sendJson(res, 422, { ok: false, error: 'O Asaas recusou a assinatura: ' + asaasError(subRes.data, subRes.status) });
         subscriptionId = subRes.data.id;
         const pays = await asaasFetch(`/subscriptions/${encodeURIComponent(subscriptionId)}/payments`);
         first = pays.ok && Array.isArray(pays.data.data) ? pays.data.data[0] : null;
@@ -3869,7 +3883,7 @@ async function handleApi(req, res, url) {
         message: 'Cadastro criado! Conclua o pagamento para ativar sua conta.' });
     } catch (err) {
       console.error('[asaas] signup:', err.message);
-      return sendJson(res, 502, { ok: false, error: 'Falha ao falar com o Asaas. Tente de novo em instantes.' });
+      return sendJson(res, 422, { ok: false, error: 'Falha ao falar com o Asaas (' + String(err.message || err).slice(0, 120) + '). Tente de novo em instantes.' });
     }
   }
 
@@ -10098,7 +10112,7 @@ async function signup(){
   var d=await r.json().catch(function(){return{}});
   if(r.ok&&d.checkoutUrl){msg.textContent='Conta criada! Redirecionando para o pagamento seguro do Asaas...';location.href=d.checkoutUrl;}
   else if(r.ok){msg.textContent=d.message||'Conta criada! Verifique seu e-mail.';}
-  else{msg.textContent=d.error||'Não foi possível criar a conta.'}
+  else{msg.textContent=d.error||('Não foi possível criar a conta (erro '+r.status+'). Tente de novo ou fale com a Techne.')}
 }
 </script></body></html>`;
 
