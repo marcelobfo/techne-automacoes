@@ -8377,6 +8377,17 @@ function openLogin(){
 }
 function closeLogin(){document.getElementById('loginModal').classList.remove('open')}
 document.addEventListener('keydown',function(e){if(e.key==='Escape')closeLogin()});
+/* Cards de planos da home acompanham o catalogo editavel do Financeiro. */
+(function(){var grid=document.getElementById('plansGrid');if(!grid)return;
+  fetch('/api/plans').then(function(r){return r.json()}).then(function(d){
+    (d.plans||[]).forEach(function(pl){
+      var card=grid.querySelector('[data-plan-card="'+pl.id+'"]');if(!card)return;
+      var price=card.querySelector('[data-plan-price]');
+      if(price)price.textContent=Number(pl.value).toLocaleString('pt-BR');
+      var title=card.querySelector('h2');if(title)title.textContent=pl.name;
+      var sub=card.querySelector('.plan-sub');if(sub&&pl.description)sub.textContent=pl.description;
+    });
+  }).catch(function(){});})();
 function applyTheme(){
   var t='light';try{t=localStorage.getItem('techne-theme')||'light'}catch(e){}
   document.body.classList.toggle('dark',t==='dark');
