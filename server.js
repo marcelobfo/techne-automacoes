@@ -2607,12 +2607,12 @@ async function publishToFacebookPage(workspace, schedule) {
     if (!up.ok) return { ok: false, error: 'Upload do Reel para a Página recusado (HTTP ' + up.status + ').' };
     const finish = await graphFetch(`/${encodeURIComponent(page.id)}/video_reels`, {
       method: 'POST', token,
-      form: { upload_phase: 'finish', video_id: videoId, video_state: 'PUBLISHED', description: schedule.caption } });
+      form: { upload_phase: 'finish', video_id: videoId, video_state: 'PUBLISHED', description: stripRichMarkup(schedule.caption) } });
     if (!finish.ok) return { ok: false, error: publishErrorMessage(finish.data, finish.status) };
     return { ok: true, pageName: page.name, id: String(videoId) };
   }
   const photo = await graphFetch(`/${encodeURIComponent(page.id)}/photos`, {
-    method: 'POST', token, form: { url: schedule.mediaUrl, caption: schedule.caption } });
+    method: 'POST', token, form: { url: schedule.mediaUrl, caption: stripRichMarkup(schedule.caption) } });
   if (!photo.ok || !photo.data.id) return { ok: false, error: publishErrorMessage(photo.data, photo.status) };
   return { ok: true, pageName: page.name, id: String(photo.data.post_id || photo.data.id) };
 }
@@ -2641,9 +2641,10 @@ async function publishSchedule(schedule, actor) {
   saveDb();
   console.log(`[agendamentos] publicando workspace=${workspace.slug} tipo=${schedule.type} id=${schedule.id}`);
   try {
+    const plainCaption = stripRichMarkup(schedule.caption);
     const form = schedule.type === 'reel'
-      ? { media_type: 'REELS', video_url: schedule.mediaUrl, caption: schedule.caption, share_to_feed: 'true' }
-      : { image_url: schedule.mediaUrl, caption: schedule.caption };
+      ? { media_type: 'REELS', video_url: schedule.mediaUrl, caption: plainCaption, share_to_feed: 'true' }
+      : { image_url: schedule.mediaUrl, caption: plainCaption };
     const created = await graphFetch(`/${encodeURIComponent(ig.accountId)}/media`, {
       method: 'POST', token: ig.accessToken, form,
     });
@@ -3006,12 +3007,50 @@ function renderEmailTemplate(key, vars) {
     (_, k) => String((vars && vars[k]) || ''));
   return { subject: fill(tpl.subject), text: fill(tpl.body) };
 }
+/* Texto com marcação de WhatsApp (*negrito*, _itálico_, ~tachado~, listas
+ * com •) é o formato salvo pelo editor visual. Aqui ele vira HTML seguro
+ * para o e-mail (tudo escapado antes) ou texto puro para legenda/canais
+ * que não entendem marcação. Nunca salvamos HTML cru do contenteditable. */
+function stripRichMarkup(text) {
+  return String(text == null ? '' : text)
+    .replace(/\*([^\*\n]+)\*/g, '$1')
+    .replace(/_([^_\n]+)_/g, '$1')
+    .replace(/~([^~\n]+)~/g, '$1');
+}
+function emailInlineHtml(line) {
+  const parts = escapeHtmlServer(line).split(/(https?:\/\/[^\s<]+)/g);
+  return parts.map((part, i) => {
+    if (i % 2 === 1) return `<a href="${part}" style="color:#0e7490">${part}</a>`;
+    return part
+      .replace(/\*([^\*\n]+)\*/g, '<strong>$1</strong>')
+      .replace(/_([^_\n]+)_/g, '<em>$1</em>')
+      .replace(/~([^~\n]+)~/g, '<s>$1</s>');
+  }).join('');
+}
 function emailHtmlFromText(text) {
   const paragraphs = String(text || '').split(/\n{2,}/).map((block) => {
-    const safe = escapeHtmlServer(block.trim())
-      .replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" style="color:#0e7490">$1</a>')
-      .replace(/\n/g, '<br>');
-    return safe ? `<p style="margin:0 0 16px;line-height:1.65">${safe}</p>` : '';
+    const lines = block.trim().split('\n');
+    let html = '';
+    let i = 0;
+    while (i < lines.length) {
+      if (/^\s*[•\-]\s+/.test(lines[i])) {
+        html += '<ul style="margin:0 0 16px;padding-left:22px;line-height:1.65">';
+        while (i < lines.length && /^\s*[•\-]\s+/.test(lines[i])) {
+          html += `<li>${emailInlineHtml(lines[i].replace(/^\s*[•\-]\s+/, ''))}</li>`;
+          i += 1;
+        }
+        html += '</ul>';
+      } else {
+        const group = [];
+        while (i < lines.length && !/^\s*[•\-]\s+/.test(lines[i])) {
+          group.push(emailInlineHtml(lines[i]));
+          i += 1;
+        }
+        const safe = group.join('<br>');
+        if (safe) html += `<p style="margin:0 0 16px;line-height:1.65">${safe}</p>`;
+      }
+    }
+    return html;
   }).join('');
   return '<!doctype html><html lang="pt-BR"><body style="margin:0;background:#f6f7f9;' +
     'font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#1c2733">' +
@@ -3035,8 +3074,8 @@ async function sendMail(to, subject, text, html) {
     host: smtp.host, port: Number(smtp.port) || 587, secure: Boolean(smtp.secure),
     auth: smtp.user ? { user: smtp.user, pass: smtp.pass } : undefined,
   });
-  await transport.sendMail({ from: smtp.from, to, subject, text,
-    html: html || emailHtmlFromText(text) });
+  await transport.sendMail({ from: smtp.from, to, subject,
+    text: stripRichMarkup(text), html: html || emailHtmlFromText(text) });
   return { ok: true };
 }
 /* Envia um modelo sem nunca derrubar o fluxo chamador. */
@@ -6259,6 +6298,42 @@ const PAGE = `<!doctype html>
   .metrics-summary .card{padding:16px 18px}
   .metrics-summary .metric{font-size:26px;line-height:1.15}
   .metrics-summary .metric-label{color:var(--muted);font-size:13px;margin-top:2px}
+  /* editor de texto visual leve */
+  .rich-wrap{position:relative;margin:6px 0 12px}
+  .rich-toolbar{display:flex;flex-wrap:wrap;gap:4px;padding:6px;border:1px solid #ccd6e0;
+    border-bottom:0;border-radius:10px 10px 0 0;background:#f8fafc}
+  body.dark .rich-toolbar{background:#131c29;border-color:var(--line)}
+  .rich-btn{min-width:34px;height:32px;padding:0 8px;border:1px solid transparent;
+    background:transparent;color:var(--text);border-radius:8px;cursor:pointer;font-size:14px}
+  .rich-btn:hover{background:var(--accent-soft);border-color:var(--line)}
+  .rich-editor{border:1px solid #ccd6e0;border-radius:0 0 10px 10px;padding:11px 13px;
+    background:#fff;color:var(--text);line-height:1.55;overflow-y:auto;max-height:340px;
+    word-break:break-word;outline:none}
+  body.dark .rich-editor{background:#101825;border-color:var(--line)}
+  .rich-wrap:focus-within .rich-toolbar,.rich-wrap:focus-within .rich-editor{border-color:var(--accent)}
+  .rich-wrap:focus-within .rich-editor{box-shadow:0 0 0 3px rgba(14,116,144,.16)}
+  .rich-editor.is-empty:before{content:attr(data-placeholder);color:var(--muted);pointer-events:none}
+  .rich-editor ul{margin:4px 0;padding-left:22px}
+  .rich-editor a{color:var(--accent);word-break:break-all}
+  .rich-counter{text-align:right;font-size:12px;color:var(--muted);margin-top:3px}
+  .rich-counter.over{color:var(--danger);font-weight:700}
+  .rich-pop{position:absolute;z-index:80;top:46px;left:6px;background:var(--panel);
+    border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow);padding:8px;
+    max-width:min(340px,92vw)}
+  .rich-pop[hidden]{display:none}
+  .rich-pop.emoji{display:grid;grid-template-columns:repeat(8,36px);gap:2px}
+  .rich-pop.emoji button{width:36px;height:36px;font-size:18px;background:transparent;
+    border:0;border-radius:8px;cursor:pointer}
+  .rich-pop.emoji button:hover{background:var(--accent-soft)}
+  .rich-pop.vars{display:flex;flex-direction:column;gap:2px;min-width:210px}
+  .rich-pop.vars button{text-align:left;padding:8px 10px;background:transparent;border:0;
+    border-radius:8px;cursor:pointer;color:var(--text);font-size:13.5px}
+  .rich-pop.vars button:hover{background:var(--accent-soft)}
+  @media (max-width:640px){
+    .rich-btn{min-width:38px;height:36px}
+    .rich-pop.emoji{grid-template-columns:repeat(7,38px)}
+    .rich-pop.emoji button{width:38px;height:38px}
+  }
   @media (max-width:900px){
     .card{padding:18px}
     .btn{min-height:44px}
@@ -6475,6 +6550,265 @@ function friendly(msg){
 }
 function toast(msg){var t=document.getElementById('toast');t.textContent=friendly(msg);
   t.classList.add('show');setTimeout(function(){t.classList.remove('show')},3400)}
+/* ===== Editor de texto visual leve (contenteditable) =====
+ * Transforma textarea/input marcado com data-rich em editor com barra
+ * (negrito, itálico, tachado, lista, link, emojis e variáveis), mantendo
+ * o campo original sincronizado para os salvamentos existentes.
+ * O valor salvo é sempre TEXTO com marcação de WhatsApp (*negrito*,
+ * _itálico_, ~tachado~, listas com •) — nunca HTML cru do contenteditable.
+ * No e-mail o servidor converte as marcações para HTML; na legenda do
+ * Instagram elas são removidas na publicação (texto puro com emojis). */
+var RICH_EMOJIS=['😊','😄','😍','🙏','👍','👏','🎉','🔥','✨','❤️','💙','✅','⭐','📌','📅','⏰',
+  '💬','📱','🛒','💰','🎁','🚀','👀','🤝','😉','😎','🥳','🌟','💡','📣','🔔','🏆',
+  '💪','🙌','😇','🤩','🥰','😋','☕','✔️'];
+var RICH_VAR_LABELS={nome:'Nome do cliente',empresa:'Nome da empresa',link:'Link',
+  email:'E-mail do cliente',valor:'Valor',vencimento:'Vencimento'};
+function richInlineHtml(text){
+  var parts=esc(text).split(/(https?:\\/\\/[^\\s<]+)/g);
+  return parts.map(function(p,i){
+    if(i%2===1)return '<a href="'+p+'" target="_blank" rel="noopener">'+p+'</a>';
+    return p.replace(/\\*([^*\\n]+)\\*/g,'<strong>$1</strong>')
+      .replace(/_([^_\\n]+)_/g,'<em>$1</em>')
+      .replace(/~([^~\\n]+)~/g,'<s>$1</s>');
+  }).join('');
+}
+function richTextToHtml(text){
+  var lines=String(text==null?'':text).split('\\n');
+  var html='',i=0;
+  while(i<lines.length){
+    if(/^\\s*[•\\-]\\s+/.test(lines[i])){
+      html+='<ul>';
+      while(i<lines.length&&/^\\s*[•\\-]\\s+/.test(lines[i])){
+        html+='<li>'+richInlineHtml(lines[i].replace(/^\\s*[•\\-]\\s+/,''))+'</li>';i++;
+      }
+      html+='</ul>';
+    }else if(lines[i].trim()===''){
+      html+='<div><br></div>';i++;
+    }else{
+      html+='<div>'+richInlineHtml(lines[i])+'</div>';i++;
+    }
+  }
+  return String(text==null?'':text).trim()===''?'':html;
+}
+function richWrap(inner,marker){
+  var m=/^(\\s*)([\\s\\S]*?)(\\s*)$/.exec(inner);
+  if(!m||!m[2])return inner;
+  return m[1]+marker+m[2]+marker+m[3];
+}
+function richNodeText(node){
+  if(node.nodeType===3)return node.textContent;
+  if(node.nodeType!==1)return '';
+  var tag=node.tagName;
+  if(tag==='SCRIPT'||tag==='STYLE'||tag==='IMG')return '';
+  if(tag==='BR')return '\\n';
+  var inner='';
+  for(var i=0;i<node.childNodes.length;i++)inner+=richNodeText(node.childNodes[i]);
+  if(tag==='B'||tag==='STRONG')return richWrap(inner,'*');
+  if(tag==='I'||tag==='EM')return richWrap(inner,'_');
+  if(tag==='S'||tag==='STRIKE'||tag==='DEL')return richWrap(inner,'~');
+  if(tag==='A'){
+    var href=node.getAttribute('href')||'';
+    var txt=inner.trim();
+    if(href&&txt&&txt!==href&&/^https?:\\/\\//.test(href))return txt+' '+href;
+    return inner;
+  }
+  if(tag==='LI')return '• '+inner.replace(/\\n+$/,'')+'\\n';
+  if(tag==='UL'||tag==='OL')return inner.replace(/\\n*$/,'\\n');
+  if(tag==='DIV'||tag==='P')return inner.replace(/\\n*$/,'')+'\\n';
+  return inner;
+}
+function richSerialize(editor,single){
+  var out='';
+  for(var i=0;i<editor.childNodes.length;i++)out+=richNodeText(editor.childNodes[i]);
+  out=out.replace(/\\u00a0/g,' ').replace(/[ \\t]+\\n/g,'\\n')
+    .replace(/\\n{3,}/g,'\\n\\n').replace(/^\\n+/,'').replace(/\\n+$/,'');
+  if(single)out=out.replace(/\\s*\\n\\s*/g,' ');
+  return out;
+}
+function richStrip(text){
+  return String(text==null?'':text)
+    .replace(/\\*([^*\\n]+)\\*/g,'$1')
+    .replace(/_([^_\\n]+)_/g,'$1')
+    .replace(/~([^~\\n]+)~/g,'$1');
+}
+function richUpdateCounter(field,editor,counter){
+  var max=Number(field.getAttribute('data-max')||field.getAttribute('maxlength')||0);
+  editor.classList.toggle('is-empty',richSerialize(editor,false).trim()==='');
+  if(!counter||!max)return;
+  var len=field.value.length;
+  counter.textContent=len+' / '+max+' caracteres';
+  counter.classList.toggle('over',len>max);
+}
+function richSyncFromEditor(field,editor,counter,single){
+  field.value=richSerialize(editor,single);
+  richUpdateCounter(field,editor,counter);
+  field.dispatchEvent(new Event('input',{bubbles:true}));
+}
+function richSyncFromField(field){
+  if(!field||!field._richEditor)return;
+  field._richEditor.innerHTML=richTextToHtml(field.value);
+  richUpdateCounter(field,field._richEditor,field._richCounter);
+}
+function richSaveRange(editor){
+  var sel=window.getSelection();
+  if(sel&&sel.rangeCount&&editor.contains(sel.anchorNode))editor._richRange=sel.getRangeAt(0).cloneRange();
+}
+function richRestoreRange(editor){
+  editor.focus();
+  if(editor._richRange){
+    var sel=window.getSelection();sel.removeAllRanges();sel.addRange(editor._richRange);
+  }
+}
+function richInsertText(editor,text){
+  richRestoreRange(editor);
+  if(!document.execCommand('insertText',false,text)){
+    var sel=window.getSelection();
+    if(sel&&sel.rangeCount){
+      var range=sel.getRangeAt(0);range.deleteContents();
+      var node=document.createTextNode(text);range.insertNode(node);
+      range.setStartAfter(node);range.collapse(true);
+      sel.removeAllRanges();sel.addRange(range);
+    }else editor.appendChild(document.createTextNode(text));
+  }
+  richSaveRange(editor);
+}
+function richButton(label,title,fn){
+  var b=document.createElement('button');
+  b.type='button';b.className='rich-btn';b.innerHTML=label;b.title=title;
+  b.setAttribute('aria-label',title);
+  b.addEventListener('mousedown',function(ev){ev.preventDefault()});
+  b.addEventListener('click',fn);
+  return b;
+}
+function enhanceRichField(field){
+  if(!field||field.dataset.richDone)return;
+  field.dataset.richDone='1';
+  var single=field.tagName==='INPUT'||field.hasAttribute('data-rich-single');
+  var wrap=document.createElement('div');
+  wrap.className='rich-wrap'+(single?' rich-single':'');
+  if(field.style&&field.style.flex)wrap.style.flex=field.style.flex;
+  if(field.style&&field.style.minWidth)wrap.style.minWidth=field.style.minWidth;
+  var toolbar=document.createElement('div');toolbar.className='rich-toolbar';
+  var editor=document.createElement('div');
+  editor.className='rich-editor';editor.contentEditable='true';
+  editor.setAttribute('role','textbox');
+  editor.setAttribute('aria-multiline',single?'false':'true');
+  editor.setAttribute('data-placeholder',field.getAttribute('placeholder')||'Escreva aqui…');
+  var rows=Number(field.getAttribute('rows')||0);
+  editor.style.minHeight=single?'44px':Math.max(72,rows*24+20)+'px';
+  editor.innerHTML=richTextToHtml(field.value);
+  var counter=null;
+  var max=Number(field.getAttribute('data-max')||field.getAttribute('maxlength')||0);
+  if(max){counter=document.createElement('div');counter.className='rich-counter'}
+  var emojiPop=document.createElement('div');
+  emojiPop.className='rich-pop emoji';emojiPop.hidden=true;
+  RICH_EMOJIS.forEach(function(e){
+    var b=document.createElement('button');b.type='button';b.textContent=e;b.title=e;
+    b.addEventListener('mousedown',function(ev){ev.preventDefault()});
+    b.addEventListener('click',function(){
+      richInsertText(editor,e);emojiPop.hidden=true;
+      richSyncFromEditor(field,editor,counter,single);
+    });
+    emojiPop.appendChild(b);
+  });
+  var varPop=null;
+  var vars=(field.getAttribute('data-vars')||'').split(',').map(function(v){return v.trim()}).filter(Boolean);
+  if(vars.length){
+    varPop=document.createElement('div');
+    varPop.className='rich-pop vars';varPop.hidden=true;
+    vars.forEach(function(v){
+      var token=v.charAt(0)==='{'?v:'{'+v+'}';
+      var b=document.createElement('button');b.type='button';
+      b.textContent=token+' — '+(RICH_VAR_LABELS[v]||'Variável');
+      b.addEventListener('mousedown',function(ev){ev.preventDefault()});
+      b.addEventListener('click',function(){
+        richInsertText(editor,token);varPop.hidden=true;
+        richSyncFromEditor(field,editor,counter,single);
+      });
+      varPop.appendChild(b);
+    });
+  }
+  function closePops(except){
+    emojiPop.hidden=except!==emojiPop;
+    if(varPop)varPop.hidden=except!==varPop;
+  }
+  function cmd(name){
+    return function(){
+      richRestoreRange(editor);
+      document.execCommand(name,false,null);
+      richSaveRange(editor);
+      richSyncFromEditor(field,editor,counter,single);
+    };
+  }
+  toolbar.appendChild(richButton('<strong>B</strong>','Negrito',cmd('bold')));
+  toolbar.appendChild(richButton('<em>I</em>','Itálico',cmd('italic')));
+  toolbar.appendChild(richButton('<s>S</s>','Tachado',cmd('strikeThrough')));
+  if(!single)toolbar.appendChild(richButton('☰','Lista',cmd('insertUnorderedList')));
+  toolbar.appendChild(richButton('🔗','Inserir link',function(){
+    richSaveRange(editor);
+    var url=prompt('Cole o link (https://…):','https://');
+    if(!url)return;
+    url=url.trim();
+    if(!/^https?:\\/\\//i.test(url))url='https://'+url.replace(/^\\/+/,'');
+    richRestoreRange(editor);
+    var sel=window.getSelection();
+    var selected=sel?sel.toString().trim():'';
+    if(selected&&selected!==url&&document.execCommand('createLink',false,url)){
+      /* vira texto + link ao salvar */
+    }else richInsertText(editor,url);
+    richSaveRange(editor);
+    richSyncFromEditor(field,editor,counter,single);
+  }));
+  toolbar.appendChild(richButton('😊','Emojis',function(){
+    richSaveRange(editor);closePops(emojiPop.hidden?emojiPop:null);
+  }));
+  if(varPop)toolbar.appendChild(richButton('{ }','Inserir variável',function(){
+    richSaveRange(editor);closePops(varPop.hidden?varPop:null);
+  }));
+  wrap.appendChild(toolbar);wrap.appendChild(editor);
+  wrap.appendChild(emojiPop);if(varPop)wrap.appendChild(varPop);
+  if(counter)wrap.appendChild(counter);
+  field.parentNode.insertBefore(wrap,field.nextSibling);
+  field.style.display='none';field.setAttribute('aria-hidden','true');field.tabIndex=-1;
+  field._richEditor=editor;field._richCounter=counter;
+  editor.addEventListener('input',function(){richSyncFromEditor(field,editor,counter,single)});
+  editor.addEventListener('keyup',function(){richSaveRange(editor)});
+  editor.addEventListener('mouseup',function(){richSaveRange(editor)});
+  editor.addEventListener('blur',function(){
+    richSaveRange(editor);richSyncFromEditor(field,editor,counter,single);
+  });
+  editor.addEventListener('paste',function(ev){
+    ev.preventDefault();
+    var text=(ev.clipboardData||window.clipboardData).getData('text');
+    richInsertText(editor,single?text.replace(/\\s*\\n\\s*/g,' '):text);
+    richSyncFromEditor(field,editor,counter,single);
+  });
+  editor.addEventListener('keydown',function(ev){
+    if(single&&ev.key==='Enter'){
+      ev.preventDefault();
+      richSyncFromEditor(field,editor,counter,single);
+      field.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+    }
+  });
+  document.addEventListener('click',function(ev){
+    if(!wrap.contains(ev.target))closePops(null);
+  });
+  richUpdateCounter(field,editor,counter);
+}
+function enhanceRichEditors(){
+  var fields=document.querySelectorAll('textarea[data-rich],input[data-rich]');
+  for(var i=0;i<fields.length;i++)enhanceRichField(fields[i]);
+}
+var richEnhanceQueued=false;
+function queueRichEnhance(){
+  if(richEnhanceQueued)return;richEnhanceQueued=true;
+  setTimeout(function(){richEnhanceQueued=false;enhanceRichEditors()},0);
+}
+if(window.MutationObserver&&document.documentElement){
+  new MutationObserver(queueRichEnhance)
+    .observe(document.documentElement,{childList:true,subtree:true});
+}
+queueRichEnhance();
 function scoped(path){
   if(state.me&&state.me.user.role==='admin'&&state.workspaceId){
     return path+(path.indexOf('?')>=0?'&':'?')+'workspaceId='+encodeURIComponent(state.workspaceId);
@@ -6895,19 +7229,19 @@ function stepFields(step,i){
       .map(function(o){return '<option value="'+o[0]+'"'+(step.type===o[0]?' selected':'')+'>'+o[1]+'</option>'}).join('')+'</select>';
   var body='';
   if(step.type==='message'){
-    body='<label>Texto da mensagem</label><textarea rows="3" oninput="state.editing.steps['+i+'].text=this.value">'+esc(step.text)+'</textarea>'
+    body='<label>Texto da mensagem</label><textarea rows="3" data-rich data-vars="nome,empresa,email,link" data-max="1000" oninput="state.editing.steps['+i+'].text=this.value">'+esc(step.text)+'</textarea>'
       +'<label>Botões de resposta rápida (separados por vírgula, opcional)</label>'
       +'<input value="'+esc((step.buttons||[]).join(', '))+'" oninput="state.editing.steps['+i+'].buttons=this.value.split(\\',\\').map(function(b){return b.trim()}).filter(Boolean)">';
   }else if(step.type==='collect'){
     body='<label>Dado a coletar</label><select onchange="state.editing.steps['+i+'].field=this.value">'
       +[['nome','Nome'],['whatsapp','WhatsApp'],['email','E-mail']]
         .map(function(o){return '<option value="'+o[0]+'"'+(step.field===o[0]?' selected':'')+'>'+o[1]+'</option>'}).join('')+'</select>'
-      +'<label>Pergunta para o seguidor</label><input value="'+esc(step.prompt||'')+'" oninput="state.editing.steps['+i+'].prompt=this.value">';
+      +'<label>Pergunta para o seguidor</label><input data-rich data-vars="nome" data-max="1000" value="'+esc(step.prompt||'')+'" oninput="state.editing.steps['+i+'].prompt=this.value">';
   }else if(step.type==='tag'){
     body='<label>Tag aplicada ao lead</label><input value="'+esc(step.tag||'')+'" oninput="state.editing.steps['+i+'].tag=this.value" placeholder="ex.: lead-agente">';
   }else if(step.type==='whatsapp'){
     body='<p class="muted" style="line-height:1.6">Envia pelo WhatsApp oficial da empresa para o número coletado no fluxo (use um passo Coletar dado → WhatsApp antes). Texto livre só dentro da janela de 24h.</p>'
-      +'<label>Mensagem do WhatsApp (use {nome} se quiser)</label><textarea rows="3" oninput="state.editing.steps['+i+'].text=this.value">'+esc(step.text||'')+'</textarea>';
+      +'<label>Mensagem do WhatsApp (use {nome} se quiser)</label><textarea rows="3" data-rich data-vars="nome,empresa,email,link" data-max="1000" oninput="state.editing.steps['+i+'].text=this.value">'+esc(step.text||'')+'</textarea>';
   }else if(step.type==='webhook'){
     body='<p class="muted" style="line-height:1.6">Avisa outra ferramenta (POST JSON) com os dados coletados até aqui. Deixe a URL vazia para usar o webhook de Integrações.</p>'
       +'<label>URL do webhook (opcional)</label><input value="'+esc(step.url||'')+'" oninput="state.editing.steps['+i+'].url=this.value" placeholder="https://...">';
@@ -6916,10 +7250,10 @@ function stepFields(step,i){
     body='<p class="muted" style="line-height:1.6">Envia o lead (nome, WhatsApp, e-mail, tags, campanha) para o destino <strong>'+destName+'</strong> configurado em Integrações. Configure a URL lá uma vez e use em qualquer fluxo.</p>';
   }else if(step.type==='ai'){
     body='<p class="muted" style="line-height:1.6">O agente de IA (Integrações) gera a resposta usando as instruções e a base de conhecimento da empresa.</p>'
-      +'<label>O que pedir para a IA neste passo</label><textarea rows="2" oninput="state.editing.steps['+i+'].prompt=this.value" placeholder="Ex.: Apresente os planos e convide para agendar.">'+esc(step.prompt||'')+'</textarea>'
-      +'<label>Mensagem se a IA estiver desligada</label><input value="'+esc(step.fallback||'')+'" oninput="state.editing.steps['+i+'].fallback=this.value" placeholder="Ex.: Já te passo os detalhes!">';
+      +'<label>O que pedir para a IA neste passo</label><textarea rows="2" data-rich data-vars="nome,empresa" oninput="state.editing.steps['+i+'].prompt=this.value" placeholder="Ex.: Apresente os planos e convide para agendar.">'+esc(step.prompt||'')+'</textarea>'
+      +'<label>Mensagem se a IA estiver desligada</label><input data-rich data-vars="nome,empresa" data-max="1000" value="'+esc(step.fallback||'')+'" oninput="state.editing.steps['+i+'].fallback=this.value" placeholder="Ex.: Já te passo os detalhes!">';
   }else if(step.type==='calendar'){
-    body='<label>Texto antes do link</label><input value="'+esc(step.text||'')+'" oninput="state.editing.steps['+i+'].text=this.value" placeholder="Agende aqui:">'
+    body='<label>Texto antes do link</label><input data-rich data-vars="nome,link" data-max="1000" value="'+esc(step.text||'')+'" oninput="state.editing.steps['+i+'].text=this.value" placeholder="Agende aqui:">'
       +'<p class="muted" style="line-height:1.6">Usa o link de Integrações → Calendário.</p>';
   }else if(step.type==='setfield'){
     body='<label>Campo</label><select onchange="state.editing.steps['+i+'].field=this.value">'
@@ -6927,7 +7261,7 @@ function stepFields(step,i){
         .map(function(o){return '<option value="'+o[0]+'"'+(step.field===o[0]?' selected':'')+'>'+o[1]+'</option>'}).join('')+'</select>'
       +'<label>Valor salvo</label><input value="'+esc(step.value||'')+'" oninput="state.editing.steps['+i+'].value=this.value" placeholder="ex.: Plano Pro">';
   }else if(step.type==='link'){
-    body='<label>Texto final (use {nome} ou {email} se quiser)</label><textarea rows="3" oninput="state.editing.steps['+i+'].text=this.value">'+esc(step.text||'')+'</textarea>'
+    body='<label>Texto final (use {nome} ou {email} se quiser)</label><textarea rows="3" data-rich data-vars="nome,email,link" data-max="1000" oninput="state.editing.steps['+i+'].text=this.value">'+esc(step.text||'')+'</textarea>'
       +'<label>Link</label><input value="'+esc(step.url||'')+'" oninput="state.editing.steps['+i+'].url=this.value" placeholder="https://...">';
   }
   return '<div class="step"><div class="row"><div>'+type+'</div>'
@@ -7195,13 +7529,13 @@ async function openConversation(id){
     +(qr.length?'<div style="display:flex;gap:7px;flex-wrap:wrap;margin:12px 0 4px">'
       +qr.map(function(q,i){return '<button class="btn ghost small" onclick="useQuickReply('+i+')">'+esc(q.slice(0,42))+'</button>'}).join('')+'</div>':'')
     +'<div style="display:flex;gap:9px;margin-top:10px;flex-wrap:wrap">'
-    +'<input id="convReply" placeholder="Responder manualmente pelo '+esc(channelLabel(c.channel))+'…" style="flex:1;min-width:220px" '
+    +'<input id="convReply" data-rich data-vars="nome,empresa" data-max="1000" placeholder="Responder manualmente pelo '+esc(channelLabel(c.channel))+'…" style="flex:1;min-width:220px" '
     +'onkeydown="if(event.key===\\'Enter\\')sendConvReply(\\''+c.id+'\\')">'
     +'<button class="btn" onclick="sendConvReply(\\''+c.id+'\\')">Enviar</button></div>'
     +'<p class="muted" style="margin:8px 0 0">Assumir a conversa pausa a IA e os fluxos automáticos nela até você devolver.</p></div>';
   document.getElementById('convDetail').scrollIntoView({behavior:'smooth'});
 }
-function useQuickReply(i){var el=document.getElementById('convReply');if(el){el.value=(state.quickReplies||[])[i]||'';el.focus()}}
+function useQuickReply(i){var el=document.getElementById('convReply');if(el){el.value=(state.quickReplies||[])[i]||'';richSyncFromField(el);(el._richEditor||el).focus()}}
 async function sendConvReply(id){
   var el=document.getElementById('convReply');var text=el.value.trim();if(!text)return;
   try{await api(scoped('/api/conversations/'+id+'/reply'),{method:'POST',body:JSON.stringify({text:text})});
@@ -7519,7 +7853,7 @@ function igPreview(sch){
     +'<span class="spacer"></span>'
     +igIcon('<path d="M6 3h12v18l-6-4.5L6 21z"/>')
     +'</div>'
-    +'<div class="ig-caption"><b>'+esc(user)+'</b> '+esc(sch.caption||'Sua legenda aparece aqui…')+'</div>'
+    +'<div class="ig-caption"><b>'+esc(user)+'</b> '+esc(richStrip(sch.caption||'')||'Sua legenda aparece aqui…')+'</div>'
     +(when?'<div class="ig-when">Programado para '+esc(when)+'</div>':'')
     +'</div>';
 }
@@ -7802,7 +8136,7 @@ async function generateAiCaption(){
   btn.disabled=true;msg.textContent='Gerando legenda...';
   try{
     var d=await api(scoped('/api/creative/caption'),{method:'POST',body:JSON.stringify({prompt:prompt})});
-    field.value=d.caption;updateSchedulePreview();
+    field.value=d.caption;richSyncFromField(field);updateSchedulePreview();
     msg.textContent='Legenda gerada! Ajuste como quiser.';
   }catch(e){msg.textContent=e.message}
   btn.disabled=false;
@@ -7830,7 +8164,8 @@ function viewScheduleEditor(el){
     +'</div>'
     +'<label>ou cole o link público (https)</label>'
     +'<input id="schMedia" placeholder="https://seudominio.com.br/video.mp4" value="'+esc(sch.mediaUrl||'')+'" oninput="updateSchedulePreview()">'
-    +'<label>Legenda</label><textarea id="schCaption" rows="5" maxlength="2200" placeholder="Escreva a legenda com hashtags… ou descreva o post e clique em Gerar legenda com IA" oninput="updateSchedulePreview()">'+esc(sch.caption||'')+'</textarea>'
+    +'<label>Legenda</label><textarea id="schCaption" rows="5" maxlength="2200" data-rich placeholder="Escreva a legenda com hashtags… ou descreva o post e clique em Gerar legenda com IA" oninput="updateSchedulePreview()">'+esc(sch.caption||'')+'</textarea>'
+    +'<p class="muted" style="margin:0 0 4px">No Instagram a legenda sai em texto puro: emojis e quebras de linha são mantidos, negrito/itálico não aparecem lá.</p>'
     +'<label style="display:flex;gap:9px;align-items:center;margin:12px 0;cursor:pointer"><input type="checkbox" id="schCrossFb" style="width:auto;margin:0"'+(sch.crossPostFacebook!==false?' checked':'')+'> Publicar também na Página do Facebook vinculada</label>'
     +'<div style="margin:8px 0 4px"><button class="btn ghost small" id="aiCaptionBtn" onclick="generateAiCaption()">✦ Gerar legenda com IA</button>'
     +'<span id="aiCaptionMsg" class="muted" style="margin-left:9px"></span></div>'
@@ -7982,9 +8317,9 @@ async function viewIntegrations(el){
     +'Em uso agora: <strong>'+esc(it.ai.effectiveModel||'')+'</strong>'
     +(it.ai.model?'':' (automático)')+'</p>'
     +'<p class="muted" id="aiHint" style="line-height:1.6;margin:4px 0 0"></p>'
-    +'<label>Meta do agente (objetivo da conversa)</label><input id="aiGoal" value="'+esc(it.ai.goal||'')+'" placeholder="ex.: agendar uma avaliação / capturar o WhatsApp / enviar o link da loja">'
+    +'<label>Meta do agente (objetivo da conversa)</label><input id="aiGoal" data-rich data-vars="nome,empresa,link" maxlength="300" value="'+esc(it.ai.goal||'')+'" placeholder="ex.: agendar uma avaliação / capturar o WhatsApp / enviar o link da loja">'
     +'<p class="muted" style="margin:4px 0 0">Metas atingidas (WhatsApp/e-mail capturado): <strong>'+(it.ai.goalReachedCount||0)+'</strong></p>'
-    +'<label>Instruções da empresa (prompt do agente)</label><textarea id="aiInstructions" rows="4" placeholder="Ex.: Você é o atendimento da Clínica Sorriso. Horário: seg a sex, 8h–18h. Convide para agendar avaliação. Não passe preços.">'
+    +'<label>Instruções da empresa (prompt do agente)</label><textarea id="aiInstructions" rows="4" data-rich data-vars="nome,empresa" placeholder="Ex.: Você é o atendimento da Clínica Sorriso. Horário: seg a sex, 8h–18h. Convide para agendar avaliação. Não passe preços.">'
     +esc(it.ai.instructions)+'</textarea>'
     +'<label>Base de conhecimento (RAG)</label><textarea id="aiKnowledge" rows="7" placeholder="Cole aqui preços, horários, serviços, regras, perguntas frequentes... Separe os assuntos por linha em branco: o agente busca os trechos certos para cada pergunta e responde só com base neles.">'
     +esc(it.ai.knowledge||'')+'</textarea>'
@@ -8003,7 +8338,7 @@ async function viewIntegrations(el){
     +'<div style="flex:0 0 auto">'+intStatus(it.followUp.enabled||it.businessHours.enabled)+'</div></div>'
     +'<label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin:12px 0 4px"><input type="checkbox" id="fuEnabled" style="width:auto;margin:0"'+(it.followUp.enabled?' checked':'')+'> Follow-up automático ligado</label>'
     +'<div class="row"><div><label>Esperar (horas sem resposta)</label><input id="fuHours" type="number" min="1" max="22" value="'+esc(it.followUp.hours)+'"></div>'
-    +'<div><label>Mensagem (use {nome})</label><input id="fuMessage" value="'+esc(it.followUp.message)+'"></div></div>'
+    +'<div><label>Mensagem (use {nome})</label><input id="fuMessage" data-rich data-vars="nome,empresa" maxlength="500" value="'+esc(it.followUp.message)+'"></div></div>'
     +'<label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin:14px 0 4px"><input type="checkbox" id="bhEnabled" style="width:auto;margin:0"'+(it.businessHours.enabled?' checked':'')+'> Horário de atendimento ligado (fora dele, responde a mensagem abaixo)</label>'
     +'<div class="row"><div><label>Início</label><input id="bhStart" type="time" value="'+esc(it.businessHours.start)+'"></div>'
     +'<div><label>Fim</label><input id="bhEnd" type="time" value="'+esc(it.businessHours.end)+'"></div></div>'
@@ -8011,9 +8346,9 @@ async function viewIntegrations(el){
     +[['1','Seg'],['2','Ter'],['3','Qua'],['4','Qui'],['5','Sex'],['6','Sáb'],['0','Dom']].map(function(d){
       return '<label style="display:flex;gap:5px;align-items:center;cursor:pointer"><input type="checkbox" id="bhDay_'+d[0]+'" style="width:auto;margin:0"'
         +((it.businessHours.days||[]).indexOf(Number(d[0]))>=0?' checked':'')+'> '+d[1]+'</label>'}).join('')+'</div>'
-    +'<label>Mensagem fora do horário</label><textarea id="bhMessage" rows="3">'+esc(it.businessHours.message)+'</textarea>'
+    +'<label>Mensagem fora do horário</label><textarea id="bhMessage" rows="3" data-rich data-vars="nome,empresa" maxlength="500">'+esc(it.businessHours.message)+'</textarea>'
     +'<label>Respostas rápidas (uma por linha, aparecem na Caixa de entrada)</label>'
-    +'<textarea id="quickReplies" rows="4">'+esc((it.quickReplies||[]).join('\\n'))+'</textarea>'
+    +'<textarea id="quickReplies" rows="4" data-rich data-vars="nome,empresa">'+esc((it.quickReplies||[]).join('\\n'))+'</textarea>'
     +'<button class="btn" onclick="saveAttendance()">Salvar atendimento</button></div>'
 
     +'<div class="card"><div class="row"><div><h2>Calendário / agendamento</h2>'
@@ -8659,7 +8994,7 @@ async function viewBroadcasts(el){
     +(d.whatsappNumbers.length?'<label>Número de WhatsApp remetente</label><select id="bcNumber">'
       +d.whatsappNumbers.map(function(n){return '<option value="'+esc(n.id)+'">'+esc(n.label)+'</option>'}).join('')+'</select>'
       :'<div class="banner err">Nenhum número de WhatsApp cadastrado. Cadastre em Integrações → WhatsApp para disparar.</div>')
-    +'<label>Mensagem</label><textarea id="bcMessage" rows="4" placeholder="Oi {nome}! Sexta tem promoção aqui na {empresa}. Quer que eu reserve a sua?"></textarea>'
+    +'<label>Mensagem</label><textarea id="bcMessage" rows="4" data-rich data-vars="nome,empresa,link" data-max="1000" placeholder="Oi {nome}! Sexta tem promoção aqui na {empresa}. Quer que eu reserve a sua?"></textarea>'
     +'<p class="muted">Use {nome} e {empresa} para personalizar. No WhatsApp, mensagem livre só chega para quem falou com você nas últimas 24h.</p>'
     +'<label>Template aprovado da Meta (para quem está fora das 24h)</label>'
     +'<input id="bcTemplate" placeholder="Nome do template aprovado (opcional — substitui a mensagem livre)">'
@@ -8674,7 +9009,7 @@ async function viewBroadcasts(el){
     +'<label>Nome (minúsculas e underline)</label><input id="tplName" placeholder="ex.: promocao_sexta">'
     +'<label>Categoria</label><select id="tplCategory"><option value="MARKETING">Marketing (promoção)</option>'
     +'<option value="UTILITY">Utilidade (aviso, confirmação)</option></select>'
-    +'<label>Texto</label><textarea id="tplText" rows="3" placeholder="Oi {{1}}! Sexta tem promoção aqui. Quer aproveitar?"></textarea>'
+    +'<label>Texto</label><textarea id="tplText" rows="3" data-rich data-vars="{{1}}" data-max="1024" placeholder="Oi {{1}}! Sexta tem promoção aqui. Quer aproveitar?"></textarea>'
     +'<p class="muted">Use {{1}} onde entra o nome do cliente.</p>'
     +'<div class="row"><div><label>Botão (opcional)</label><input id="tplButton" placeholder="Ex.: Ver oferta"></div>'
     +'<div><label>Link do botão</label><input id="tplUrl" placeholder="https://..."></div></div>'
@@ -9043,7 +9378,7 @@ async function loadEmailTemplatesCard(){
         +'<label style="margin-top:12px">Assunto</label>'
         +'<input class="email-template-subject" id="tplSubject-'+key+'" value="'+esc(tpl.subject)+'">'
         +'<label>Corpo do e-mail</label>'
-        +'<textarea class="email-template-body" id="tplBody-'+key+'" rows="8">'+esc(tpl.body)+'</textarea>'
+        +'<textarea class="email-template-body" id="tplBody-'+key+'" rows="8" data-rich data-vars="nome,empresa,link,valor,vencimento">'+esc(tpl.body)+'</textarea>'
         +'<button class="btn ghost small" data-key="'+key+'" onclick="testEmailTemplate(this.dataset.key)">'
         +'Enviar teste deste modelo para mim</button></details>';
     });
