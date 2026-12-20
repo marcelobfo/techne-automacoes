@@ -3951,6 +3951,32 @@ function parseContactsCsv(text) {
   }
   return out;
 }
+function contactTagStats(workspace) {
+  const list = (db.contacts || []).filter((c) => c.workspaceId === workspace.id);
+  const map = new Map();
+  for (const c of list) {
+    const eligible = c.optIn !== false && !isOptedOut(workspace.id, c);
+    const wa = eligible && String(c.phone || '').replace(/\D/g, '').length >= 10;
+    const ig = eligible && !!c.instagramId;
+    for (const t of c.tags || []) {
+      if (!map.has(t)) map.set(t, { tag: t, total: 0, whatsapp: 0, instagram: 0, eligible: 0 });
+      const st = map.get(t); st.total += 1;
+      if (eligible) st.eligible += 1;
+      if (wa) st.whatsapp += 1;
+      if (ig) st.instagram += 1;
+    }
+  }
+  return [...map.values()].sort((a, b) => b.total - a.total || a.tag.localeCompare(b.tag));
+}
+function broadcastTargets(workspace, channel, tags) {
+  let targets = (db.contacts || []).filter((c) => c.workspaceId === workspace.id &&
+    c.optIn !== false && !isOptedOut(workspace.id, c));
+  const wanted = (tags || []).filter(Boolean);
+  if (wanted.length) targets = targets.filter((c) => (c.tags || []).some((t) => wanted.includes(t)));
+  if (channel === 'whatsapp') targets = targets.filter((c) => String(c.phone || '').replace(/\D/g, '').length >= 10);
+  if (channel === 'instagram') targets = targets.filter((c) => c.instagramId);
+  return targets;
+}
 async function sendBroadcast(bc) {
   const workspace = db.workspaces.find((w) => w.id === bc.workspaceId);
   if (!workspace) { bc.status = 'erro'; bc.error = 'Workspace não encontrado.'; return; }
@@ -3958,10 +3984,8 @@ async function sendBroadcast(bc) {
   if (block) { bc.status = 'erro'; bc.error = block.message; saveDb(); return; }
   bc.status = 'enviando';
   saveDb();
-  let targets = (db.contacts || []).filter((c) => c.workspaceId === workspace.id &&
-    c.optIn !== false && !isOptedOut(workspace.id, c));
-  if (bc.tag) targets = targets.filter((c) => (c.tags || []).includes(bc.tag));
-  if (bc.channel === 'whatsapp') targets = targets.filter((c) => c.phone);
+  const bcTags = Array.isArray(bc.tags) && bc.tags.length ? bc.tags : (bc.tag ? [bc.tag] : []);
+  let targets = broadcastTargets(workspace, bc.channel, bcTags);
   bc.total = targets.length;
   bc.sent = 0; bc.failed = 0;
   const numbers = allWhatsAppNumbers(workspace);
@@ -4967,8 +4991,9 @@ async function handleApi(req, res, url) {
     if (!Array.isArray(db.contacts)) db.contacts = [];
     if (req.method === 'GET' && !parts[2]) {
       const list = db.contacts.filter((c) => c.workspaceId === workspace.id);
-      const tags = [...new Set(list.flatMap((c) => c.tags || []))];
-      return sendJson(res, 200, { contacts: list.slice(0, 500), total: list.length, tags });
+      const tagStats = contactTagStats(workspace);
+      return sendJson(res, 200, { contacts: list.slice(0, 500), total: list.length,
+        tags: tagStats.map((t) => t.tag), tagStats });
     }
     if (req.method === 'POST' && parts[2] === 'import') {
       const body = await readBody(req);
@@ -5036,9 +5061,19 @@ async function handleApi(req, res, url) {
       return sendJson(res, 200, {
         broadcasts: db.broadcasts.filter((b) => b.workspaceId === workspace.id).slice(0, 100),
         contactsTotal: contacts.length,
-        tags: [...new Set(contacts.flatMap((c) => c.tags || []))],
+        tags: contactTagStats(workspace).map((t) => t.tag),
+        tagStats: contactTagStats(workspace),
         whatsappNumbers: allWhatsAppNumbers(workspace).map((n) => ({ id: n.id, label: n.label || n.phoneNumberId })),
       });
+    }
+    if (req.method === 'POST' && parts[2] === 'preview') {
+      const body = await readBody(req);
+      const channel = body.channel === 'instagram' ? 'instagram' : 'whatsapp';
+      const tags = Array.isArray(body.tags) ? body.tags.map((t) => String(t).trim().slice(0, 40)).filter(Boolean).slice(0, 50)
+        : (body.tag ? [String(body.tag).trim()] : []);
+      const targets = broadcastTargets(workspace, channel, tags);
+      return sendJson(res, 200, { ok: true, channel, tags, total: targets.length,
+        tagStats: contactTagStats(workspace) });
     }
     if (req.method === 'POST' && !parts[2]) {
       const block = workspaceBlockInfo(workspace);
@@ -5054,7 +5089,10 @@ async function handleApi(req, res, url) {
       const bc = { id: uid('bc'), workspaceId: workspace.id, name,
         channel: body.channel === 'instagram' ? 'instagram' : 'whatsapp',
         message, templateName, templateLanguage: 'pt_BR',
-        tag: String(body.tag || '').trim().slice(0, 40),
+        tags: Array.isArray(body.tags) ? [...new Set(body.tags.map((t) => String(t).trim().slice(0, 40)).filter(Boolean))].slice(0, 50)
+          : (String(body.tag || '').trim() ? [String(body.tag).trim().slice(0, 40)] : []),
+        tag: Array.isArray(body.tags) && body.tags.length ? body.tags.map((t) => String(t).trim()).filter(Boolean).join(', ')
+          : String(body.tag || '').trim().slice(0, 40),
         whatsappNumberId: String(body.whatsappNumberId || ''),
         scheduledAt: when.toISOString(),
         status: when.getTime() <= Date.now() + 30000 ? 'enviando' : 'agendado',
@@ -10128,10 +10166,20 @@ async function viewBroadcasts(el){
 
     +'<div class="card" style="margin-bottom:16px"><h2>Nova campanha</h2>'
     +'<div class="row"><div><label>Nome da campanha</label><input id="bcName" placeholder="Ex.: Promoção de sexta"></div>'
-    +'<div><label>Canal</label><select id="bcChannel"><option value="whatsapp">WhatsApp</option>'
+    +'<div><label>Canal</label><select id="bcChannel" onchange="updateBcPreview()"><option value="whatsapp">WhatsApp</option>'
     +'<option value="instagram">Instagram (direct)</option></select></div>'
-    +'<div><label>Enviar para</label><select id="bcTag"><option value="">Todos os contatos ('+d.contactsTotal+')</option>'
-    +d.tags.map(function(t){return '<option value="'+esc(t)+'">Tag: '+esc(t)+'</option>'}).join('')+'</select></div></div>'
+    +'</div>'
+    +'<label>Enviar para</label>'
+    +'<p class="muted" style="margin:4px 0 8px">Sem nenhuma tag marcada, envia para todos os contatos. Marque uma ou mais tags para segmentar.</p>'
+    +'<input id="bcTagSearch" placeholder="Procurar tag..." oninput="filterBcTags(this.value)" style="margin-bottom:8px">'
+    +'<div id="bcTagList" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px">'
+    +((d.tagStats&&d.tagStats.length)?d.tagStats.map(function(t){
+        return '<label class="badge neutral" data-tag-name="'+esc(t.tag.toLowerCase())+'" style="cursor:pointer;padding:8px 10px;display:inline-flex;gap:6px;align-items:center">'
+          +'<input type="checkbox" class="bcTagCheck" value="'+esc(t.tag)+'" onchange="updateBcPreview()" style="width:auto">'
+          +esc(t.tag)+' · '+t.total+' contato(s) · '+t.whatsapp+' no WhatsApp</label>';
+      }).join(''):'<span class="muted">Nenhuma tag ainda. Importe contatos com tags para segmentar.</span>')
+    +'</div>'
+    +'<p id="bcPreview" class="muted" style="font-weight:700">Destinatários: calculando...</p>'
     +(d.whatsappNumbers.length?'<label>Número de WhatsApp remetente</label><select id="bcNumber">'
       +d.whatsappNumbers.map(function(n){return '<option value="'+esc(n.id)+'">'+esc(n.label)+'</option>'}).join('')+'</select>'
       :'<div class="banner err">Nenhum número de WhatsApp cadastrado. Cadastre em Integrações → WhatsApp para disparar.</div>')
@@ -10176,6 +10224,26 @@ async function viewBroadcasts(el){
       }).join('')+'</table>'
       :'<p class="muted">Nenhuma campanha ainda.</p>')
     +'</div>';
+  updateBcPreview();
+}
+function filterBcTags(q){
+  q=(q||'').toLowerCase();
+  document.querySelectorAll('#bcTagList [data-tag-name]').forEach(function(el){
+    el.style.display=(!q||el.getAttribute('data-tag-name').includes(q))?'':'none';
+  });
+}
+function selectedBcTags(){
+  return Array.from(document.querySelectorAll('.bcTagCheck:checked')).map(function(x){return x.value});
+}
+async function updateBcPreview(){
+  var el=document.getElementById('bcPreview');if(!el)return;
+  var channel=document.getElementById('bcChannel')?document.getElementById('bcChannel').value:'whatsapp';
+  var tags=selectedBcTags();
+  try{
+    var d=await api(scoped('/api/broadcasts/preview'),{method:'POST',body:JSON.stringify({channel:channel,tags:tags})});
+    el.textContent='Destinatários: '+d.total+' contato(s)'+(tags.length?' nas tags '+tags.join(', '):' (todos)')
+      +' no '+(channel==='whatsapp'?'WhatsApp':'Instagram')+', já sem quem pediu para parar (opt-out).';
+  }catch(e){el.textContent='Destinatários: não consegui calcular agora.'}
 }
 async function importContacts(){
   var msg=document.getElementById('importMsg');
@@ -10201,7 +10269,7 @@ async function createBroadcast(){
     var d=await api(scoped('/api/broadcasts'),{method:'POST',body:JSON.stringify({
       name:document.getElementById('bcName').value,
       channel:document.getElementById('bcChannel').value,
-      tag:document.getElementById('bcTag').value,
+      tags:selectedBcTags(),
       whatsappNumberId:document.getElementById('bcNumber')?document.getElementById('bcNumber').value:'',
       message:document.getElementById('bcMessage').value,
       templateName:document.getElementById('bcTemplate').value,
@@ -10266,6 +10334,8 @@ async function createTemplate(){
 }
 
 var contactFilter={q:'',tag:''};
+function clearContactTag(){contactFilter.tag='';render()}
+function clearContactFilter(){contactFilter.tag='';contactFilter.q='';render()}
 async function viewContacts(el){
   var d=await api(scoped('/api/contacts'));
   var q=contactFilter.q.toLowerCase();
@@ -10284,11 +10354,21 @@ async function viewContacts(el){
     +'<label>ou cole a lista aqui</label><textarea id="csvText" rows="4" placeholder="nome;whatsapp;email;tags&#10;Maria Silva;11999998888;maria@email.com;vip"></textarea>'
     +'<button class="btn" onclick="importContacts()">Importar contatos</button>'
     +'<p id="importMsg" class="muted"></p></div>'
-    +'<div class="card"><div class="row"><div><h2 style="margin:0">Base ('+d.total+')</h2></div>'
+    +'<div class="card"><div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">'
+    +'<button class="btn '+(contactFilter.tag?'ghost':'')+' small" onclick="clearContactTag()">Todas ('+d.total+')</button>'
+    +((d.tagStats||[]).map(function(t){
+        return '<button class="btn '+(contactFilter.tag===t.tag?'':'ghost')+' small" data-tag="'+esc(t.tag)+'" onclick="contactFilter.tag=this.dataset.tag;render()">'
+          +esc(t.tag)+' ('+t.total+')</button>';
+      }).join(''))
+    +(contactFilter.tag?'<button class="btn ghost small" onclick="clearContactFilter()">Limpar filtro</button>':'')
+    +'</div>'
+    +'<p class="muted" style="margin:0 0 10px">Mostrando '+list.length+' de '+d.total+' contato(s)'
+    +(contactFilter.tag?' na tag <strong>'+esc(contactFilter.tag)+'</strong>':'')+'.</p>'
+    +'<div class="row"><div><h2 style="margin:0">Base ('+d.total+')</h2></div>'
     +'<div><input id="contactSearch" placeholder="Buscar por nome, WhatsApp ou e-mail" value="'+esc(contactFilter.q)+'" oninput="contactFilter.q=this.value;render()"></div>'
     +'<div><select onchange="contactFilter.tag=this.value;render()">'
     +'<option value="">Todas as tags</option>'
-    +d.tags.map(function(t){return '<option value="'+esc(t)+'"'+(contactFilter.tag===t?' selected':'')+'>'+esc(t)+'</option>'}).join('')
+    +(d.tagStats||[]).map(function(t){return '<option value="'+esc(t.tag)+'"'+(contactFilter.tag===t.tag?' selected':'')+'>'+esc(t.tag)+' ('+t.total+')</option>'}).join('')
     +'</select></div></div>'
     +(list.length?'<div style="overflow-x:auto"><table><tr><th>Nome</th><th>WhatsApp</th><th>E-mail</th><th>Tags</th><th>Origem</th><th>Consentimento</th><th></th></tr>'
       +list.slice(0,200).map(function(c){
