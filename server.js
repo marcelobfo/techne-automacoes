@@ -3133,6 +3133,28 @@ function asaasError(data, status) {
   const e = data && Array.isArray(data.errors) && data.errors[0];
   return e ? (e.description || e.code || 'Erro no Asaas') : `Asaas respondeu HTTP ${status}`;
 }
+function cleanAsaasKey(v) { return String(v || '').trim().replace(/^["']|["']$/g, '').replace(/\s+/g, ''); }
+async function testAsaasConnection(apiKey, environment) {
+  const key = cleanAsaasKey(apiKey);
+  const env = environment === 'production' ? 'production' : 'sandbox';
+  if (!key) return { status: 400, error: 'Informe a chave de API do Asaas antes de testar.' };
+  if (!key.startsWith('$aact_')) return { status: 400, error: 'Essa chave não parece ser do Asaas (ela começa com $aact_). Confira em Asaas → Integrações → API e cole a chave completa.' };
+  const base = process.env.ASAAS_API_BASE ? process.env.ASAAS_API_BASE.replace(/\/$/, '')
+    : (env === 'production' ? 'https://api.asaas.com/v3' : 'https://api-sandbox.asaas.com/v3');
+  let res;
+  try {
+    res = await fetch(base + '/customers?limit=1', { headers: { 'Content-Type': 'application/json', access_token: key, 'User-Agent': 'TechneAutomacoes/1.0' }, signal: AbortSignal.timeout(20000) });
+  } catch (err) {
+    console.error('[asaas] teste rede env=' + env + ':', err.message);
+    return { status: 503, error: 'Não consegui falar com o Asaas agora (rede). Tente de novo em instantes.' };
+  }
+  const data = await res.json().catch(() => ({}));
+  if (res.ok) return { status: 200, environment: env };
+  console.error('[asaas] teste recusado env=' + env + ' http=' + res.status);
+  const outro = env === 'production' ? 'Sandbox (teste)' : 'Produção';
+  if (res.status === 401 || res.status === 403) return { status: 400, error: 'O Asaas recusou a chave no ambiente ' + (env === 'production' ? 'Produção' : 'Sandbox') + ': ' + asaasError(data, res.status) + ' Se a chave é da sua conta real, selecione Produção; chave de teste só funciona em Sandbox. Confira também se colou a chave completa, sem espaços.' };
+  return { status: 400, error: 'O Asaas respondeu: ' + asaasError(data, res.status) };
+}
 function upsertPaymentRecord(workspaceId, payment, event) {
   if (!Array.isArray(db.payments)) db.payments = [];
   if (!Array.isArray(db.contacts)) db.contacts = [];
@@ -4714,7 +4736,7 @@ async function handleApi(req, res, url) {
       b.environment = body.environment === 'production' ? 'production' : 'sandbox';
       b.planName = String(body.planName || 'Plano Techne Automações').trim().slice(0, 120);
       b.planValue = Math.max(1, Number(body.planValue) || 147);
-      if (String(body.apiKey || '').trim()) b.apiKey = String(body.apiKey).trim();
+      if (cleanAsaasKey(body.apiKey)) b.apiKey = cleanAsaasKey(body.apiKey);
       if (body.clearApiKey) b.apiKey = '';
       if (String(body.webhookToken || '').trim()) b.webhookToken = String(body.webhookToken).trim();
       if (body.clearWebhookToken) b.webhookToken = '';
@@ -4747,14 +4769,10 @@ async function handleApi(req, res, url) {
       return sendJson(res, 200, { ok: true });
     }
     if (req.method === 'POST' && parts[3] === 'test') {
-      if (!b.apiKey) return sendJson(res, 400, { ok: false, error: 'Informe a chave de API do Asaas antes de testar.' });
-      try {
-        const r = await asaasFetch('/customers?limit=1');
-        if (!r.ok) return sendJson(res, 502, { ok: false, error: asaasError(r.data, r.status) });
-        return sendJson(res, 200, { ok: true, environment: b.environment });
-      } catch (err) {
-        return sendJson(res, 502, { ok: false, error: 'Falha de rede ao falar com o Asaas.' });
-      }
+      const body = await readBody(req).catch(() => ({}));
+      const r = await testAsaasConnection(cleanAsaasKey(body.apiKey) || b.apiKey, body.environment || b.environment);
+      if (r.status !== 200) return sendJson(res, r.status, { ok: false, error: r.error });
+      return sendJson(res, 200, { ok: true, environment: r.environment });
     }
     if (req.method === 'POST' && parts[3] === 'sync') {
       if (!b.apiKey) return sendJson(res, 400, { ok: false, error: 'Configure a chave do Asaas primeiro.' });
@@ -5452,9 +5470,11 @@ async function handleApi(req, res, url) {
       return sendJson(res, 403, { ok: false, error: 'Integrações são configuradas pela Techne. Fale com a gente para conectar uma ferramenta.' });
     }
     if (req.method === 'POST' && parts[2] === 'asaas' && parts[3] === 'test') {
-      const r = await workspaceAsaasFetch(workspace, '/customers?limit=1');
-      if (!r.ok) return sendJson(res, 502, { ok: false, error: r.error || asaasError(r.data, r.status) });
-      return sendJson(res, 200, { ok: true, environment: getIntegrations(workspace).asaas.environment });
+      const body = await readBody(req).catch(() => ({}));
+      const cfg = getIntegrations(workspace).asaas || {};
+      const r = await testAsaasConnection(cleanAsaasKey(body.apiKey) || cfg.apiKey, body.environment || cfg.environment);
+      if (r.status !== 200) return sendJson(res, r.status, { ok: false, error: r.error });
+      return sendJson(res, 200, { ok: true, environment: r.environment });
     }
     if (req.method === 'PUT' && !parts[2]) {
       const rawBody = await readBody(req);
@@ -5562,7 +5582,7 @@ async function handleApi(req, res, url) {
         }
       }
       if (body.asaas && typeof body.asaas === 'object') {
-        if (String(body.asaas.apiKey || '').trim()) it.asaas.apiKey = String(body.asaas.apiKey).trim();
+        if (cleanAsaasKey(body.asaas.apiKey)) it.asaas.apiKey = cleanAsaasKey(body.asaas.apiKey);
         if (body.asaas.clearApiKey) it.asaas.apiKey = '';
         it.asaas.environment = body.asaas.environment === 'production' ? 'production' : 'sandbox';
         if (body.asaas.webhookToken != null && String(body.asaas.webhookToken).trim()) {
@@ -8232,7 +8252,7 @@ function saveAsaas(){
     webhookToken:document.getElementById('asaasWhToken').value}},'Pronto! Asaas salvo.');
 }
 async function testAsaas(){
-  try{var d=await api(scoped('/api/integrations/asaas/test'),{method:'POST',body:'{}'});
+  try{var d=await api(scoped('/api/integrations/asaas/test'),{method:'POST',body:JSON.stringify({apiKey:document.getElementById('asaasKey').value,environment:document.getElementById('asaasEnv').value})});
     toast('Asaas conectado ('+(d.environment==='production'?'produção':'sandbox')+').');}catch(e){toast(e.message)}
 }
 async function viewIntegrations(el){
@@ -8833,7 +8853,7 @@ async function saveBilling(){
   }catch(e){toast(e.message)}
 }
 async function testBilling(){
-  try{var d=await api('/api/admin/billing/test',{method:'POST',body:'{}'});
+  try{var d=await api('/api/admin/billing/test',{method:'POST',body:JSON.stringify({apiKey:document.getElementById('billApiKey').value,environment:document.getElementById('billEnv').value})});
     toast('Asaas conectado ('+(d.environment==='production'?'produção':'sandbox')+').')}
   catch(e){toast(e.message)}
 }
