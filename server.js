@@ -847,29 +847,81 @@ function offHoursReply(workspace, conv) {
   conv.offHoursSentOn = today;
   return getIntegrations(workspace).businessHours.message || null;
 }
+/* ID do destinatário como a Meta espera: conversas do Instagram são
+ * gravadas com prefixo interno "ig:<id>" (webhook) — enviar o prefixo
+ * faz a Meta recusar ("recipient id" inválido). WhatsApp: só dígitos. */
+function channelRecipientId(conv) {
+  const raw = String((conv && conv.userId) || '').trim();
+  if (conv && conv.channel === 'whatsapp') return raw.replace(/\D/g, '');
+  return raw.replace(/^(ig|fb|messenger|sim):/i, '');
+}
+/* Erro da Meta traduzido para linguagem de cliente (com o código, para
+ * suporte). Nunca devolve "502" genérico sem explicação. */
+function friendlyMetaError(channel, data, status) {
+  const err = (data && data.error) || {};
+  const code = Number(err.code) || 0;
+  const sub = Number(err.error_subcode) || 0;
+  const detail = String(err.message || '').slice(0, 160);
+  const canal = channel === 'whatsapp' ? 'WhatsApp' : channel === 'messenger' ? 'Messenger' : 'Instagram';
+  let msg;
+  if (code === 190 || sub === 463 || sub === 467) {
+    msg = 'A conexão com o ' + canal + ' expirou ou foi revogada. Reconecte a conta em Instagram/Integrações e tente de novo.';
+  } else if (code === 10 || code === 200 || code === 294 || code === 3) {
+    msg = 'A Meta não autorizou o envio pelo ' + canal + ' (permissão pendente de aprovação ou conta sem acesso). Reconecte a conta; se continuar, fale com a Techne.';
+  } else if (code === 131047 || code === 131051 || code === 131026 || /24 hours|re-engagement|window/i.test(detail)) {
+    msg = 'A janela de 24 horas do WhatsApp fechou para esta conversa. Só dá para retomar com um modelo aprovado (Disparos) ou aguardando a pessoa escrever de novo.';
+  } else if (code === 100 || /recipient|not a valid|invalid.*id/i.test(detail)) {
+    msg = 'Não consegui identificar o destinatário desta conversa no ' + canal + '. Peça para a pessoa mandar uma nova mensagem e responda por ela.';
+  } else if (code === 551 || code === 1545041 || /not available|blocked/i.test(detail)) {
+    msg = 'A pessoa não está disponível para receber mensagem no ' + canal + ' agora (pode ter bloqueado ou desativado as mensagens).';
+  } else if (status === 429 || code === 4 || code === 17 || code === 32 || code === 613) {
+    msg = 'A Meta limitou os envios por alguns minutos. Aguarde um pouco e tente de novo.';
+  } else {
+    msg = 'A Meta recusou o envio pelo ' + canal + '. Tente de novo em instantes; se repetir, reconecte a conta.';
+  }
+  if (code) msg += ' (código ' + code + (detail ? ': ' + detail : '') + ')';
+  else if (detail) msg += ' (' + detail + ')';
+  return msg;
+}
 async function sendChannelMessage(workspace, conv, text) {
   try {
+    const recipientId = channelRecipientId(conv);
     if (conv.channel === 'whatsapp') {
       const number = allWhatsAppNumbers(workspace)[0];
-      if (!number) return { ok: false, error: 'Nenhum número de WhatsApp configurado.' };
-      const ok = await sendWhatsAppFromNumber(number, conv.userId, text, workspace);
-      return { ok, error: ok ? '' : 'A Meta recusou o envio no WhatsApp (janela de 24h?).' };
+      if (!number) return { ok: false, httpStatus: 400, error: 'Nenhum número de WhatsApp configurado neste espaço. Configure em Integrações antes de responder.' };
+      if (!recipientId) return { ok: false, httpStatus: 400, error: 'Esta conversa não tem um número de WhatsApp válido para responder.' };
+      const r = await sendWhatsAppDetailed(number, recipientId, text, workspace);
+      return r.ok ? { ok: true }
+        : { ok: false, httpStatus: 400, error: friendlyMetaError('whatsapp', r.data, r.status) };
     }
     if (conv.channel === 'messenger') {
       const token = workspace.instagram && workspace.instagram.accessToken;
-      if (!token) return { ok: false, error: 'Messenger sem token conectado.' };
-      const res = await fetch(`https://graph.facebook.com/${GRAPH_API_VERSION}/me/messages`, {
+      if (!token) return { ok: false, httpStatus: 400, error: 'Messenger sem conta conectada. Conecte a conta em Instagram/Integrações antes de responder.' };
+      if (!recipientId) return { ok: false, httpStatus: 400, error: 'Esta conversa não tem um destinatário válido no Messenger.' };
+      const res = await fetch(`${META_GRAPH_BASE}/${GRAPH_API_VERSION}/me/messages`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
-        body: JSON.stringify({ recipient: { id: conv.userId }, message: { text: String(text).slice(0, 1000) } }),
+        body: JSON.stringify({ recipient: { id: recipientId }, message: { text: String(text).slice(0, 1000) } }),
         signal: AbortSignal.timeout(15000),
       });
-      return { ok: res.ok, error: res.ok ? '' : 'A Meta recusou o envio no Messenger (HTTP ' + res.status + ').' };
+      const data = await res.json().catch(() => ({}));
+      return res.ok ? { ok: true }
+        : { ok: false, httpStatus: 400, error: friendlyMetaError('messenger', data, res.status) };
     }
     if (conv.channel === 'simulador') return { ok: true, simulated: true };
-    const data = await sendInstagramMessage(workspace, { id: conv.userId }, { text, buttons: [] });
-    return { ok: !(data && data.error), error: data && data.error ? 'A Meta recusou o envio no Instagram.' : '' };
-  } catch (err) { return { ok: false, error: 'Falha de rede ao enviar: ' + err.message }; }
+    const ig = normalizeInstagram(workspace.instagram);
+    if (!ig.accessToken || !ig.accountId) {
+      return { ok: false, httpStatus: 400, error: 'Instagram não conectado neste espaço. Conecte a conta na tela Instagram antes de responder.' };
+    }
+    if (!recipientId) return { ok: false, httpStatus: 400, error: 'Esta conversa não tem um destinatário válido no Instagram.' };
+    const data = await sendInstagramMessage(workspace, { id: recipientId }, { text, buttons: [] });
+    if (data && data.error) {
+      return { ok: false, httpStatus: 400, error: friendlyMetaError('instagram', data, data._status || 400) };
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, httpStatus: 503, error: 'Não consegui falar com a Meta agora (falha de rede). Sua mensagem não foi enviada; tente de novo em instantes.' };
+  }
 }
 
 /* ===== Vendas: catálogo + Pix Asaas do workspace ===== */
@@ -1108,16 +1160,22 @@ async function aiReply(workspace, userText, extraInstructions = '', conv = null)
 }
 
 /* Envia texto pelo WhatsApp Cloud API do workspace. Retorna {ok} sem lançar. */
-async function sendWhatsAppFromNumber(number, to, message, workspace) {
-  const res = await fetch(`https://graph.facebook.com/${GRAPH_API_VERSION}/${encodeURIComponent(number.phoneNumberId)}/messages`, {
+async function sendWhatsAppDetailed(number, to, message, workspace) {
+  const res = await fetch(`${META_GRAPH_BASE}/${GRAPH_API_VERSION}/${encodeURIComponent(number.phoneNumberId)}/messages`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + number.token },
-    body: JSON.stringify({ messaging_product: 'whatsapp', to, type: 'text',
+    body: JSON.stringify({ messaging_product: 'whatsapp', to: String(to).replace(/\D/g, ''), type: 'text',
       text: { body: String(message).slice(0, 1000) } }),
     signal: AbortSignal.timeout(15000),
   });
+  const data = await res.json().catch(() => ({}));
   if (res.ok && workspace) recordUsage(workspace, 'whatsapp_sent', { provider: 'whatsapp' });
-  return res.ok;
+  if (!res.ok) console.error('[whatsapp] envio recusado workspace=' + (workspace ? workspace.slug : '?') + ': ' + graphErrorDetail(data, res.status));
+  return { ok: res.ok, status: res.status, data };
+}
+async function sendWhatsAppFromNumber(number, to, message, workspace) {
+  const r = await sendWhatsAppDetailed(number, to, message, workspace);
+  return r.ok;
 }
 function allWhatsAppNumbers(workspace) {
   const it = getIntegrations(workspace);
@@ -1664,7 +1722,10 @@ async function sendInstagramMessage(workspace, recipient, { text, buttons }) {
     const { ok, status, data } = await graphFetch(`/${encodeURIComponent(ig.accountId)}/messages`, {
       method: 'POST', token, body: { recipient, message },
     });
-    if (!ok) console.error(`[instagram] erro ao enviar (workspace=${workspace.slug}):`, graphErrorDetail(data, status));
+    if (!ok) {
+      console.error(`[instagram] erro ao enviar (workspace=${workspace.slug}):`, graphErrorDetail(data, status));
+      if (data && typeof data === 'object') data._status = status;
+    }
     return data;
   } catch (err) {
     console.error(`[instagram] falha de rede ao enviar (workspace=${workspace.slug}):`, err.message);
@@ -2789,7 +2850,7 @@ async function sendBroadcast(bc) {
         let to = contact.phone;
         if (to.length <= 11) to = '55' + to;
         if (bc.templateName) {
-          const res = await fetch(`https://graph.facebook.com/${GRAPH_API_VERSION}/${encodeURIComponent(number.phoneNumberId)}/messages`, {
+          const res = await fetch(`${META_GRAPH_BASE}/${GRAPH_API_VERSION}/${encodeURIComponent(number.phoneNumberId)}/messages`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + number.token },
             body: JSON.stringify({ messaging_product: 'whatsapp', to, type: 'template',
@@ -2805,11 +2866,11 @@ async function sendBroadcast(bc) {
         if (!contact.instagramId || !workspace.instagram || !workspace.instagram.accessToken) {
           throw new Error('Contato sem Instagram vinculado.');
         }
-        const res = await fetch(`https://graph.facebook.com/${GRAPH_API_VERSION}/${encodeURIComponent(workspace.instagram.id)}/messages`, {
+        const res = await fetch(`${META_GRAPH_BASE}/${GRAPH_API_VERSION}/${encodeURIComponent(workspace.instagram.accountId)}/messages`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json',
             Authorization: 'Bearer ' + workspace.instagram.accessToken },
-          body: JSON.stringify({ recipient: { id: contact.instagramId }, message: { text: text.slice(0, 1000) } }),
+          body: JSON.stringify({ recipient: { id: String(contact.instagramId).replace(/^ig:/i, '') }, message: { text: text.slice(0, 1000) } }),
           signal: AbortSignal.timeout(15000) });
         ok = res.ok;
       }
@@ -3869,7 +3930,11 @@ async function handleApi(req, res, url) {
     const text = String(body.text || '').trim().slice(0, 1000);
     if (!text) return sendJson(res, 400, { ok: false, error: 'Escreva a mensagem.' });
     const sent = await sendChannelMessage(workspace, conv, text);
-    if (!sent.ok) return sendJson(res, 502, { ok: false, error: sent.error || 'Não foi possível enviar.' });
+    if (!sent.ok) {
+      audit(user, 'conversation.reply_failed', `Resposta manual não enviada (${conv.channel}) em "${workspace.name}": ${sent.error}`, workspace.id);
+      saveDb();
+      return sendJson(res, sent.httpStatus || 400, { ok: false, error: sent.error || 'Não foi possível enviar. Tente de novo em instantes.' });
+    }
     pushMessage(conv, 'bot', text);
     audit(user, 'conversation.reply', `Resposta manual enviada (${conv.channel}) em "${workspace.name}".`, workspace.id);
     saveDb();
