@@ -7004,7 +7004,7 @@ const PAGE = `<!doctype html>
 
   /* ---------- home / login: demonstração animada ---------- */
   .login-hero{justify-content:flex-start;gap:6px}
-  .demo{display:grid;grid-template-columns:300px 1fr;gap:26px;align-items:center;margin:26px 0 8px;max-width:760px}
+  .demo{margin:34px 0 8px}
   .demo-phone{background:#fff;color:#14213d;border-radius:26px;padding:16px 14px 18px;
     box-shadow:0 18px 44px rgba(0,0,0,.35);border:1px solid rgba(255,255,255,.2)}
   .demo-head{display:flex;align-items:center;gap:9px;padding-bottom:11px;border-bottom:1px solid var(--line);margin-bottom:12px}
@@ -7037,7 +7037,7 @@ const PAGE = `<!doctype html>
     padding:5px 11px;font-size:12.5px;font-weight:700;background:#fff}
   .demo-note{align-self:stretch;background:#f0fdf4;border:1px solid #bbf7d0;color:#166534;
     border-radius:12px;padding:9px 12px;font-size:12.5px;font-weight:700;line-height:1.45}
-  .demo-legend{display:grid;gap:13px}
+  .demo-legend{display:grid;grid-template-columns:repeat(4,1fr);gap:18px}
   .demo-legend div{display:flex;gap:11px;align-items:flex-start}
   .demo-legend .n{flex:none;width:24px;height:24px;border-radius:50%;background:rgba(255,255,255,.12);
     color:#fff;font-size:12px;font-weight:800;display:grid;place-items:center;margin-top:1px}
@@ -7142,7 +7142,8 @@ const PAGE = `<!doctype html>
     .login-hero{padding:30px 20px 26px}
     .login-hero h1{font-size:30px}
     .login-points{display:none}
-    .demo{grid-template-columns:1fr;gap:18px;margin-top:20px}
+    .demo{margin-top:24px}
+    .demo-legend{grid-template-columns:1fr 1fr;gap:16px}
     .demo-phone{max-width:330px;width:100%;margin:0 auto}
     .examples{grid-template-columns:1fr}
     .login-side{padding:22px 16px 40px;place-items:start center}
@@ -7297,7 +7298,7 @@ const PAGE = `<!doctype html>
     .btn-cta,.btn-ghost-dark{width:100%}
     .cta-row{flex-direction:column;align-items:stretch}
   }
-  /* home: hero em duas colunas + card do plano (padrao imagem social) */
+  /* home: hero em duas colunas, conversa do agente ao lado do texto (padrao imagem social); plano na secao de preco */
   .hero-grid{display:grid;grid-template-columns:minmax(0,1.05fr) minmax(320px,.95fr);
     gap:40px;align-items:center;margin-top:18px}
   .hero-copy h1{margin:0 0 18px}
@@ -7305,6 +7306,48 @@ const PAGE = `<!doctype html>
   .hero-points{display:flex;flex-wrap:wrap;gap:8px;margin-top:20px}
   .hero-points span{border:1px solid rgba(255,255,255,.2);color:#dbe4f0;border-radius:999px;
     padding:6px 13px;font-size:13px;font-weight:600}
+
+  .hero-chat{justify-self:end;width:100%;max-width:440px;background:#fff;color:#14213d;
+    border-radius:24px;padding:20px 20px 18px;box-shadow:0 24px 54px rgba(0,0,0,.38);
+    border:1px solid rgba(255,255,255,.25)}
+  .hero-chat-head{display:flex;align-items:center;gap:11px;padding-bottom:14px;
+    border-bottom:1px solid #e3e8ef;margin-bottom:14px}
+  .hero-chat-head .avatar{width:38px;height:38px;font-size:13px;flex:none}
+  .hero-chat-head b{font-size:15px;color:#14213d;display:block;line-height:1.25}
+  .hero-chat-head span{font-size:12.5px;color:#15803d;font-weight:700}
+  .hero-chat-head .live{margin-left:auto;background:#ecf6f8;color:#155e75;border:1px solid #c8e2e9;
+    border-radius:999px;padding:4px 11px;font-size:11px;font-weight:800;letter-spacing:.05em;text-transform:uppercase}
+  .hero-msgs{display:flex;flex-direction:column;gap:9px;min-height:292px}
+  .hero-step{opacity:0;transform:translateY(8px);animation:heroCycle 15s ease infinite}
+  .hero-step:nth-child(1){animation-delay:.4s}
+  .hero-step:nth-child(2){animation-delay:2.8s}
+  .hero-step:nth-child(3){animation-delay:5.2s}
+  .hero-step:nth-child(4){animation-delay:7.6s}
+  .hero-step:nth-child(5){animation-delay:10.2s}
+  @keyframes heroCycle{
+    0%{opacity:0;transform:translateY(8px)}
+    4%{opacity:1;transform:none}
+    89%{opacity:1;transform:none}
+    97%,100%{opacity:0;transform:translateY(-4px)}
+  }
+  .hero-client{align-self:flex-end;background:#0e7490;color:#fff;border-radius:16px;
+    border-bottom-right-radius:5px;padding:10px 14px;font-size:14px;line-height:1.5;max-width:88%}
+  .hero-agent{align-self:flex-start;background:#eef2f6;color:#14213d;border-radius:16px;
+    border-bottom-left-radius:5px;padding:10px 14px;font-size:14px;line-height:1.5;max-width:92%}
+  .hero-agent small{display:block;color:#0e7490;font-weight:800;font-size:11px;
+    letter-spacing:.04em;text-transform:uppercase;margin-bottom:3px}
+  .hero-pix{align-self:flex-start;width:min(300px,94%);background:#f7fbfc;border:1px solid #c8e2e9;
+    border-radius:16px;border-bottom-left-radius:5px;padding:13px 14px}
+  .hero-pix b{color:#14213d;font-size:14.5px;display:block}
+  .hero-pix span{color:#5b6b82;font-size:12.5px;line-height:1.45;display:block;margin:2px 0 10px}
+  .hero-pix .pix-btn{display:block;text-align:center;background:#15803d;color:#fff;border-radius:10px;
+    padding:10px 12px;font-size:13.5px;font-weight:800}
+  .hero-sale{align-self:stretch;background:#f0fdf4;border:1px solid #bbf7d0;color:#166534;
+    border-radius:13px;padding:11px 14px;font-size:13px;font-weight:800;line-height:1.45}
+  .hero-sale span{display:block;color:#3f7a55;font-weight:600;font-size:12.5px;margin-top:2px}
+  @media (prefers-reduced-motion:reduce){
+    .hero-step{animation:none;opacity:1;transform:none}
+  }
   .plan-card{background:#fff;color:#14213d;border-radius:20px;padding:28px 28px 24px;
     box-shadow:0 24px 54px rgba(0,0,0,.38);border:1px solid rgba(255,255,255,.25)}
   .plan-card .plan-tag{display:inline-block;background:#ecf6f8;color:#155e75;border:1px solid #c8e2e9;
@@ -7328,10 +7371,14 @@ const PAGE = `<!doctype html>
   .pricing-copy ul{color:#c3d2e4;line-height:1.9;padding-left:18px;margin:14px 0 0}
   @media (max-width:980px){
     .hero-grid{grid-template-columns:1fr;gap:28px}
+    .hero-chat{justify-self:start;max-width:480px}
     .pricing-wrap{grid-template-columns:1fr;gap:26px}
     .plan-card{max-width:480px}
   }
   @media (max-width:480px){
+    .demo-legend{grid-template-columns:1fr}
+    .hero-chat{padding:17px 15px 15px;border-radius:20px}
+    .hero-msgs{min-height:0}
     .plan-card{padding:22px 20px}
     .plan-price .val{font-size:46px}
     .hero-copy>p{font-size:16px}
@@ -7364,40 +7411,24 @@ const PAGE = `<!doctype html>
         <p class="cta-note">R$ 149/mês por empresa · sem fidelidade · automação oficial via API da Meta</p>
         <div class="hero-points"><span>Agente de IA</span><span>Pix no chat</span><span>Agendamento de posts</span><span>Leads organizados</span></div>
       </div>
-      <aside class="plan-card" aria-label="Plano Techne Automações">
-        <span class="plan-tag">Plano completo</span>
-        <h2>Techne Automações</h2>
-        <p class="plan-sub">Instagram e WhatsApp atendendo e vendendo sozinhos, em um painel só.</p>
-        <div class="plan-price"><span class="cur">R$</span><span class="val">149</span><span class="per">/mês</span></div>
-        <p class="plan-note">por empresa · sem fidelidade · cancele quando quiser</p>
-        <ul class="plan-list">
-          <li>Instagram e WhatsApp oficiais (API da Meta)</li>
-          <li>Agente de IA que atende no direct, comentários e WhatsApp</li>
-          <li>Fluxos automáticos com editor visual arrasta e solta</li>
-          <li>Agendamento de posts, Reels e carrosséis</li>
-          <li>Disparos segmentados por tag</li>
-          <li>Vendas com Pix direto no chat</li>
-          <li>Caixa de entrada unificada e alertas em tempo real</li>
-          <li>Leads organizados em Kanban, com tags e origem</li>
-        </ul>
-        <a href="/cadastro" class="btn-cta" style="text-decoration:none">Assinar agora →</a>
-        <p class="plan-safe">Cartão de crédito, Pix ou boleto · automação oficial, sem risco para a sua conta</p>
+      <aside class="hero-chat" aria-label="Conversa automática do agente de IA com um cliente">
+        <div class="hero-chat-head"><div class="avatar">TD</div>
+          <div><b>suaempresa</b><span>● Agente de IA online</span></div>
+          <span class="live">Ao vivo</span></div>
+        <div class="hero-msgs">
+          <div class="hero-step hero-client">Oi! Vi o post de vocês. Ainda tem disponível? 🙋</div>
+          <div class="hero-step hero-agent"><small>Agente de IA</small>Oi, Maria! Tem sim 😊 Quer que eu já reserve o seu?</div>
+          <div class="hero-step hero-client">Quero! Como faço para pagar?</div>
+          <div class="hero-step hero-pix"><b>Pix para fechar agora</b>
+            <span>Pagamento direto na conversa, sem sair do Instagram ou do WhatsApp.</span>
+            <span class="pix-btn">Pagar com Pix</span></div>
+          <div class="hero-step hero-sale">✓ Pagamento confirmado — venda fechada
+            <span>Lead salvo no painel, com nome e WhatsApp · você só acompanha</span></div>
+        </div>
       </aside>
     </div>
 
-    <div class="demo" aria-label="Demonstração animada de uma conversa automática">
-      <div class="demo-phone">
-        <div class="demo-head"><div class="avatar">TD</div>
-          <div><b>suaempresa</b><span>Direct do Instagram</span></div></div>
-        <div class="demo-msgs">
-          <div class="demo-step demo-comment"><small>Comentário no post</small>EU QUERO 🙋</div>
-          <div class="demo-step demo-bot">Oi! Vi seu comentário 😊 Quer receber os detalhes por aqui mesmo?</div>
-          <div class="demo-step demo-quick"><span>Quero saber mais</span><span>Falar com atendente</span></div>
-          <div class="demo-step demo-user">Quero saber mais</div>
-          <div class="demo-step demo-bot">Perfeito! Me passa seu WhatsApp com DDD que já te chamo por lá.</div>
-          <div class="demo-step demo-note">Lead capturado e salvo no painel · próximo post agendado para as 12h ✓</div>
-        </div>
-      </div>
+    <div class="demo" aria-label="Como a automação trabalha">
       <div class="demo-legend">
         <div><span class="n">1</span><div><b>Comentário com palavra-chave</b><span>“EU QUERO”, “AGENTE” ou a palavra que você definir.</span></div></div>
         <div><span class="n">2</span><div><b>Direct automático com botões</b><span>Resposta em segundos, mesmo fora do horário comercial.</span></div></div>
