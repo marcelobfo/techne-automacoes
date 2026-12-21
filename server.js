@@ -39,6 +39,9 @@ const META_APP_ID = process.env.META_APP_ID || '';
 const META_APP_SECRET = process.env.META_APP_SECRET || '';
 const META_REDIRECT_URI = process.env.META_REDIRECT_URI || '';
 const META_CONFIG_ID = process.env.META_CONFIG_ID || '';
+const META_WHATSAPP_CONFIG_ID = process.env.META_WHATSAPP_CONFIG_ID || '2365123007642952';
+const META_WHATSAPP_REDIRECT_URI = process.env.META_WHATSAPP_REDIRECT_URI ||
+  'https://automacoes.technedigital.com.br/auth/whatsapp/callback';
 const GRAPH_API_VERSION = process.env.GRAPH_API_VERSION || 'v27.0';
 // Base da Graph API; o override existe só para testes locais com mock.
 const META_GRAPH_BASE = (process.env.META_GRAPH_BASE || 'https://graph.facebook.com').replace(/\/$/, '');
@@ -122,7 +125,7 @@ function normalizeInstagram(ig) {
 function emptyIntegrations() {
   return {
     webhook: { url: '', events: ['lead.criado', 'conversa.iniciada'] },
-    whatsapp: { phoneNumberId: '', token: '', wabaId: '' },
+    whatsapp: { phoneNumberId: '', token: '', wabaId: '', label: '', displayPhone: '', verifiedName: '', method: '', connectedAt: null },
     whatsappNumbers: [],
     ai: { enabled: false, provider: 'openai', apiKey: '', model: '', instructions: '', goal: '', knowledge: '', knowledgeFiles: [],
       channels: { instagram: true, comments: false, whatsapp: false, messenger: false } },
@@ -202,6 +205,11 @@ function publicIntegrations(workspace) {
   return {
     webhook: { url: it.webhook.url, events: it.webhook.events, configured: Boolean(it.webhook.url) },
     whatsapp: { phoneNumberId: it.whatsapp.phoneNumberId, wabaId: it.whatsapp.wabaId || '', hasToken: Boolean(it.whatsapp.token),
+      label: it.whatsapp.label || '', displayPhone: it.whatsapp.displayPhone || '',
+      verifiedName: it.whatsapp.verifiedName || '', method: it.whatsapp.method || '',
+      connectedAt: it.whatsapp.connectedAt || null,
+      embedded: { appId: META_APP_ID, configId: META_WHATSAPP_CONFIG_ID,
+        configured: Boolean(META_APP_ID && META_WHATSAPP_CONFIG_ID) },
       configured: Boolean(it.whatsapp.phoneNumberId && it.whatsapp.token) },
     whatsappNumbers: (it.whatsappNumbers || []).map((n) => ({ id: n.id, label: n.label || '',
       phoneNumberId: n.phoneNumberId || '', wabaId: n.wabaId || '', hasToken: Boolean(n.token),
@@ -2193,6 +2201,64 @@ async function exchangeInstagramCode(code) {
   const accessToken = data.access_token;
   const accounts = await discoverInstagramAccounts(accessToken);
   return { accessToken, accounts };
+}
+
+
+/* Embedded Signup do WhatsApp: troca o code pelo token do usuário do
+ * sistema, assina o app na WABA e guarda como número principal.
+ * O token nunca sai na API pública nem vai para log. */
+async function connectWhatsAppEmbedded(workspace, user, input) {
+  const code = String((input && input.code) || '').trim();
+  const wabaId = String((input && (input.wabaId || input.waba_id)) || '').trim();
+  const phoneNumberId = String((input && (input.phoneNumberId || input.phone_number_id)) || '').trim();
+  if (!META_APP_ID || !META_APP_SECRET) {
+    const e = new Error('A conexão automática do WhatsApp ainda não está configurada no servidor. Fale com a Techne ou use a configuração manual.');
+    e.status = 400; throw e;
+  }
+  if (!code) { const e = new Error('A Meta não devolveu o código de autorização. Tente conectar de novo.'); e.status = 400; throw e; }
+  if (!/^\d{5,30}$/.test(wabaId) || !/^\d{5,30}$/.test(phoneNumberId)) {
+    const e = new Error('Não recebemos os dados da conta e do número do WhatsApp. Conclua todas as etapas na janela da Meta e tente de novo.');
+    e.status = 400; throw e;
+  }
+  const params = new URLSearchParams({ client_id: META_APP_ID, client_secret: META_APP_SECRET, code });
+  let exchange;
+  try { exchange = await graphFetch(`/oauth/access_token?${params.toString()}`); }
+  catch { const e = new Error('Não consegui falar com a Meta agora. Confira a conexão e tente de novo em instantes.'); e.status = 400; throw e; }
+  if (!exchange.ok || !exchange.data.access_token) {
+    console.error('[whatsapp] embedded signup troca de code recusada:', graphErrorDetail(exchange.data, exchange.status));
+    const e = new Error('A Meta não aceitou a autorização do WhatsApp. Tente conectar de novo; se repetir, fale com a Techne.');
+    e.status = 400; throw e;
+  }
+  const token = exchange.data.access_token;
+  let subscriptionOk = false; let subscriptionDetail = '';
+  try {
+    const sub = await graphFetch(`/${encodeURIComponent(wabaId)}/subscribed_apps`, { method: 'POST', token, form: {} });
+    subscriptionOk = Boolean(sub.ok && sub.data.success !== false);
+    if (!subscriptionOk) subscriptionDetail = graphErrorDetail(sub.data, sub.status);
+  } catch (err) { subscriptionDetail = err.message; }
+  let displayPhone = ''; let verifiedName = '';
+  try {
+    const info = await graphFetch(`/${encodeURIComponent(phoneNumberId)}?fields=display_phone_number,verified_name`, { token });
+    if (info.ok) { displayPhone = info.data.display_phone_number || ''; verifiedName = info.data.verified_name || ''; }
+  } catch { /* dados do número são complementares */ }
+  const it = getIntegrations(workspace);
+  it.whatsapp = { ...it.whatsapp, phoneNumberId, wabaId, token,
+    label: verifiedName || displayPhone || 'WhatsApp', displayPhone, verifiedName,
+    method: 'embedded_signup', connectedAt: now() };
+  audit(user, 'whatsapp.embedded_connected',
+    `WhatsApp conectado via Embedded Signup em "${workspace.name}"` +
+    (displayPhone ? ` (${displayPhone})` : '') +
+    (subscriptionOk ? '; app assinado na WABA.' : '; assinatura na WABA pendente.'), workspace.id);
+  saveDb();
+  console.log(`[whatsapp] embedded signup workspace=${workspace.slug}: conectado, assinatura=${subscriptionOk ? 'ok' : 'pendente'}`);
+  return { subscriptionOk, subscriptionDetail: subscriptionOk ? '' : 'Número conectado, mas a assinatura de webhooks ficou pendente. Reconecte ou fale com a Techne se as mensagens não chegarem.' };
+}
+function disconnectWhatsApp(workspace, user) {
+  const it = getIntegrations(workspace);
+  it.whatsapp = { phoneNumberId: '', token: '', wabaId: '', label: '', displayPhone: '',
+    verifiedName: '', method: '', connectedAt: null };
+  audit(user, 'whatsapp.disconnected', `WhatsApp desconectado em "${workspace.name}" (credenciais locais removidas).`, workspace.id);
+  saveDb();
 }
 
 /*
@@ -6792,7 +6858,7 @@ async function handleApi(req, res, url) {
       return sendJson(res, 200, {
         schedules: list,
         instagramConnected: ig.status === 'connected' && Boolean(ig.accountId),
-        instagramUsername: ig.username || '',
+        instagramUsername: ig.username || '', instagramProfilePictureUrl: ig.profilePictureUrl || '',
       });
     }
     if (req.method === 'POST' && !parts[2]) {
@@ -6866,14 +6932,34 @@ async function handleApi(req, res, url) {
     if (req.method === 'GET' && !parts[2]) {
       const pub = publicIntegrations(workspace);
       const limited = clientRoleOf(user) === 'owner'
-        ? { asaas: pub.asaas, emailSmtp: pub.emailSmtp, googlePlaces: pub.googlePlaces, quickReplies: pub.quickReplies }
+        ? { whatsapp: pub.whatsapp, asaas: pub.asaas, emailSmtp: pub.emailSmtp, googlePlaces: pub.googlePlaces, quickReplies: pub.quickReplies }
         : { quickReplies: pub.quickReplies };
       return sendJson(res, 200, { integrations: isAdminUser ? pub : limited });
     }
     if (!isAdminUser && !(req.method === 'PUT' && !parts[2]) &&
         !(req.method === 'POST' && parts[2] === 'asaas' && parts[3] === 'test') &&
+        !(req.method === 'POST' && parts[2] === 'whatsapp' && ['embedded-connect', 'disconnect'].includes(parts[3])) &&
         !(req.method === 'POST' && parts[2] === 'email' && parts[3] === 'test')) {
       return sendJson(res, 403, { ok: false, error: 'Integrações são configuradas pela Techne. Fale com a gente para conectar uma ferramenta.' });
+    }
+    if (req.method === 'POST' && parts[2] === 'whatsapp' && parts[3] === 'embedded-connect') {
+      if (!isAdminUser && clientRoleOf(user) !== 'owner') {
+        return sendJson(res, 403, { ok: false, error: 'Só o dono da conta conecta o WhatsApp.' });
+      }
+      const body = await readBody(req).catch(() => ({}));
+      try {
+        const result = await connectWhatsAppEmbedded(workspace, user, body);
+        return sendJson(res, 200, { ok: true, ...result, integrations: publicIntegrations(workspace) });
+      } catch (err) {
+        return sendJson(res, err.status || 400, { ok: false, error: err.message });
+      }
+    }
+    if (req.method === 'POST' && parts[2] === 'whatsapp' && parts[3] === 'disconnect') {
+      if (!isAdminUser && clientRoleOf(user) !== 'owner') {
+        return sendJson(res, 403, { ok: false, error: 'Só o dono da conta desconecta o WhatsApp.' });
+      }
+      disconnectWhatsApp(workspace, user);
+      return sendJson(res, 200, { ok: true, integrations: publicIntegrations(workspace) });
     }
     if (req.method === 'POST' && parts[2] === 'email' && parts[3] === 'test') {
       if (!isAdminUser && clientRoleOf(user) !== 'owner') {
@@ -6900,7 +6986,8 @@ async function handleApi(req, res, url) {
     if (req.method === 'PUT' && !parts[2]) {
       const rawBody = await readBody(req);
       const body = isAdminUser ? rawBody
-        : { asaas: rawBody.asaas, quickReplies: rawBody.quickReplies,
+        : { whatsapp: clientRoleOf(user) === 'owner' ? rawBody.whatsapp : undefined,
+            asaas: rawBody.asaas, quickReplies: rawBody.quickReplies,
             googlePlaces: clientRoleOf(user) === 'owner' ? rawBody.googlePlaces : undefined,
             emailSmtp: clientRoleOf(user) === 'owner' ? rawBody.emailSmtp : undefined };
       const it = getIntegrations(workspace);
@@ -6956,8 +7043,8 @@ async function handleApi(req, res, url) {
         it.whatsapp.phoneNumberId = String(body.whatsapp.phoneNumberId || '').trim().slice(0, 64);
         it.whatsapp.wabaId = String(body.whatsapp.wabaId || '').trim().slice(0, 64);
         const token = String(body.whatsapp.token || '').trim();
-        if (token) it.whatsapp.token = token; // vazio mantém o atual
-        if (body.whatsapp.clearToken) it.whatsapp.token = '';
+        if (token) { it.whatsapp.token = token; it.whatsapp.method = 'manual'; it.whatsapp.connectedAt = now(); }
+        if (body.whatsapp.clearToken) { it.whatsapp.token = ''; it.whatsapp.method = ''; it.whatsapp.connectedAt = null; }
         changed.push('whatsapp');
       }
       if (body.ai && typeof body.ai === 'object') {
@@ -8458,7 +8545,7 @@ var HELP_TEXTS={
 'agendamentos':{t:'Agendamentos',h:'<p>Programe Reels, posts e carrosséis: a plataforma publica sozinha no Instagram conectado, no horário escolhido, e também na Página do Facebook vinculada se a opção estiver marcada.</p><p>Envie o arquivo do seu aparelho ou cole um link público. Na prévia você vê como o post vai ficar.</p><p><strong>Carrossel:</strong> envie de 2 a 10 imagens de uma vez (ou cole um link por linha). A ordem dos slides é a ordem da lista; use as setas nas miniaturas para trocar.</p><p><strong>Capa do Reel:</strong> opcional. Envie uma imagem de capa ou informe em qual segundo do vídeo fica a capa. Se os dois forem preenchidos, vale a imagem de capa.</p><p>Depois de publicado, as métricas (visualizações, curtidas, comentários) aparecem aqui para você saber o que mais rendeu.</p>'},
 'criativo-post':{t:'Criar post com IA',h:'<p>Descreva o post do seu negócio (ex.: “sexta da pizza, foto apetitosa, promoção de hoje”) e a IA cria a imagem e a legenda já com o nome da empresa.</p><p>Você pode gerar um post só ou uma sequência de vários dias. Confira a prévia, ajuste a legenda se quiser e agende.</p>'},
 'webhook':{t:'Webhook de saída',h:'<p>Avisamos outra ferramenta (POST JSON) quando um lead é criado/atualizado ou uma conversa começa.</p><ol><li>Cole a URL de destino da ferramenta.</li><li>Marque os eventos que quer receber.</li><li>Salve e clique em <strong>Enviar teste</strong> para conferir a chegada.</li></ol>'},
-'whatsapp':{t:'WhatsApp (Meta Cloud API)',h:'<p>Envie mensagem para os leads direto da tela de Leads, pelo número oficial da empresa. Texto livre só dentro da janela de 24h desde a última mensagem do cliente; fora dela, use um template aprovado.</p><p>Onde pegar os dados: no app da Meta, em WhatsApp → Configuração da API, ficam o <strong>Phone number ID</strong> e o <strong>ID da conta (WABA)</strong>. O token permanente é gerado em Configurações do negócio → Usuários do sistema, com as permissões de mensagens e gerenciamento do WhatsApp.</p><p>Você pode cadastrar vários números: com o canal WhatsApp ligado no agente de IA, ele responde em todos eles.</p>'},
+'whatsapp':{t:'WhatsApp (Meta Cloud API)',h:'<p><strong>Conectar WhatsApp</strong> abre a janela oficial da Meta: entre com o Facebook da empresa, escolha ou crie a conta WhatsApp Business e o número. A plataforma guarda a conexão com segurança, sem você copiar token. A configuração manual continua como alternativa.</p><p>Envie mensagem para os leads direto da tela de Leads, pelo número oficial da empresa. Texto livre só dentro da janela de 24h desde a última mensagem do cliente; fora dela, use um template aprovado.</p><p>Onde pegar os dados: no app da Meta, em WhatsApp → Configuração da API, ficam o <strong>Phone number ID</strong> e o <strong>ID da conta (WABA)</strong>. O token permanente é gerado em Configurações do negócio → Usuários do sistema, com as permissões de mensagens e gerenciamento do WhatsApp.</p><p>Você pode cadastrar vários números: com o canal WhatsApp ligado no agente de IA, ele responde em todos eles.</p>'},
 'agente-ia':{t:'Agente de IA',h:'<p>Quando nenhuma campanha casar com a mensagem, a IA responde com as instruções da empresa. Campanhas têm prioridade sobre a IA.</p><ol><li>Escolha o provedor e cole a chave dele (fica guardada sem exibição).</li><li>Marque os canais: Instagram, comentários, WhatsApp e Messenger.</li><li>Escreva as instruções e a meta da conversa.</li><li>Alimente a base de conhecimento: quanto mais completa, menos a IA inventa. Atualize quando preços ou regras mudarem.</li></ol><p>Arquivos da base: textos, tabelas de preço, cardápio e FAQ em .txt, .md, .csv ou .json, até 10. O agente busca o trecho certo para cada pergunta.</p><p>Webhooks já cadastrados no app da Meta: WhatsApp <code>/webhook/whatsapp</code> e Messenger <code>/webhook/messenger</code>, com o mesmo token de verificação do Instagram.</p>'},
 'asaas-vendas':{t:'Asaas — vendas pelo chat',h:'<p>Sua chave do Asaas para gerar Pix na conversa e receber direto na sua conta. Cada empresa usa a sua chave.</p><ol><li>No Asaas, em <strong>Integrações → API</strong>, copie a chave e cole aqui.</li><li>Escolha o ambiente: sandbox para testar, produção para valer.</li><li>Crie um token de webhook aqui e cadastre no Asaas, em <strong>Integrações → Webhooks</strong>, esta URL com o mesmo token e os eventos de pagamento:</li></ol><p><code>{url}</code></p><p>É esse webhook que avisa a plataforma quando o Pix é pago. Depois clique em <strong>Testar conexão</strong>.</p>'},
 'atendimento':{t:'Follow-up, horário e respostas rápidas',h:'<p><strong>Follow-up:</strong> quem parou de responder recebe uma mensagem de retomada depois das horas escolhidas, uma vez por rodada e dentro da janela de 24h.</p><p><strong>Horário de atendimento:</strong> fora do horário e dos dias marcados, o cliente recebe a mensagem configurada, uma vez por conversa ao dia.</p><p><strong>Respostas rápidas:</strong> textos prontos, um por linha, que aparecem na Caixa de entrada para responder com um clique.</p>'},
@@ -9963,8 +10050,13 @@ function igPreview(sch){
       +'<div class="ig-placeholder">Não conseguimos carregar essa imagem.<br>Confira se o link está público.</div>';
   }
   var when=sch.scheduledAt?fmtDate(sch.scheduledAt):'';
+  var curWs=(state.me.workspaces||[]).find(function(w){return w.id===state.workspaceId})||state.me.workspace||{};
+  var pic=state.igProfilePictureUrl||(curWs.instagram&&curWs.instagram.profilePictureUrl)||'';
+  var avatar='<div class="ig-avatar" style="position:relative;overflow:hidden">'+esc(initials(user.replace(/[._]/g,' ')))
+    +(pic?'<img src="'+esc(pic)+'" alt="Foto do perfil conectado" onerror="this.remove()" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover">':'')
+    +'</div>';
   return '<div class="ig-preview">'
-    +'<div class="ig-head"><div class="ig-avatar">'+esc(initials(user.replace(/[._]/g,' ')))+'</div>'
+    +'<div class="ig-head">'+avatar
     +'<div><div class="ig-user">'+esc(user)+'</div>'
     +'<div class="ig-sub">'+(sch.type==='reel'?'Vídeo · Reel':'Publicação do feed')+'</div></div>'
     +'<span class="badge neutral ig-type">'+typeLabel+'</span></div>'
@@ -10224,7 +10316,7 @@ async function refreshScheduleMetrics(force){
 }
 function sortSchedules(mode){state.scheduleSort=mode;render()}
 async function viewSchedules(el){
-  var d=await api(scoped('/api/schedules'));state.schedules=d.schedules;state.igUsername=d.instagramUsername||'';
+  var d=await api(scoped('/api/schedules'));state.schedules=d.schedules;state.igUsername=d.instagramUsername||'';state.igProfilePictureUrl=d.instagramProfilePictureUrl||'';
   if(state.editingSchedule!==null)return viewScheduleEditor(el);
   var stale=d.schedules.some(function(sch){
     return sch.status==='publicado'&&sch.mediaId&&
@@ -10513,11 +10605,109 @@ async function testAsaas(){
   try{var d=await api(scoped('/api/integrations/asaas/test'),{method:'POST',body:JSON.stringify({apiKey:document.getElementById('asaasKey').value,environment:document.getElementById('asaasEnv').value})});
     toast('Asaas conectado ('+(d.environment==='production'?'produção':'sandbox')+').');}catch(e){toast(e.message)}
 }
+
+function whatsappCard(it,showNumbers){
+  var wa=it.whatsapp||{};var emb=wa.embedded||{};
+  var status=wa.configured
+    ? '<p class="muted" style="line-height:1.6;margin:8px 0">Conectado'+(wa.method==='embedded_signup'?' via Embedded Signup':' manualmente')
+      +(wa.displayPhone?' · <strong>'+esc(wa.displayPhone)+'</strong>':'')
+      +(wa.verifiedName?' · '+esc(wa.verifiedName):'')
+      +(wa.wabaId?'<br>Conta WhatsApp Business (WABA): <code>'+esc(wa.wabaId)+'</code>':'')+'</p>'
+    : '<p class="muted" style="line-height:1.6;margin:8px 0">Conecte o número oficial da empresa pela janela da Meta, sem copiar token. Você entra com o Facebook da empresa e escolhe a conta e o número do WhatsApp.</p>';
+  return '<div class="card"><div class="row"><div><h2>WhatsApp '+infoBtn('whatsapp')+'</h2></div>'
+    +'<div style="flex:0 0 auto">'+intStatus(wa.configured)+'</div></div>'
+    +status
+    +'<div style="display:flex;gap:9px;flex-wrap:wrap;margin:10px 0">'
+    +'<button class="btn" id="waConnectBtn" data-app-id="'+esc(emb.appId||'')+'" data-config-id="'+esc(emb.configId||'')+'" onclick="connectWhatsAppEmbedded()">'
+    +(wa.configured?'Reconectar WhatsApp':'Conectar WhatsApp')+'</button>'
+    +(wa.configured?'<button class="btn ghost" onclick="disconnectWhatsApp()">Desconectar</button>':'')
+    +'<button class="btn ghost" onclick="testIntegration(\\'whatsapp\\')">Testar conexão</button></div>'
+    +'<details style="margin-top:12px"><summary style="cursor:pointer;font-weight:700">Configuração manual (alternativa)</summary>'
+    +'<label>Phone number ID</label><input id="waPhoneId" value="'+esc(wa.phoneNumberId||'')+'" placeholder="ex.: 123456789012345">'
+    +'<label>ID da conta WhatsApp Business (WABA)</label><input id="waWabaId" value="'+esc(wa.wabaId||'')+'" placeholder="Necessário para listar/criar templates aprovados">'
+    +'<label>Token de acesso</label><input id="waToken" type="password" autocomplete="off" placeholder="'
+    +(wa.hasToken?'Token configurado — deixe vazio para manter':'Cole o token da Cloud API')+'">'
+    +(showNumbers
+      ? '<h3 style="margin:18px 0 6px">Outros números de WhatsApp</h3>'
+        +'<div id="waNumbers">'+(it.whatsappNumbers||[]).map(function(n,i){
+            return '<div class="row" style="margin-bottom:8px" data-wa-row="'+i+'">'
+              +'<div><input data-wa-label="'+i+'" value="'+esc(n.label)+'" placeholder="Nome (ex.: Vendas)"></div>'
+              +'<div><input data-wa-id="'+i+'" value="'+esc(n.phoneNumberId)+'" placeholder="Phone number ID"></div>'
+              +'<div><input data-wa-token="'+i+'" type="password" autocomplete="off" placeholder="'
+              +(n.hasToken?'Token configurado — vazio mantém':'Token da Meta')+'"></div>'
+              +'<div><input data-wa-waba="'+i+'" value="'+esc(n.wabaId||'')+'" placeholder="WABA ID (templates)"></div></div>';
+          }).join('')+'</div>'
+        +'<button class="btn ghost small" onclick="addWaNumber()">+ Adicionar número</button>'
+      : '')
+    +'<div style="display:flex;gap:9px;flex-wrap:wrap;margin-top:14px">'
+    +'<button class="btn" onclick="saveWhatsapp()">Salvar manual</button></div>'
+    +'</details></div>';
+}
+var waEmbeddedSession=null;var WA_EMBEDDED_CONFIG_FALLBACK='2365123007642952';
+window.addEventListener('message',function(event){
+  if(event.origin!=='https://www.facebook.com'&&event.origin!=='https://facebook.com')return;
+  try{
+    var data=typeof event.data==='string'?JSON.parse(event.data):event.data;
+    if(data&&data.type==='WA_EMBEDDED_SIGNUP'){
+      if(data.event==='FINISH'||data.event==='FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING'){
+        waEmbeddedSession=data.data||{};
+      }else if(data.event==='CANCEL'){
+        toast('Conexão do WhatsApp cancelada. Você pode tentar de novo quando quiser.');
+      }else if(data.event==='ERROR'){
+        toast('A Meta não concluiu a conexão do WhatsApp. Tente de novo.');
+      }
+    }
+  }catch(e){}
+});
+function loadFacebookSdk(appId){
+  return new Promise(function(resolve,reject){
+    if(window.FB){resolve(window.FB);return}
+    window.fbAsyncInit=function(){
+      window.FB.init({appId:appId,autoLogAppEvents:true,xfbml:false,version:'v27.0'});
+      resolve(window.FB);
+    };
+    var js=document.createElement('script');
+    js.src='https://connect.facebook.net/pt_BR/sdk.js';js.async=true;js.defer=true;js.crossOrigin='anonymous';
+    js.onerror=function(){reject(new Error('Não consegui carregar a janela da Meta. Confira a conexão e tente de novo.'))};
+    document.head.appendChild(js);
+  });
+}
+async function connectWhatsAppEmbedded(){
+  var btn=document.getElementById('waConnectBtn');
+  var appId=btn?btn.dataset.appId:'';var configId=(btn&&btn.dataset.configId)||WA_EMBEDDED_CONFIG_FALLBACK;
+  if(!appId||!configId){toast('A conexão automática do WhatsApp ainda não está configurada. Fale com a Techne ou use a configuração manual.');return}
+  waEmbeddedSession=null;
+  try{
+    var FB=await loadFacebookSdk(appId);
+    FB.login(function(response){
+      (async function(){
+        var code=response&&response.authResponse&&response.authResponse.code;
+        if(!code){toast('Conexão do WhatsApp não concluída. Tente de novo quando quiser.');return}
+        for(var i=0;i<10&&!waEmbeddedSession;i++)await new Promise(function(r){setTimeout(r,300)});
+        var sess=waEmbeddedSession||{};
+        try{
+          var d=await api(scoped('/api/integrations/whatsapp/embedded-connect'),{method:'POST',
+            body:JSON.stringify({code:code,wabaId:sess.waba_id||'',phoneNumberId:sess.phone_number_id||''})});
+          toast(d.subscriptionDetail||'WhatsApp conectado! Já pode usar no agente, disparos e templates.');
+          render();
+        }catch(e){toast(e.message)}
+      })();
+    },{config_id:configId,response_type:'code',override_default_response_type:true,
+      extras:{sessionInfoVersion:3,setup:{}}});
+  }catch(e){toast(e.message)}
+}
+async function disconnectWhatsApp(){
+  if(!confirm('Desconectar o WhatsApp desta plataforma? Isso remove só as credenciais guardadas aqui; sua conta e número continuam existindo na Meta.'))return;
+  try{
+    await api(scoped('/api/integrations/whatsapp/disconnect'),{method:'POST',body:'{}'});
+    toast('WhatsApp desconectado da plataforma.');render();
+  }catch(e){toast(e.message)}
+}
 async function viewIntegrations(el){
   var d=await api(scoped('/api/integrations'));var it=d.integrations;
   if(!isAdmin()){
-    el.innerHTML='<h1>Integrações</h1><p class="subtitle">Configure aqui o recebimento das suas vendas pelo chat.</p>'
-      +'<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr))">'+asaasCard(it)+emailSmtpCard(it)+placesCard(it)+'</div>';
+    el.innerHTML='<h1>Integrações</h1><p class="subtitle">Conecte seu WhatsApp e configure o recebimento das suas vendas pelo chat.</p>'
+      +'<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr))">'+whatsappCard(it,false)+asaasCard(it)+emailSmtpCard(it)+placesCard(it)+'</div>';
     return;
   }
   var ev=function(name,label){
@@ -10543,26 +10733,7 @@ async function viewIntegrations(el){
     +'<button class="btn" onclick="saveWebhook()">Salvar</button>'
     +'<button class="btn ghost" onclick="testIntegration(\\'webhook\\')">Enviar teste</button></div></div>'
 
-    +'<div class="card"><div class="row"><div><h2>WhatsApp (Meta Cloud API) '+infoBtn('whatsapp')+'</h2>'
-    +'</div>'
-    +'<div style="flex:0 0 auto">'+intStatus(it.whatsapp.configured)+'</div></div>'
-    +'<label>Phone number ID</label><input id="waPhoneId" value="'+esc(it.whatsapp.phoneNumberId)+'" placeholder="ex.: 123456789012345">'
-    +'<label>ID da conta WhatsApp Business (WABA)</label><input id="waWabaId" value="'+esc(it.whatsapp.wabaId||'')+'" placeholder="Necessário para listar/criar templates aprovados">'
-    +'<label>Token de acesso</label><input id="waToken" type="password" autocomplete="off" placeholder="'
-    +(it.whatsapp.hasToken?'Token configurado — deixe vazio para manter':'Cole o token da Cloud API')+'">'
-    +'<h3 style="margin:18px 0 6px">Outros números de WhatsApp</h3>'
-    +'<div id="waNumbers">'+(it.whatsappNumbers||[]).map(function(n,i){
-        return '<div class="row" style="margin-bottom:8px" data-wa-row="'+i+'">'
-          +'<div><input data-wa-label="'+i+'" value="'+esc(n.label)+'" placeholder="Nome (ex.: Vendas)"></div>'
-          +'<div><input data-wa-id="'+i+'" value="'+esc(n.phoneNumberId)+'" placeholder="Phone number ID"></div>'
-          +'<div><input data-wa-token="'+i+'" type="password" autocomplete="off" placeholder="'
-          +(n.hasToken?'Token configurado — vazio mantém':'Token da Meta')+'"></div>'
-          +'<div><input data-wa-waba="'+i+'" value="'+esc(n.wabaId||'')+'" placeholder="WABA ID (templates)"></div></div>';
-      }).join('')+'</div>'
-    +'<button class="btn ghost small" onclick="addWaNumber()">+ Adicionar número</button>'
-    +'<div style="display:flex;gap:9px;flex-wrap:wrap;margin-top:14px">'
-    +'<button class="btn" onclick="saveWhatsapp()">Salvar</button>'
-    +'<button class="btn ghost" onclick="testIntegration(\\'whatsapp\\')">Testar conexão</button></div></div>'
+    +whatsappCard(it,true)
 
     +'<div class="card"><div class="row"><div><h2>Agente de IA '+infoBtn('agente-ia')+'</h2>'
     +'</div>'
@@ -12611,6 +12782,10 @@ async function handleRequest(req, res) {
     if (url.pathname === '/webhook/instagram') return await handleWebhook(req, res, url);
     if (url.pathname === '/auth/instagram/connect') return handleInstagramConnect(req, res, url);
     if (url.pathname === '/auth/instagram/callback') return await handleInstagramCallback(req, res, url);
+    if (url.pathname === '/auth/whatsapp/callback') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end('<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><title>WhatsApp — Techne Automações</title></head><body style="font-family:system-ui,sans-serif;padding:32px;text-align:center"><h1>Quase lá</h1><p>Volte para a Techne Automações para concluir a conexão do WhatsApp.</p><script>try{window.close()}catch(e){}</script></body></html>');
+    }
     if (url.pathname === '/privacidade' || url.pathname === '/privacidade/') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(privacyPageHtml());
