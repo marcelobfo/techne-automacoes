@@ -21,6 +21,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { URL } = require('url');
 const { AsyncLocalStorage } = require('async_hooks');
+const { execFile } = require('child_process');
 const auditContext = new AsyncLocalStorage();
 
 /* ================================================================== */
@@ -2517,6 +2518,146 @@ function publicBaseUrl(req) {
   return proto + '://' + safeHost;
 }
 
+
+/* ===== Compactação de mídia e limpeza pós-publicação =====
+ * Imagem: no máximo 1080x1350 sem distorcer/cortar, JPEG qualidade alta.
+ * Vídeo: H.264 CRF 22, no máximo 1080x1920, AAC 128k, faststart.
+ * Se o resultado não ficar menor (e já estiver no formato/tamanho),
+ * mantém o original. Sem ffmpeg, upload segue como antes. */
+let ffmpegChecked = null;
+function runTool(cmd, args, timeoutMs) {
+  return new Promise((resolve) => {
+    execFile(cmd, args, { timeout: timeoutMs || 120000, maxBuffer: 4 * 1024 * 1024 },
+      (err, stdout, stderr) => resolve({ ok: !err, stdout: String(stdout || ''), stderr: String(stderr || '') }));
+  });
+}
+async function ffmpegAvailable() {
+  if (ffmpegChecked !== null) return ffmpegChecked;
+  const r = await runTool(process.env.FFMPEG_PATH || 'ffmpeg', ['-version'], 10000);
+  ffmpegChecked = r.ok;
+  if (!r.ok) console.log('[media] ffmpeg indisponível: upload sem compactação.');
+  return ffmpegChecked;
+}
+async function probeMedia(filePath) {
+  const r = await runTool(process.env.FFPROBE_PATH || 'ffprobe',
+    ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height,codec_name',
+     '-show_entries', 'format=duration', '-of', 'json', filePath], 30000);
+  try {
+    const j = JSON.parse(r.stdout || '{}');
+    const st = (j.streams || [])[0] || {};
+    return { width: Number(st.width) || 0, height: Number(st.height) || 0,
+      codec: st.codec_name || '', duration: Number(j.format && j.format.duration) || 0 };
+  } catch { return { width: 0, height: 0, codec: '', duration: 0 }; }
+}
+async function makeThumb(sourcePath, kind) {
+  if (!(await ffmpegAvailable())) return '';
+  const thumbName = crypto.randomBytes(24).toString('hex') + '.jpg';
+  const thumbPath = path.join(MEDIA_DIR, thumbName);
+  const args = kind === 'video'
+    ? ['-y', '-ss', '1', '-i', sourcePath, '-frames:v', '1',
+       '-vf', 'scale=360:-2', '-q:v', '5', thumbPath]
+    : ['-y', '-i', sourcePath, '-vf', 'scale=360:-2', '-q:v', '5', thumbPath];
+  const r = await runTool(process.env.FFMPEG_PATH || 'ffmpeg', args, 60000);
+  if (!r.ok || !fs.existsSync(thumbPath) || fs.statSync(thumbPath).size === 0) {
+    await fs.promises.unlink(thumbPath).catch(() => {});
+    return '';
+  }
+  await fs.promises.chmod(thumbPath, 0o644).catch(() => {});
+  return thumbName;
+}
+async function compressMediaFile(tmpPath, detected, originalSize) {
+  const fallback = { path: tmpPath, ext: detected.ext, contentType: detected.contentType,
+    size: originalSize, compressed: false, note: '' };
+  if (!(await ffmpegAvailable())) return { ...fallback, note: 'ffmpeg indisponível' };
+  const info = await probeMedia(tmpPath);
+  const outPath = tmpPath + '.opt' + (detected.kind === 'video' ? '.mp4' : '.jpg');
+  let args;
+  if (detected.kind === 'image') {
+    args = ['-y', '-i', tmpPath,
+      '-vf', "scale='min(1080,iw)':'min(1350,ih)':force_original_aspect_ratio=decrease:flags=lanczos,scale=trunc(iw/2)*2:trunc(ih/2)*2",
+      '-frames:v', '1', '-q:v', '3', '-pix_fmt', 'yuvj420p', outPath];
+  } else {
+    args = ['-y', '-i', tmpPath,
+      '-vf', "scale='min(1080,iw)':'min(1920,ih)':force_original_aspect_ratio=decrease:flags=lanczos,scale=trunc(iw/2)*2:trunc(ih/2)*2,fps='min(30,source_fps)'",
+      '-c:v', 'libx264', '-crf', '22', '-preset', 'fast', '-profile:v', 'high',
+      '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', outPath];
+  }
+  const timeout = detected.kind === 'video'
+    ? Math.min(15 * 60 * 1000, 120000 + Math.round((info.duration || 60) * 8000)) : 120000;
+  const r = await runTool(process.env.FFMPEG_PATH || 'ffmpeg', args, timeout);
+  if (!r.ok || !fs.existsSync(outPath) || fs.statSync(outPath).size === 0) {
+    await fs.promises.unlink(outPath).catch(() => {});
+    console.log('[media] compactação falhou, mantendo original.');
+    return { ...fallback, note: 'compactação falhou' };
+  }
+  const outSize = fs.statSync(outPath).size;
+  const within = detected.kind === 'image'
+    ? (info.width <= 1080 && info.height <= 1350)
+    : (info.width <= 1080 && info.height <= 1920 && info.codec === 'h264' && detected.ext === '.mp4');
+  if (outSize >= originalSize && within) {
+    await fs.promises.unlink(outPath).catch(() => {});
+    return { ...fallback, note: 'original já otimizado' };
+  }
+  return { path: outPath, ext: detected.kind === 'video' ? '.mp4' : '.jpg',
+    contentType: detected.kind === 'video' ? MEDIA_CONTENT_TYPES.mp4 : MEDIA_CONTENT_TYPES.jpg,
+    size: outSize, compressed: outSize < originalSize, note: '' };
+}
+function localMediaFileName(value) {
+  const m = /\/media\/([a-f0-9]{48}\.(?:mp4|mov|jpg|png))(?:\?|$)/.exec(String(value || ''));
+  return m ? m[1] : '';
+}
+function scheduleMediaUrls(schedule) {
+  return [schedule.mediaUrl, ...(schedule.mediaUrls || []), schedule.coverUrl]
+    .map((u) => String(u || '').trim()).filter(Boolean);
+}
+/* Apaga os arquivos pesados de um agendamento já publicado/cancelado/
+ * excluído, mantendo miniatura leve. Nunca apaga arquivo ainda usado
+ * por outro agendamento pendente/com erro, nem de outro workspace. */
+async function cleanupScheduleMedia(schedule, reason) {
+  try {
+    const urls = [...new Set(scheduleMediaUrls(schedule))];
+    const fileNames = [...new Set(urls.map(localMediaFileName).filter(Boolean))];
+    if (!fileNames.length) return 0;
+    const keepThumbName = localMediaFileName(schedule.thumbUrl);
+    if (!keepThumbName) {
+      const first = fileNames.find((f) => fs.existsSync(path.join(MEDIA_DIR, f)));
+      if (first) {
+        const kind = /\.(mp4|mov)$/.test(first) ? 'video' : 'image';
+        const thumbName = await makeThumb(path.join(MEDIA_DIR, first), kind);
+        if (thumbName) schedule.thumbUrl = '/media/' + thumbName;
+      }
+    }
+    const thumbName = localMediaFileName(schedule.thumbUrl);
+    let freed = 0;
+    for (const fileName of fileNames) {
+      if (fileName === thumbName) continue;
+      const record = (db.media || []).find((m) => m.fileName === fileName);
+      if (record && record.workspaceId !== schedule.workspaceId) continue;
+      const stillUsed = db.schedules.some((other) => other.id !== schedule.id &&
+        ['agendado', 'publicando', 'erro'].includes(other.status) &&
+        scheduleMediaUrls(other).some((u) => localMediaFileName(u) === fileName));
+      if (stillUsed) continue;
+      const filePath = path.join(MEDIA_DIR, fileName);
+      try {
+        const stat = fs.statSync(filePath);
+        await fs.promises.unlink(filePath);
+        freed += stat.size;
+        if (record) { record.deletedAt = now(); record.deletedReason = reason; }
+      } catch { /* já apagado */ }
+    }
+    if (freed > 0) {
+      schedule.mediaCleanedAt = now();
+      schedule.mediaBytesFreed = (schedule.mediaBytesFreed || 0) + freed;
+      console.log('[media] limpeza ' + reason + ' agendamento=' + schedule.id +
+        ' liberou ' + formatMediaSize(freed) + ', miniatura mantida.');
+    }
+    return freed;
+  } catch (err) {
+    console.error('[media] limpeza falhou:', err.message);
+    return 0;
+  }
+}
+
 async function handleMediaUpload(req, res, url, user, workspace) {
   const expect = url.searchParams.get('expect') || '';
   if (expect && expect !== 'video' && expect !== 'image') {
@@ -2581,14 +2722,17 @@ async function handleMediaUpload(req, res, url, user, workspace) {
         ? 'Para Reel, envie um vídeo em MP4 ou MOV.'
         : 'Para post, envie uma imagem em JPG ou PNG.' });
   }
+  const optimized = await compressMediaFile(tmpPath, detected, total);
+  const thumbName = await makeThumb(optimized.path, detected.kind);
   let fileName;
   let finalPath;
   do {
-    fileName = crypto.randomBytes(24).toString('hex') + detected.ext;
+    fileName = crypto.randomBytes(24).toString('hex') + optimized.ext;
     finalPath = path.join(MEDIA_DIR, fileName);
   } while (fs.existsSync(finalPath));
   try {
-    await fs.promises.rename(tmpPath, finalPath);
+    await fs.promises.rename(optimized.path, finalPath);
+    if (optimized.path !== tmpPath) await fs.promises.unlink(tmpPath).catch(() => {});
     await fs.promises.chmod(finalPath, 0o644).catch(() => {});
   } catch (err) {
     await discard();
@@ -2598,19 +2742,22 @@ async function handleMediaUpload(req, res, url, user, workspace) {
   if (!Array.isArray(db.media)) db.media = [];
   db.media.unshift({
     id: uid('media'), workspaceId: workspace.id, fileName,
-    kind: detected.kind, contentType: detected.contentType, size: total,
-    createdAt: now(), createdBy: user.id,
+    kind: detected.kind, contentType: optimized.contentType, size: optimized.size,
+    originalSize: total, compressed: optimized.compressed,
+    thumbFileName: thumbName || '', createdAt: now(), createdBy: user.id,
   });
   // Auditoria sem nome original e sem o nome aleatório (a URL é a chave).
   audit(user, 'media.uploaded',
     'Arquivo de ' + (detected.kind === 'video' ? 'vídeo' : 'imagem') + ' (' +
-    detected.ext.slice(1).toUpperCase() + ', ' + formatMediaSize(total) +
+    formatMediaSize(total) + ' → ' + formatMediaSize(optimized.size) +
     ') enviado em "' + workspace.name + '".', workspace.id);
   try { saveDb(); } catch (err) { console.error('[media] falha ao salvar registro:', err.message); }
   const mediaPath = '/media/' + fileName;
   return sendJson(res, 201, {
     ok: true, url: publicBaseUrl(req) + mediaPath, path: mediaPath,
-    kind: detected.kind, contentType: detected.contentType, size: total,
+    kind: detected.kind, contentType: optimized.contentType, size: optimized.size,
+    originalSize: total, compressed: optimized.compressed,
+    thumbUrl: thumbName ? publicBaseUrl(req) + '/media/' + thumbName : '',
   });
 }
 
@@ -2761,6 +2908,11 @@ function sanitizeSchedule(input, workspaceId, existing) {
       workspaceId, type, mediaUrl,
       mediaUrls: type === 'carrossel' ? mediaUrls : [],
       coverUrl, thumbOffsetSeconds,
+      thumbUrl: validHttpsUrl(input.thumbUrl) ||
+        (/^\/media\/[a-f0-9]{48}\.jpg$/.test(String(input.thumbUrl || '')) ? String(input.thumbUrl) : '') ||
+        (existing ? (existing.thumbUrl || '') : ''),
+      mediaCleanedAt: existing ? (existing.mediaCleanedAt || null) : null,
+      mediaBytesFreed: existing ? (existing.mediaBytesFreed || 0) : 0,
       caption: String(input.caption || '').slice(0, 2200),
       crossPostFacebook: input.crossPostFacebook !== false,
       scheduledAt: when.toISOString(),
@@ -2962,6 +3114,7 @@ async function publishSchedule(schedule, actor) {
       } catch (err) { schedule.facebookError = 'Falha ao publicar na Página: ' + err.message; }
     }
     schedule.publishedAt = now();
+    await cleanupScheduleMedia(schedule, 'publicado');
     schedule.error = '';
     schedule.updatedAt = now();
     audit(actor || null, 'schedule.published',
@@ -4205,11 +4358,19 @@ function fallbackCaption(workspace, prompt) {
 }
 async function saveCreativeMedia(req, user, workspace, buffer) {
   fs.mkdirSync(MEDIA_DIR, { recursive: true });
-  const fileName = crypto.randomBytes(24).toString('hex') + '.png';
-  await fs.promises.writeFile(path.join(MEDIA_DIR, fileName), buffer);
+  const tmpPath = path.join(MEDIA_DIR, '.creative-' + crypto.randomBytes(12).toString('hex') + '.png');
+  await fs.promises.writeFile(tmpPath, buffer);
+  const optimized = await compressMediaFile(tmpPath,
+    { kind: 'image', ext: '.png', contentType: MEDIA_CONTENT_TYPES.png }, buffer.length);
+  const thumbName = await makeThumb(optimized.path, 'image');
+  const fileName = crypto.randomBytes(24).toString('hex') + optimized.ext;
+  await fs.promises.rename(optimized.path, path.join(MEDIA_DIR, fileName));
+  if (optimized.path !== tmpPath) await fs.promises.unlink(tmpPath).catch(() => {});
   if (!Array.isArray(db.media)) db.media = [];
   db.media.unshift({ id: uid('media'), workspaceId: workspace.id, fileName, kind: 'image',
-    contentType: 'image/png', size: buffer.length, createdAt: now(), createdBy: user.id, aiGenerated: true });
+    contentType: optimized.contentType, size: optimized.size, originalSize: buffer.length,
+    compressed: optimized.compressed, thumbFileName: thumbName || '',
+    createdAt: now(), createdBy: user.id, aiGenerated: true });
   return publicBaseUrl(req) + '/media/' + fileName;
 }
 
@@ -6888,7 +7049,13 @@ async function handleApi(req, res, url) {
       }
       const { schedule: updated, error } = sanitizeSchedule(await readBody(req), workspace.id, schedule);
       if (error) return sendJson(res, 400, { ok: false, error });
+      const oldUrls = scheduleMediaUrls(schedule);
       db.schedules[db.schedules.indexOf(schedule)] = updated;
+      const removed = oldUrls.filter((u) => !scheduleMediaUrls(updated).includes(u));
+      if (removed.length) {
+        await cleanupScheduleMedia({ ...schedule, mediaUrl: removed[0],
+          mediaUrls: removed, coverUrl: '', thumbUrl: updated.thumbUrl || schedule.thumbUrl }, 'substituido');
+      }
       audit(user, 'schedule.updated', `Agendamento (${updated.type}) editado em "${workspace.name}".`, workspace.id);
       saveDb();
       return sendJson(res, 200, { schedule: publicSchedule(updated) });
@@ -6897,6 +7064,7 @@ async function handleApi(req, res, url) {
       if (schedule.status === 'publicando') {
         return sendJson(res, 409, { ok: false, error: 'Publicação em andamento; aguarde concluir para excluir.' });
       }
+      await cleanupScheduleMedia(schedule, 'excluido');
       db.schedules = db.schedules.filter((sch) => sch.id !== schedule.id);
       audit(user, 'schedule.deleted', `Agendamento (${schedule.type}) excluído em "${workspace.name}".`, workspace.id);
       saveDb();
@@ -6907,6 +7075,7 @@ async function handleApi(req, res, url) {
         return sendJson(res, 409, { ok: false, error: 'Só dá para cancelar agendamento pendente ou com erro.' });
       }
       schedule.status = 'cancelado';
+      await cleanupScheduleMedia(schedule, 'cancelado');
       schedule.updatedAt = now();
       audit(user, 'schedule.cancelled', `Agendamento (${schedule.type}) cancelado em "${workspace.name}".`, workspace.id);
       saveDb();
@@ -10035,11 +10204,11 @@ function igPreview(sch){
   var slides=(sch.type==='carrossel'&&Array.isArray(sch.mediaUrls))
     ?sch.mediaUrls.filter(function(u){return String(u||'').trim()})
     :(sch.mediaUrl?[sch.mediaUrl]:[]);
-  var url=String(slides[0]||sch.mediaUrl||'').trim();
+  var url=String(sch.mediaCleanedAt&&sch.thumbUrl?sch.thumbUrl:(slides[0]||sch.mediaUrl||'')).trim();
   var media;
   if(!url){
     media='<div class="ig-placeholder" style="display:grid">Envie o arquivo ao lado<br>ou cole o link para ver a prévia aqui.</div>';
-  }else if(sch.type==='reel'){
+  }else if(sch.type==='reel'&&!(sch.mediaCleanedAt&&sch.thumbUrl)){
     media='<video src="'+esc(url)+'"'+(sch.coverUrl?' poster="'+esc(sch.coverUrl)+'"':'')
       +' controls playsinline preload="metadata" '
       +'onerror="this.style.display=\\'none\\';this.nextElementSibling.style.display=\\'grid\\'"></video>'
@@ -10152,6 +10321,9 @@ async function uploadCarouselMedia(input){
       if(res.status===401){showLogin();throw new Error('Sua sessão expirou. Entre de novo para continuar.')}
       if(!res.ok||!data.url)throw new Error(data.error||'Não conseguimos enviar '+file.name+'. Tente de novo.');
       urls.push(data.url);setSlideUrls(urls);
+      if(data.thumbUrl&&state.editingSchedule&&urls.length===1)state.editingSchedule.thumbUrl=data.thumbUrl;
+      setUploadStatus('Slide '+(i+1)+' otimizado: '+formatFileSize(data.originalSize||file.size)
+        +' → '+formatFileSize(data.size||file.size)+' ✓','','schCarouselStatus');
     }
     setUploadStatus(files.length+' imagem(ns) enviada(s) ✓ Confira a ordem dos slides e salve o agendamento.','ok','schCarouselStatus');
     toast('Slides enviados. Confira a ordem e salve o agendamento.');
@@ -10211,12 +10383,15 @@ function uploadScheduleMedia(input,target){
       var mediaInput=document.getElementById(target==='cover'?'schCover':'schMedia');
       if(mediaInput)mediaInput.value=data.url;
       if(state.editingSchedule){
-        if(target==='cover')state.editingSchedule.coverUrl=data.url;
-        else state.editingSchedule.mediaUrl=data.url;
+        if(target==='cover'){state.editingSchedule.coverUrl=data.url;
+          if(data.thumbUrl)state.editingSchedule.thumbUrl=data.thumbUrl;}
+        else{state.editingSchedule.mediaUrl=data.url;
+          if(data.thumbUrl)state.editingSchedule.thumbUrl=data.thumbUrl;}
       }
       if(fill)fill.style.width='100%';
-      setUploadStatus('Arquivo enviado ✓ '+file.name+' ('+formatFileSize(file.size)
-        +'). Confira a prévia e salve o agendamento.','ok',statusId);
+      setUploadStatus('Arquivo enviado e otimizado ✓ '+file.name+': '
+        +formatFileSize(data.originalSize||file.size)+' → '+formatFileSize(data.size||file.size)
+        +'. Confira a prévia e salve o agendamento.','ok',statusId);
       updateSchedulePreview();
       toast(target==='cover'?'Capa enviada. Confira a prévia e salve o agendamento.':'Arquivo enviado. Confira a prévia e salve o agendamento.');
     }else{
@@ -10532,6 +10707,7 @@ async function saveSchedule(){
     coverUrl:type==='reel'?document.getElementById('schCover').value.trim():'',
     thumbOffsetSeconds:type==='reel'&&thumbRaw!==''?thumbRaw:null,
     caption:document.getElementById('schCaption').value,
+    thumbUrl:sch.thumbUrl||'',
     crossPostFacebook:document.getElementById('schCrossFb').checked,
     scheduledAt:when?new Date(when).toISOString():''};
   try{
