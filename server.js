@@ -275,7 +275,7 @@ function seedDb() {
     events: [],
     schedules: [],
     media: [],
-    prospects: [],
+    prospects: [], prospectSearches: [],
     contacts: [],
     broadcasts: [],
     audit: [],
@@ -471,6 +471,7 @@ function decryptStateInPlace(state) {
 function ensureStateShape() {
   if (!db || typeof db !== 'object') return;
   if (!Array.isArray(db.prospects)) db.prospects = [];
+  if (!Array.isArray(db.prospectSearches)) db.prospectSearches = [];
   if (!Array.isArray(db.sessions)) db.sessions = [];
   if (!Array.isArray(db.accessLog)) db.accessLog = [];
   if (!Array.isArray(db.subscriptions)) db.subscriptions = [];
@@ -4704,7 +4705,32 @@ function prospectKey(p) {
   if (p.email) return 'email:' + p.email;
   return 'name:' + normalize(p.name) + '|' + normalize(p.city);
 }
-function storeProspects(workspace, raws) {
+function prospectSearchList(workspace) {
+  if (!Array.isArray(db.prospectSearches)) db.prospectSearches = [];
+  return db.prospectSearches.filter((x) => x.workspaceId === workspace.id);
+}
+function publicProspectSearch(workspace, search) {
+  const list = prospectList(workspace).filter((p) => (search.prospectIds || []).includes(p.id) ||
+    (Array.isArray(p.searchIds) && p.searchIds.includes(search.id)));
+  const count = (statuses) => list.filter((p) => statuses.includes(p.status)).length;
+  return { ...search, prospectIds: list.map((p) => p.id), found: list.length,
+    imported: count(['importada', 'abordada', 'respondeu', 'interessada']),
+    approached: count(['abordada', 'respondeu', 'interessada']),
+    replied: count(['respondeu', 'interessada']) };
+}
+function createProspectSearch(workspace, profile, source) {
+  if (!Array.isArray(db.prospectSearches)) db.prospectSearches = [];
+  const date = new Date().toLocaleDateString('pt-BR');
+  const name = [profile.segment, profile.region ? 'em ' + profile.region : '', '·', date]
+    .filter(Boolean).join(' ').slice(0, 140);
+  const search = { id: uid('psearch'), workspaceId: workspace.id, name,
+    segment: profile.segment || '', region: profile.region || '', size: profile.size || '',
+    limit: Number(profile.limit) || 20, source: source || 'google-places',
+    prospectIds: [], runs: 1, createdAt: now(), updatedAt: now(), lastRunAt: now() };
+  db.prospectSearches.unshift(search);
+  return search;
+}
+function storeProspects(workspace, raws, searchId) {
   if (!Array.isArray(db.prospects)) db.prospects = [];
   const existing = new Map(prospectList(workspace).map((p) => [prospectKey(p), p]));
   const contactPhones = new Set((db.contacts || []).filter((c) => c.workspaceId === workspace.id && c.phone).map((c) => phoneKey(c.phone)));
@@ -4726,8 +4752,10 @@ function storeProspects(workspace, raws) {
       old.alreadyContact = p.alreadyContact;
       if (p.status === 'bloqueada') old.status = 'bloqueada';
       old.score = prospectScore(old); old.updatedAt = now();
+      if (searchId) { old.searchIds = [...new Set([...(old.searchIds || []), searchId])]; }
       updated += 1; items.push(old);
     } else {
+      if (searchId) p.searchIds = [searchId];
       db.prospects.unshift(p); existing.set(key, p); added += 1; items.push(p);
     }
   }
@@ -4759,7 +4787,7 @@ async function googlePlacesSearch(workspace, { segment, region, size, limit }) {
   const places = [];
   let pageToken = '';
   while (places.length < wanted) {
-    const url = 'https://maps.googleapis.com/maps/api/place/textsearch/json?query=' +
+    const url = (process.env.GOOGLE_PLACES_API_BASE || 'https://maps.googleapis.com/maps/api/place') + '/textsearch/json?query=' +
       encodeURIComponent(query) + '&language=pt-BR&region=br&key=' + encodeURIComponent(key) +
       (pageToken ? '&pagetoken=' + encodeURIComponent(pageToken) : '');
     const res = await fetch(url, { signal: AbortSignal.timeout(20000) });
@@ -4777,7 +4805,7 @@ async function googlePlacesSearch(workspace, { segment, region, size, limit }) {
   for (const r of places.slice(0, wanted)) {
     let detail = {};
     try {
-      const dres = await fetch('https://maps.googleapis.com/maps/api/place/details/json?place_id=' +
+      const dres = await fetch((process.env.GOOGLE_PLACES_API_BASE || 'https://maps.googleapis.com/maps/api/place') + '/details/json?place_id=' +
         encodeURIComponent(r.place_id) +
         '&fields=name,formatted_phone_number,international_phone_number,website,url,formatted_address,types,rating,user_ratings_total,business_status&language=pt-BR&key=' +
         encodeURIComponent(key), { signal: AbortSignal.timeout(20000) });
@@ -4825,6 +4853,7 @@ function importProspectsToContacts(workspace, prospects, tag) {
         createdAt: now(), updatedAt: now() };
       db.leads.unshift(lead); leads += 1;
     }
+    lead.tags = [...new Set((lead.tags || []).concat(tags))];
     p.leadId = lead.id;
     if (['encontrada'].includes(p.status)) p.status = 'importada';
     p.updatedAt = now();
@@ -5071,7 +5100,7 @@ function workspaceExport(workspace) {
     conversations: pick(db.conversations),
     schedules: pick(db.schedules),
     broadcasts: pick(db.broadcasts),
-    prospects: pick(db.prospects),
+    prospects: pick(db.prospects), prospectSearches: pick(db.prospectSearches),
     products: pick(db.products),
     orders: pick(db.orders),
     subscription: stripSecretsDeep((db.subscriptions || [])
@@ -5084,7 +5113,7 @@ function workspaceExport(workspace) {
 function deleteWorkspaceData(workspace, actor) {
   const id = workspace.id;
   const counts = {};
-  for (const key of ['campaigns', 'leads', 'conversations', 'contacts', 'broadcasts', 'prospects',
+  for (const key of ['campaigns', 'leads', 'conversations', 'contacts', 'broadcasts', 'prospects', 'prospectSearches',
       'products', 'orders', 'schedules', 'events', 'subscriptions', 'payments', 'usage']) {
     if (!Array.isArray(db[key])) continue;
     const before = db[key].length;
@@ -5980,9 +6009,50 @@ async function handleApi(req, res, url) {
   if (resource === 'prospecting') {
     if (!Array.isArray(db.prospects)) db.prospects = [];
     if (req.method === 'GET' && !parts[2]) {
-      return sendJson(res, 200, { prospects: prospectList(workspace).slice(0, 500),
-        counters: prospectCounters(workspace),
+      const searchId = url.searchParams.get('searchId') || '';
+      const all = prospectList(workspace);
+      const filtered = searchId ? all.filter((p) => Array.isArray(p.searchIds) && p.searchIds.includes(searchId)) : all;
+      return sendJson(res, 200, { prospects: filtered.slice(0, 500),
+        counters: prospectCounters(workspace), activeSearchId: searchId,
+        searches: prospectSearchList(workspace).map((x) => publicProspectSearch(workspace, x)),
+        tags: contactTagStats(workspace).map((t) => t.tag),
         placesConfigured: Boolean((getIntegrations(workspace).googlePlaces || {}).apiKey) });
+    }
+    if (parts[2] === 'searches' && parts[3]) {
+      const search = prospectSearchList(workspace).find((x) => x.id === parts[3]);
+      if (!search) return sendJson(res, 404, { ok: false, error: 'Busca salva não encontrada.' });
+      if (req.method === 'POST' && parts[4] === 'rename') {
+        const body = await readBody(req);
+        const name = String(body.name || '').trim().slice(0, 140);
+        if (name.length < 2) return sendJson(res, 400, { ok: false, error: 'Informe um nome para a busca.' });
+        search.name = name; search.updatedAt = now(); saveDb();
+        return sendJson(res, 200, { ok: true, search: publicProspectSearch(workspace, search) });
+      }
+      if (req.method === 'DELETE' && !parts[4]) {
+        db.prospectSearches = db.prospectSearches.filter((x) => x.id !== search.id);
+        for (const p of prospectList(workspace)) {
+          if (Array.isArray(p.searchIds)) p.searchIds = p.searchIds.filter((id) => id !== search.id);
+        }
+        audit(user, 'prospecting.search_deleted', `Busca salva "${search.name}" excluída em "${workspace.name}" (contatos mantidos).`, workspace.id);
+        saveDb();
+        return sendJson(res, 200, { ok: true });
+      }
+      if (req.method === 'POST' && parts[4] === 'repeat') {
+        try {
+          const found = await googlePlacesSearch(workspace,
+            { segment: search.segment, region: search.region, size: search.size, limit: search.limit });
+          if (found.needsKey) return sendJson(res, 422, { ok: false, needsKey: true,
+            error: 'Busca automática não configurada: cadastre a chave do Google Places em Integrações.' });
+          const stored = storeProspects(workspace, found.raws, search.id);
+          search.prospectIds = [...new Set([...(search.prospectIds || []), ...stored.items.map((p) => p.id)])];
+          search.runs = (search.runs || 1) + 1; search.lastRunAt = now(); search.updatedAt = now();
+          audit(user, 'prospecting.search_repeat', `Busca salva "${search.name}" repetida em "${workspace.name}".`, workspace.id);
+          saveDb();
+          return sendJson(res, 201, { ok: true, added: stored.added, updated: stored.updated,
+            search: publicProspectSearch(workspace, search), counters: prospectCounters(workspace) });
+        } catch (err) { return sendJson(res, 422, { ok: false, error: err.message }); }
+      }
+      return sendJson(res, 404, { ok: false, error: 'Rota não encontrada.' });
     }
     if (req.method === 'POST' && parts[2] === 'search') {
       const body = await readBody(req);
@@ -5996,13 +6066,17 @@ async function handleApi(req, res, url) {
           return sendJson(res, 422, { ok: false, needsKey: true,
             error: 'Busca automática não configurada: cadastre a chave do Google Places em Integrações → Google Places, ou importe uma lista na tela de Prospecção.' });
         }
-        const stored = storeProspects(workspace, found.raws);
+        const search = createProspectSearch(workspace,
+          { segment, region, size: String(body.size || '').slice(0, 60), limit: body.limit }, 'google-places');
+        const stored = storeProspects(workspace, found.raws, search.id);
+        search.prospectIds = stored.items.map((p) => p.id);
         audit(user, 'prospecting.search',
           `Busca de prospecção "${segment}${region ? ' em ' + region : ''}": ${stored.added} nova(s), ${stored.updated} atualizada(s) em "${workspace.name}".`,
           workspace.id);
         saveDb();
         return sendJson(res, 201, { ok: true, added: stored.added, updated: stored.updated,
-          skipped: stored.skipped, counters: prospectCounters(workspace) });
+          skipped: stored.skipped, search: publicProspectSearch(workspace, search),
+          counters: prospectCounters(workspace) });
       } catch (err) {
         return sendJson(res, 422, { ok: false, error: err.message });
       }
@@ -6013,13 +6087,18 @@ async function handleApi(req, res, url) {
         ...r, segment: r.segment || String(body.segment || '').trim().slice(0, 120),
         region: String(body.region || '').trim().slice(0, 120) }));
       if (!raws.length) return sendJson(res, 400, { ok: false, error: 'Nenhuma empresa reconhecida na lista. Confira as colunas: empresa;telefone;email;cidade;segmento.' });
-      const stored = storeProspects(workspace, raws);
+      const search = createProspectSearch(workspace,
+        { segment: String(body.segment || '').trim().slice(0, 120) || 'Lista importada',
+          region: String(body.region || '').trim().slice(0, 120), size: '', limit: raws.length }, 'lista-importada');
+      const stored = storeProspects(workspace, raws, search.id);
+      search.prospectIds = stored.items.map((p) => p.id);
       audit(user, 'prospecting.import',
         `Lista de prospecção importada: ${stored.added} nova(s), ${stored.updated} atualizada(s) em "${workspace.name}".`,
         workspace.id);
       saveDb();
       return sendJson(res, 201, { ok: true, added: stored.added, updated: stored.updated,
-        skipped: stored.skipped, counters: prospectCounters(workspace) });
+        skipped: stored.skipped, search: publicProspectSearch(workspace, search),
+        counters: prospectCounters(workspace) });
     }
     if (req.method === 'POST' && parts[2] === 'import-contacts') {
       const body = await readBody(req);
@@ -11869,7 +11948,7 @@ var PROSPECT_STATUS={encontrada:['Encontrada','neutral'],importada:['Importada',
   abordada:['Abordada','neutral'],respondeu:['Respondeu','on'],interessada:['Interessada','on'],
   descartada:['Descartada','off'],bloqueada:['Bloqueada (opt-out)','off']};
 async function viewProspecting(el){
-  var d=await api(scoped('/api/prospecting'));
+  var d=await api(scoped('/api/prospecting'+(state.prospectSearchId?'?searchId='+encodeURIComponent(state.prospectSearchId):'')));var prof=state.prospectProfile||{};
   if(!state.prospectSel)state.prospectSel=[];
   var c=d.counters;
   var rows=d.prospects.map(function(p){
@@ -11897,10 +11976,19 @@ async function viewProspecting(el){
     +'<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(150px,1fr));margin-bottom:16px">'
     +metric(c.total,'Empresas encontradas')+metric(c.abordados,'Abordados')
     +metric(c.responderam,'Responderam')+metric(c.byStatus.interessada||0,'Interessadas')+'</div>'
+    +'<div class="card" style="margin-bottom:16px"><h2>Buscas salvas</h2>'
+    +((d.searches&&d.searches.length)?d.searches.map(function(x){return '<div style="display:flex;gap:9px;align-items:center;flex-wrap:wrap;border-top:1px solid var(--border,#e5e9f0);padding:10px 0"><div style="flex:1;min-width:220px"><strong>'+esc(x.name)+'</strong><br><span class="muted">'+esc(x.segment||'')+(x.region?' · '+esc(x.region):'')+' · '+fmtDate(x.createdAt)+' · '+x.found+' encontrada(s), '+x.imported+' importada(s), '+x.approached+' abordada(s), '+x.replied+' respondeu(ram)</span></div>'
+      +'<button class="btn ghost small" data-search-id="'+esc(x.id)+'" onclick="openProspectSearch(this.dataset.searchId)">Reabrir</button>'
+      +'<button class="btn ghost small" data-search-id="'+esc(x.id)+'" onclick="repeatProspectSearch(this.dataset.searchId)">Repetir busca</button>'
+      +'<button class="btn ghost small" data-search-id="'+esc(x.id)+'" data-search-name="'+esc(x.name)+'" onclick="renameProspectSearch(this.dataset.searchId,this.dataset.searchName)">Renomear</button>'
+      +'<button class="btn danger small" data-search-id="'+esc(x.id)+'" onclick="deleteProspectSearch(this.dataset.searchId)">Excluir</button></div>'}).join('')
+      +'<button class="btn ghost small" onclick="openProspectSearch()">Ver todas as empresas</button>'
+      :'<p class="muted">Nenhuma busca salva ainda. Toda busca no Google Places e lista importada fica salva aqui para continuar depois.</p>')
+    +'</div>'
     +'<div class="card" style="margin-bottom:16px"><h2>Perfil que você vende '+infoBtn('prospeccao-busca')+'</h2>'
     +(d.placesConfigured?'':'<div class="banner err">Busca automática ainda não configurada: cadastre a chave do Google Places em Integrações → Google Places. Enquanto isso, importe uma lista abaixo.</div>')
-    +'<div class="row"><div><label>Segmento / palavra-chave</label><input id="prSegment" placeholder="Ex.: clínicas e consultórios"></div>'
-    +'<div><label>Região / cidade / UF</label><input id="prRegion" placeholder="Ex.: Montes Claros MG"></div>'
+    +'<div class="row"><div><label>Segmento / palavra-chave</label><input id="prSegment" placeholder="Ex.: clínicas e consultórios" value="'+esc(prof.segment||'')+'"></div>'
+    +'<div><label>Região / cidade / UF</label><input id="prRegion" placeholder="Ex.: Montes Claros MG" value="'+esc(prof.region||'')+'"></div>'
     +'<div><label>Porte</label><select id="prSize"><option value="">Qualquer porte</option><option>1 a 10 funcionários</option>'
     +'<option>10 a 50 funcionários</option><option>50 a 200 funcionários</option><option>Mais de 200 funcionários</option></select></div>'
     +'<div><label>Quantidade</label><select id="prLimit"><option>10</option><option selected>20</option><option>40</option><option>60</option></select></div></div>'
@@ -11914,6 +12002,9 @@ async function viewProspecting(el){
     +'<p class="muted" style="line-height:1.6">Selecione as empresas na lista, gere ou escreva a mensagem e crie o rascunho em Disparos. <strong>Nada é enviado automaticamente</strong>: você revisa e envia na tela de Disparos. No primeiro contato pelo WhatsApp, use um <strong>template aprovado pela Meta</strong>.</p>'
     +'<label>O que você oferece (para a IA)</label><input id="prOffer" placeholder="Ex.: automação de atendimento no WhatsApp para clínicas">'
     +'<label>Mensagem (use {nome} e {empresa})</label><textarea id="prMessage" rows="4" data-rich data-vars="nome,empresa" placeholder="Olá! Vi a {empresa} e pensei em uma forma de vocês responderem clientes mais rápido no WhatsApp. Posso te mostrar em 2 minutos?"></textarea>'
+    +'<label>Tag ao importar para Contatos (escolha ou crie)</label><input id="prImportTag" list="prTags" placeholder="Ex.: clinicas-moc-2026"><datalist id="prTags">'
+    +((d.tags||[]).map(function(t){return '<option value="'+esc(t)+'">'}).join(''))+'</datalist>'
+    +'<p class="muted">A tag escolhida entra nos contatos e leads importados, junto da tag padrão prospeccao, sem duplicar.</p>'
     +'<label>Template aprovado da Meta (recomendado no 1º contato)</label><input id="prTemplate" placeholder="Nome do template aprovado (opcional)">'
     +'<div style="display:flex;gap:9px;flex-wrap:wrap"><button class="btn ghost" onclick="aiProspectMessage()">Gerar mensagem de abordagem com IA</button>'
     +'<button class="btn" onclick="importSelectedProspects()">Importar selecionadas para Contatos</button>'
@@ -11936,6 +12027,29 @@ function selectedProspects(){
     if(ids.indexOf(cb.value)<0)ids.push(cb.value)});
   return ids;
 }
+async function openProspectSearch(id){
+  state.prospectSearchId=id||'';state.prospectSel=[];
+  if(id){try{var d=await api(scoped('/api/prospecting'));var x=(d.searches||[]).filter(function(y){return y.id===id})[0];
+    if(x)state.prospectProfile={segment:x.segment||'',region:x.region||'',size:x.size||'',limit:x.limit||20};}catch(e){}}
+  else state.prospectProfile={};
+  render();
+}
+async function repeatProspectSearch(id){
+  try{var d=await api(scoped('/api/prospecting/searches/'+id+'/repeat'),{method:'POST',body:'{}'});
+    state.prospectSearchId=id;if(d.search)state.prospectSearchId=d.search.id;toast(d.added+' empresa(s) nova(s), '+d.updated+' atualizada(s). Busca salva.');render();
+  }catch(e){toast(e.message)}
+}
+async function renameProspectSearch(id,current){
+  var name=prompt('Nome da busca salva:',current||'');if(!name)return;
+  try{await api(scoped('/api/prospecting/searches/'+id+'/rename'),{method:'POST',body:JSON.stringify({name:name})});render()}
+  catch(e){toast(e.message)}
+}
+async function deleteProspectSearch(id){
+  if(!confirm('Excluir esta busca salva? As empresas e contatos já importados continuam salvos.'))return;
+  try{await api(scoped('/api/prospecting/searches/'+id),{method:'DELETE'});
+    if(state.prospectSearchId===id)state.prospectSearchId='';toast('Busca salva excluída. Contatos mantidos.');render();
+  }catch(e){toast(e.message)}
+}
 async function searchProspects(){
   var btn=document.getElementById('prSearchBtn');var msg=document.getElementById('prMsg');
   btn.disabled=true;msg.textContent='Buscando empresas e validando contatos...';
@@ -11955,14 +12069,14 @@ async function importProspectsCsv(){
       csv:document.getElementById('prCsv').value,
       segment:document.getElementById('prSegment').value,
       region:document.getElementById('prRegion').value})});
-    toast(d.added+' empresa(s) importada(s), '+d.updated+' atualizada(s), '+d.skipped+' ignorada(s).');render();
+    if(d.search)state.prospectSearchId=d.search.id;toast(d.added+' empresa(s) importada(s), '+d.updated+' atualizada(s), '+d.skipped+' ignorada(s). Lista salva.');render();
   }catch(e){msg.textContent=e.message}
 }
 async function importSelectedProspects(){
   var ids=selectedProspects();var msg=document.getElementById('prActionMsg');
   if(!ids.length){msg.textContent='Selecione pelo menos uma empresa na lista.';return}
   try{
-    var d=await api(scoped('/api/prospecting/import-contacts'),{method:'POST',body:JSON.stringify({ids:ids})});
+    var d=await api(scoped('/api/prospecting/import-contacts'),{method:'POST',body:JSON.stringify({ids:ids,tag:document.getElementById('prImportTag').value.trim()})});
     toast(d.contacts+' contato(s) e '+d.leads+' lead(s) criados.');render();
   }catch(e){msg.textContent=e.message}
 }
