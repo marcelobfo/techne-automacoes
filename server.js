@@ -129,7 +129,7 @@ function emptyIntegrations() {
     whatsapp: { phoneNumberId: '', token: '', wabaId: '', label: '', displayPhone: '', verifiedName: '', method: '', connectedAt: null },
     whatsappNumbers: [],
     ai: { enabled: false, provider: 'openai', apiKey: '', model: '', instructions: '', goal: '', knowledge: '', knowledgeFiles: [],
-      channels: { instagram: true, comments: false, whatsapp: false, messenger: false } },
+      channels: { instagram: true, comments: false, whatsapp: false, messenger: false }, accountKeys: [] },
     calendar: { link: '', icalUrl: '', calendlyToken: '', calendlyEventType: '' },
     sheets: { url: '' },
     zapier: { url: '' },
@@ -174,7 +174,8 @@ function normalizeIntegrations(raw) {
     whatsapp: { ...base.whatsapp, ...(raw.whatsapp || {}) },
     whatsappNumbers: Array.isArray(raw.whatsappNumbers) ? raw.whatsappNumbers : [],
     ai: { ...base.ai, ...(raw.ai || {}),
-      channels: { ...base.ai.channels, ...((raw.ai && raw.ai.channels) || {}) } },
+      channels: { ...base.ai.channels, ...((raw.ai && raw.ai.channels) || {}) },
+      accountKeys: Array.isArray(raw.ai && raw.ai.accountKeys) ? raw.ai.accountKeys.map(String).slice(0, 9) : [] },
     calendar: { ...base.calendar, ...(raw.calendar || {}) },
     asaas: { ...base.asaas, ...(raw.asaas || {}) },
     googlePlaces: { ...base.googlePlaces, ...(raw.googlePlaces || {}) },
@@ -227,6 +228,7 @@ function publicIntegrations(workspace) {
       hasApiKey: Boolean(resolveAi(workspace).apiKey),
       ownApiKey: Boolean(it.ai.apiKey), aiUsage: aiUsageStatus(workspace),
       channels: { instagram: true, comments: false, whatsapp: false, messenger: false, ...(it.ai.channels || {}) },
+      accountKeys: Array.isArray(it.ai.accountKeys) ? it.ai.accountKeys : [],
       configured: Boolean(it.ai.enabled && resolveAi(workspace).apiKey) },
     quickReplies: it.quickReplies || [], followUp: it.followUp, businessHours: it.businessHours,
     asaas: { environment: it.asaas.environment || 'sandbox', hasApiKey: Boolean(it.asaas.apiKey),
@@ -237,6 +239,7 @@ function publicIntegrations(workspace) {
       from: it.emailSmtp.from || '', hasPass: Boolean(it.emailSmtp.pass),
       configured: Boolean(it.emailSmtp.host && it.emailSmtp.from) },
     googlePlaces: { hasApiKey: Boolean(it.googlePlaces.apiKey), configured: Boolean(it.googlePlaces.apiKey) },
+    channelAccounts: channelAccounts(workspace),
     calendar: { link: it.calendar.link, icalUrl: it.calendar.icalUrl || '', hasCalendlyToken: Boolean(it.calendar.calendlyToken), calendlyEventType: it.calendar.calendlyEventType || '', configured: Boolean(it.calendar.link || it.calendar.icalUrl || it.calendar.calendlyToken) },
     sheets: { url: it.sheets.url, configured: Boolean(it.sheets.url) },
     zapier: { url: it.zapier.url, configured: Boolean(it.zapier.url) },
@@ -1334,7 +1337,8 @@ async function sendChannelMessage(workspace, conv, text) {
   try {
     const recipientId = channelRecipientId(conv);
     if (conv.channel === 'whatsapp') {
-      const number = allWhatsAppNumbers(workspace)[0];
+      const waKey = conversationAccountKey(conv, workspace);
+      const number = allWhatsAppNumbers(workspace).find((n) => accountKeyOf('whatsapp', n.phoneNumberId) === waKey) || allWhatsAppNumbers(workspace)[0];
       if (!number) return { ok: false, httpStatus: 400, error: 'Nenhum número de WhatsApp configurado neste espaço. Configure em Integrações antes de responder.' };
       if (!recipientId) return { ok: false, httpStatus: 400, error: 'Esta conversa não tem um número de WhatsApp válido para responder.' };
       const r = await sendWhatsAppDetailed(number, recipientId, text, workspace);
@@ -1342,7 +1346,9 @@ async function sendChannelMessage(workspace, conv, text) {
         : { ok: false, httpStatus: 400, error: friendlyMetaError('whatsapp', r.data, r.status) };
     }
     if (conv.channel === 'messenger') {
-      const token = workspace.instagram && workspace.instagram.accessToken;
+      const pageKey = conversationAccountKey(conv, workspace);
+      const page = facebookPagesOf(workspace).find((pg) => accountKeyOf('messenger', pg.id) === pageKey && !pg.paused);
+      const token = (page && page.accessToken) || (workspace.instagram && workspace.instagram.accessToken);
       if (!token) return { ok: false, httpStatus: 400, error: 'Messenger sem conta conectada. Conecte a conta em Instagram/Integrações antes de responder.' };
       if (!recipientId) return { ok: false, httpStatus: 400, error: 'Esta conversa não tem um destinatário válido no Messenger.' };
       const res = await fetch(`${META_GRAPH_BASE}/${GRAPH_API_VERSION}/me/messages`, {
@@ -1356,12 +1362,16 @@ async function sendChannelMessage(workspace, conv, text) {
         : { ok: false, httpStatus: 400, error: friendlyMetaError('messenger', data, res.status) };
     }
     if (conv.channel === 'simulador') return { ok: true, simulated: true };
-    const ig = normalizeInstagram(workspace.instagram);
+    const igKey0 = conversationAccountKey(conv, workspace);
+    const ig = instagramAccountFor(workspace, igKey0.startsWith('instagram:') ? igKey0.slice(10) : null) ||
+      normalizeInstagram(workspace.instagram);
     if (!ig.accessToken || !ig.accountId) {
       return { ok: false, httpStatus: 400, error: 'Instagram não conectado neste espaço. Conecte a conta na tela Instagram antes de responder.' };
     }
     if (!recipientId) return { ok: false, httpStatus: 400, error: 'Esta conversa não tem um destinatário válido no Instagram.' };
-    const data = await sendInstagramMessage(workspace, { id: recipientId }, { text, buttons: [] });
+    const igKey = conversationAccountKey(conv, workspace);
+    const data = await sendInstagramMessage(workspace, { id: recipientId },
+      { text, buttons: [], accountId: igKey.startsWith('instagram:') ? igKey.slice(10) : undefined });
     if (data && data.error) {
       return { ok: false, httpStatus: 400, error: friendlyMetaError('instagram', data, data._status || 400) };
     }
@@ -1830,6 +1840,57 @@ function allWhatsAppNumbers(workspace, includePaused) {
   list.forEach((n, i) => { n.paused = i >= limit; });
   return includePaused ? list : list.filter((n) => !n.paused);
 }
+
+/* ===== Contas por canal: chave estável p/ inbox/automações ===== */
+function accountKeyOf(channel, id) { return channel + ':' + String(id || ''); }
+function channelAccounts(workspace) {
+  const out = [];
+  for (const n of allWhatsAppNumbers(workspace, true)) {
+    out.push({ key: accountKeyOf('whatsapp', n.phoneNumberId), channel: 'whatsapp', id: String(n.phoneNumberId),
+      label: n.displayPhone || n.label || n.verifiedName || 'WhatsApp',
+      detail: [n.verifiedName, n.label].filter((x, i, a) => x && a.indexOf(x) === i && x !== (n.displayPhone || '')).join(' · '),
+      primary: Boolean(n.primary), paused: Boolean(n.paused), profilePictureUrl: '' });
+  }
+  for (const a of instagramAccountsOf(workspace)) {
+    out.push({ key: accountKeyOf('instagram', a.accountId), channel: 'instagram', id: String(a.accountId),
+      label: '@' + (a.username || a.accountId), detail: 'Instagram',
+      primary: Boolean(a.primary), paused: Boolean(a.paused), profilePictureUrl: a.profilePictureUrl || '' });
+  }
+  for (const pg of facebookPagesOf(workspace)) {
+    out.push({ key: accountKeyOf('messenger', pg.id), channel: 'messenger', id: String(pg.id),
+      label: pg.name || ('Página ' + pg.id), detail: 'Facebook / Messenger',
+      primary: Boolean(pg.primary), paused: Boolean(pg.paused), profilePictureUrl: '' });
+  }
+  return out;
+}
+function primaryAccountKey(workspace, channel) {
+  if (!workspace || channel === 'simulador') return 'simulador:';
+  const list = channelAccounts(workspace).filter((a) => a.channel === channel);
+  const chosen = list.find((a) => a.primary && !a.paused) || list.find((a) => !a.paused) || list[0];
+  return chosen ? chosen.key : accountKeyOf(channel, '');
+}
+function conversationAccountKey(conv, workspace) {
+  if (conv && conv.accountKey) return conv.accountKey;
+  const ws = workspace || db.workspaces.find((w) => w.id === (conv && conv.workspaceId));
+  return primaryAccountKey(ws, conv ? conv.channel : '');
+}
+function accountLabelOf(workspace, key) {
+  const found = channelAccounts(workspace).find((a) => a.key === key);
+  if (found) return (found.channel === 'whatsapp' ? 'WhatsApp ' : found.channel === 'instagram' ? '' : 'Messenger ') + found.label;
+  return key && key.startsWith('simulador') ? 'Simulador' : 'Conta principal';
+}
+function sanitizeAccountKeys(input, workspace) {
+  if (!Array.isArray(input)) return [];
+  const valid = new Set(channelAccounts(workspace).filter((a) => !a.paused).map((a) => a.key));
+  return [...new Set(input.map((x) => String(x || '').trim()).filter((x) => valid.has(x)))].slice(0, 9);
+}
+function accountKeysAllow(keys, key) {
+  return !Array.isArray(keys) || !keys.length || keys.includes(key);
+}
+function aiAccountAllowed(workspace, key) {
+  return accountKeysAllow(getIntegrations(workspace).ai.accountKeys, key);
+}
+
 async function sendWhatsAppText(workspace, toDigits, message) {
   const wa = getIntegrations(workspace).whatsapp;
   const digits = String(toDigits || '').replace(/\D/g, '');
@@ -1857,10 +1918,11 @@ async function sendWhatsAppText(workspace, toDigits, message) {
 function isLiveCampaign(c) {
   return Boolean(c && c.active && c.status !== 'draft');
 }
-function findCampaign(workspaceId, triggerType, text) {
+function findCampaign(workspaceId, triggerType, text, accountKey) {
   const t = normalize(text);
   return db.campaigns.find(
     (c) => c.workspaceId === workspaceId && isLiveCampaign(c) && c.trigger.type === triggerType &&
+      accountKeysAllow(c.accountKeys, accountKey) &&
       c.trigger.keyword && t.includes(normalize(c.trigger.keyword))
   );
 }
@@ -2146,12 +2208,16 @@ async function runFlow(conv) {
   return replies;
 }
 
-function getOrCreateConversation(workspaceId, { userId, username, channel }) {
+function getOrCreateConversation(workspaceId, { userId, username, channel, accountKey, accountLabel }) {
+  const workspace0 = db.workspaces.find((w) => w.id === workspaceId);
+  const key = accountKey || primaryAccountKey(workspace0, channel);
   let conv = db.conversations.find(
-    (c) => c.workspaceId === workspaceId && c.userId === userId && c.channel === channel);
+    (c) => c.workspaceId === workspaceId && c.userId === userId && c.channel === channel &&
+      conversationAccountKey(c, workspace0) === key);
   if (!conv) {
     conv = {
       id: uid('conv'), workspaceId, userId, username: username || '', channel,
+      accountKey: key, accountLabel: accountLabel || accountLabelOf(workspace0, key), unread: 0,
       messages: [], state: { campaignId: null, stepIndex: 0, awaiting: null, data: {}, tags: [] },
       createdAt: now(), updatedAt: now(),
     };
@@ -2164,12 +2230,13 @@ function getOrCreateConversation(workspaceId, { userId, username, channel }) {
     }
   }
   if (username) conv.username = username;
+  if (!conv.accountKey) { conv.accountKey = key; conv.accountLabel = accountLabel || accountLabelOf(workspace0, key); }
   return conv;
 }
 function pushMessage(conv, from, text, buttons) {
   conv.messages.push({ from, text, buttons: buttons || [], at: now() });
   conv.updatedAt = now();
-  if (from === 'user') conv.followUpSentAt = null;
+  if (from === 'user') { conv.followUpSentAt = null; conv.unread = (conv.unread || 0) + 1; }
 }
 
 async function classifyIntent(workspace, campaigns, text) {
@@ -2182,24 +2249,35 @@ async function classifyIntent(workspace, campaigns, text) {
   return n >= 1 && n <= campaigns.length ? campaigns[n - 1] : null;
 }
 async function startCampaignIfMatches(workspace, conv, triggerType, text) {
-  let campaign = findCampaign(workspace.id, triggerType, text);
+  const accountKey = conversationAccountKey(conv, workspace);
+  let campaign = findCampaign(workspace.id, triggerType, text, accountKey);
   if (!campaign) {
     const intentCampaigns = db.campaigns.filter((c) => c.workspaceId === workspace.id && isLiveCampaign(c) &&
-      c.trigger.type === triggerType && c.trigger.intent);
+      c.trigger.type === triggerType && c.trigger.intent && accountKeysAllow(c.accountKeys, accountKey));
     if (intentCampaigns.length) campaign = await classifyIntent(workspace, intentCampaigns, text);
   }
   if (!campaign) {
-    const channels = getIntegrations(workspace).ai.channels || {};
+    const aiCfg = getIntegrations(workspace).ai;
+    const channels = aiCfg.channels || {};
+    const aiOn = Boolean(aiCfg.enabled && aiAccountAllowed(workspace, accountKey));
     if (triggerType === 'comment') {
-      if (!channels.comments) return [];
+      if (!aiOn || !channels.comments) return [];
       const aiComment = await aiReply(workspace, text,
         'A pessoa comentou num post. Responda convidando para continuar no direct.');
       return aiComment ? [{ text: aiComment, buttons: [] }] : [];
     }
-    if (channels.instagram === false) return [];
+    if (conv.channel === 'whatsapp' || conv.channel === 'messenger') {
+      if (!aiOn || !channels[conv.channel]) return [];
+      const aiText = await aiReply(workspace, text,
+        conv.channel === 'whatsapp' ? 'Você está respondendo no WhatsApp da empresa. Seja breve e acolhedor.'
+          : 'Você está respondendo no Messenger da empresa. Seja breve e acolhedor.', conv);
+      return aiText ? [{ text: await processAiActions(workspace, conv, aiText, text), buttons: [] }] : [];
+    }
+    if (channels.instagram === false || !aiAccountAllowed(workspace, accountKey)) return [];
     const aiText = await aiReply(workspace, text, '', conv);
     if (aiText) return [{ text: await processAiActions(workspace, conv, aiText, text), buttons: [] }];
-    const fallback = db.campaigns.find((c) => c.workspaceId === workspace.id && isLiveCampaign(c) && c.trigger.type === 'direct');
+    const fallback = db.campaigns.find((c) => c.workspaceId === workspace.id && isLiveCampaign(c) &&
+      c.trigger.type === 'direct' && accountKeysAllow(c.accountKeys, accountKey));
     const keyword = fallback ? fallback.trigger.keyword : 'AGENTE';
     return [{
       text: `Olá! 👋 Sou o atendimento automático da ${workspace.name}. Manda ${keyword} que eu te mostro como funciona.`,
@@ -2214,12 +2292,12 @@ async function startCampaignIfMatches(workspace, conv, triggerType, text) {
  * Coração do atendimento: usado pelo simulador e pelo webhook, sempre
  * dentro de um workspace. Nenhuma campanha de outro cliente é alcançada.
  */
-async function handleUserMessage(workspace, { userId, username, channel, triggerType, text }) {
-  const conv = getOrCreateConversation(workspace.id, { userId, username, channel });
+async function handleUserMessage(workspace, { userId, username, channel, triggerType, text, accountKey, accountLabel }) {
+  const conv = getOrCreateConversation(workspace.id, { userId, username, channel, accountKey, accountLabel });
   pushMessage(conv, 'user', text);
   if (channel !== 'simulador') {
     recordEvent(workspace.id, triggerType === 'comment' ? 'comment' : 'message',
-      triggerType === 'comment' ? '💬 Novo comentário no Instagram' : '✉ Nova mensagem no Instagram',
+      triggerType === 'comment' ? '💬 Novo comentário no Instagram' : '✉ Nova mensagem no ' + (channel === 'whatsapp' ? 'WhatsApp' : channel === 'messenger' ? 'Messenger' : 'Instagram'),
       (username ? '@' + username + ': ' : '') + String(text).slice(0, 140),
       triggerType === 'comment' ? 'comment' : channel,
       { conversationId: conv.id, section: 'inbox' });
@@ -2252,7 +2330,7 @@ async function handleUserMessage(workspace, { userId, username, channel, trigger
   } else if (awaiting && awaiting.type === 'button') {
     const chosen = awaiting.buttons.find((b) => normalize(b) === normalize(text)) ||
       awaiting.buttons.find((b) => normalize(text).includes(normalize(b)));
-    if (!chosen && triggerType === 'direct' && !findCampaign(workspace.id, 'direct', text)) {
+    if (!chosen && triggerType === 'direct' && !findCampaign(workspace.id, 'direct', text, conversationAccountKey(conv, workspace))) {
       replies = [{ text: 'Pode tocar em uma das opções abaixo? 👇', buttons: awaiting.buttons }];
     } else if (chosen) {
       conv.state.data.interesse = chosen;
@@ -2641,6 +2719,7 @@ async function handleWebhook(req, res, url) {
         if (!senderId || !text || (event.message && event.message.is_echo)) continue;
         const { replies } = await handleUserMessage(workspace, {
           userId: 'ig:' + senderId, username: '', channel: 'instagram', triggerType: 'direct', text,
+          accountKey: accountKeyOf('instagram', accountId),
         });
         console.log(`[webhook] direct processado workspace=${workspace.slug} respostas=${replies.length}`);
         for (const reply of replies) {
@@ -2660,6 +2739,7 @@ async function handleWebhook(req, res, url) {
         const { replies } = await handleUserMessage(workspace, {
           userId: 'ig:' + from.id, username: from.username || '',
           channel: 'instagram', triggerType: 'comment', text: value.text,
+          accountKey: accountKeyOf('instagram', entry.id),
         });
         for (let i = 0; i < replies.length; i++) {
           const recipient = i === 0 && value.id ? { comment_id: value.id } : { id: from.id };
@@ -3591,6 +3671,8 @@ function sanitizeCampaign(input, workspaceId, existing) {
     trigger: { type: triggerType, keyword: String((input.trigger || {}).keyword || '').slice(0, 80),
       intent: String((input.trigger || {}).intent || '').slice(0, 200) },
     includeCalendarLink: Boolean(input.includeCalendarLink),
+    accountKeys: sanitizeAccountKeys(input.accountKeys,
+      db.workspaces.find((w) => w.id === workspaceId) || { id: workspaceId, instagramAccounts: [], facebookPages: [], integrations: {} }),
     steps,
     status: existing ? (existing.status === 'draft' ? 'draft' : 'published') : 'published',
     draft: existing ? (existing.draft || null) : null,
@@ -3600,13 +3682,17 @@ function sanitizeCampaign(input, workspaceId, existing) {
   };
 }
 function campaignDraftOf(c) {
-  return { name: c.name, trigger: c.trigger, steps: c.steps,
+  return { name: c.name, trigger: c.trigger, steps: c.steps, accountKeys: c.accountKeys || [],
     includeCalendarLink: Boolean(c.includeCalendarLink), updatedAt: now() };
 }
 
-function publicConversation(conv, full) {
+function publicConversation(conv, full, workspace) {
+  const ws = workspace || db.workspaces.find((w) => w.id === conv.workspaceId);
+  const key = conversationAccountKey(conv, ws);
   const base = {
     id: conv.id, username: conv.username, channel: conv.channel,
+    accountKey: key, accountLabel: conv.accountLabel || accountLabelOf(ws, key),
+    unread: conv.unread || 0,
     updatedAt: conv.updatedAt,
     lastMessage: conv.messages.length ? conv.messages[conv.messages.length - 1] : null,
     campaignId: conv.state.campaignId, tags: conv.state.tags || [],
@@ -4741,38 +4827,15 @@ async function handleWhatsAppWebhook(payload) {
           recordUsage(found.ws, 'whatsapp_received', { provider: 'whatsapp' });
           pruneConversations();
           const contactName = (value.contacts && value.contacts[0] && value.contacts[0].profile && value.contacts[0].profile.name) || '';
-          const conv = getOrCreateConversation(found.ws.id, { userId: msg.from, username: contactName, channel: 'whatsapp' });
-          pushMessage(conv, 'user', msg.text.body);
-          recordEvent(found.ws.id, 'message', '✉ Nova mensagem no WhatsApp',
-            (contactName ? contactName + ': ' : '') + String(msg.text.body).slice(0, 140),
-            'whatsapp', { conversationId: conv.id, section: 'inbox' });
-          if (isOptOutText(msg.text.body)) {
-            conv.optOut = true;
-            markOptOut(found.ws, { channel: 'whatsapp', userId: msg.from, username: contactName });
-            pushMessage(conv, 'bot', OPT_OUT_CONFIRMATION);
-            saveDb();
-            await sendWhatsAppFromNumber(found.number, msg.from, OPT_OUT_CONFIRMATION, found.ws);
-            continue;
-          }
-          captureLeadFromConversation(found.ws, conv, msg.text.body);
-          if (automationsBlocked(found.ws)) { saveDb(); continue; }
-          const ai = getIntegrations(found.ws).ai;
-          if (!ai.enabled || !(ai.channels && ai.channels.whatsapp)) { saveDb(); continue; }
-          if (conv.humanTakeover) { saveDb(); continue; }
-          const offWa = offHoursReply(found.ws, conv);
-          if (offWa) {
-            pushMessage(conv, 'bot', offWa); saveDb();
-            await sendWhatsAppFromNumber(found.number, msg.from, offWa, found.ws);
-            continue;
-          }
-          let reply = await aiReply(found.ws, msg.text.body,
-            'Você está respondendo no WhatsApp da empresa. Seja breve e acolhedor.', conv);
-          if (reply) reply = await processAiActions(found.ws, conv, reply, msg.text.body);
-          if (reply) {
-            pushMessage(conv, 'bot', reply);
-            saveDb();
-            const ok = await sendWhatsAppFromNumber(found.number, msg.from, reply, found.ws);
-            console.log('[whatsapp] agente respondeu workspace=' + found.ws.slug + ': ' + (ok ? 'ok' : 'erro'));
+          const { conversation: conv, replies } = await handleUserMessage(found.ws, {
+            userId: msg.from, username: contactName, channel: 'whatsapp', triggerType: 'direct',
+            text: msg.text.body, accountKey: accountKeyOf('whatsapp', phoneNumberId),
+          });
+          if (!isOptOutText(msg.text.body)) captureLeadFromConversation(found.ws, conv, msg.text.body);
+          saveDb();
+          for (const reply of replies) {
+            const ok = await sendWhatsAppFromNumber(found.number, msg.from, reply.text, found.ws);
+            console.log('[whatsapp] resposta workspace=' + found.ws.slug + ' numero=' + phoneNumberId + ': ' + (ok ? 'ok' : 'erro'));
           }
         }
       }
@@ -4788,41 +4851,30 @@ async function handleMessengerWebhook(payload) {
         if (!text || !senderId || (event.message && event.message.is_echo)) continue;
         const pageId = entry.id || (event.recipient && event.recipient.id);
         const ws = db.workspaces.find((w) => {
-          const ai = getIntegrations(w).ai;
-          if (!ai.enabled || !(ai.channels && ai.channels.messenger)) return false;
           const pages = facebookPagesOf(w).filter((pg) => !pg.paused);
           return pageId ? pages.some((pg) => String(pg.id) === String(pageId))
             : Boolean(w.instagram && w.instagram.accessToken);
         });
         const messengerPage = ws ? facebookPagesOf(ws).find((pg) => String(pg.id) === String(pageId) && !pg.paused) : null;
         if (!ws) continue;
-        const conv = getOrCreateConversation(ws.id, { userId: senderId, username: '', channel: 'messenger' });
-        pushMessage(conv, 'user', text);
-        recordEvent(ws.id, 'message', '✉ Nova mensagem no Messenger',
-          String(text).slice(0, 140), 'messenger', { conversationId: conv.id, section: 'inbox' });
-        const optOut = isOptOutText(text);
-        if (optOut) {
-          conv.optOut = true;
-          markOptOut(ws, { channel: 'messenger', userId: senderId, username: '' });
-        } else {
-          captureLeadFromConversation(ws, conv, text);
-        }
-        if (!optOut && automationsBlocked(ws)) { saveDb(); continue; }
-        if (!optOut && conv.humanTakeover) { saveDb(); continue; }
-        const offMs = optOut ? null : offHoursReply(ws, conv);
-        let reply = optOut ? OPT_OUT_CONFIRMATION : (offMs || await aiReply(ws, text,
-          'Você está respondendo no Messenger da empresa. Seja breve e acolhedor.', conv));
-        if (reply && !offMs && !optOut) reply = await processAiActions(ws, conv, reply, text);
-        if (reply) { pushMessage(conv, 'bot', reply); saveDb(); }
-        if (!reply) continue;
-        const res = await fetch(`https://graph.facebook.com/${GRAPH_API_VERSION}/me/messages`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json',
-            Authorization: 'Bearer ' + ((messengerPage && messengerPage.accessToken) || ws.instagram.accessToken) },
-          body: JSON.stringify({ recipient: { id: senderId }, message: { text: reply.slice(0, 1000) } }),
-          signal: AbortSignal.timeout(15000),
+        const { conversation: conv, replies } = await handleUserMessage(ws, {
+          userId: senderId, username: '', channel: 'messenger', triggerType: 'direct', text,
+          accountKey: accountKeyOf('messenger', pageId || (messengerPage && messengerPage.id) || ''),
         });
-        console.log('[messenger] agente respondeu workspace=' + ws.slug + ': HTTP ' + res.status);
+        if (!isOptOutText(text)) captureLeadFromConversation(ws, conv, text);
+        saveDb();
+        const token = (messengerPage && messengerPage.accessToken) ||
+          (ws.instagram && ws.instagram.accessToken);
+        for (const reply of replies) {
+          if (!token) break;
+          const res = await fetch(`https://graph.facebook.com/${GRAPH_API_VERSION}/me/messages`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+            body: JSON.stringify({ recipient: { id: senderId }, message: { text: reply.text.slice(0, 1000) } }),
+            signal: AbortSignal.timeout(15000),
+          });
+          console.log('[messenger] resposta workspace=' + ws.slug + ' pagina=' + (pageId || '?') + ': HTTP ' + res.status);
+        }
       }
     }
   } catch (err) { console.error('[messenger] webhook:', err.message); }
@@ -6434,7 +6486,9 @@ async function handleApi(req, res, url) {
         contactsTotal: contacts.length,
         tags: contactTagStats(workspace).map((t) => t.tag),
         tagStats: contactTagStats(workspace),
-        whatsappNumbers: allWhatsAppNumbers(workspace).map((n) => ({ id: n.id, label: n.label || n.phoneNumberId })),
+        whatsappNumbers: allWhatsAppNumbers(workspace).map((n) => ({ id: n.id,
+          label: 'WhatsApp ' + (n.displayPhone || n.label || n.verifiedName || n.phoneNumberId) +
+            (n.verifiedName && n.displayPhone ? ' · ' + n.verifiedName : '') + (n.primary ? ' (principal)' : '') })),
       });
     }
     if (req.method === 'POST' && parts[2] === 'preview') {
@@ -7021,7 +7075,8 @@ async function handleApi(req, res, url) {
   /* ---------- campanhas ---------- */
   if (resource === 'campaigns') {
     if (req.method === 'GET' && !parts[2]) {
-      return sendJson(res, 200, { campaigns: db.campaigns.filter((c) => c.workspaceId === workspace.id) });
+      return sendJson(res, 200, { campaigns: db.campaigns.filter((c) => c.workspaceId === workspace.id),
+        channelAccounts: channelAccounts(workspace) });
     }
     if (req.method === 'POST' && !parts[2]) {
       const body = await readBody(req);
@@ -7080,6 +7135,7 @@ async function handleApi(req, res, url) {
         campaign.trigger = campaign.draft.trigger;
         campaign.steps = campaign.draft.steps;
         campaign.includeCalendarLink = Boolean(campaign.draft.includeCalendarLink);
+        campaign.accountKeys = campaign.draft.accountKeys || [];
       }
       campaign.status = 'published';
       campaign.draft = null;
@@ -7346,7 +7402,7 @@ async function handleApi(req, res, url) {
     pushMessage(conv, 'bot', text);
     audit(user, 'conversation.reply', `Resposta manual enviada (${conv.channel}) em "${workspace.name}".`, workspace.id);
     saveDb();
-    return sendJson(res, 200, { ok: true, conversation: publicConversation(conv, true) });
+    return sendJson(res, 200, { ok: true, conversation: publicConversation(conv, true, workspace) });
   }
   if (resource === 'conversations' && parts[2] && req.method === 'PUT') {
     const conv = db.conversations.find((c) => c.id === parts[2]);
@@ -7362,19 +7418,28 @@ async function handleApi(req, res, url) {
     audit(user, 'conversation.takeover',
       `Conversa ${conv.humanTakeover ? 'assumida por humano' : 'devolvida à automação'} em "${workspace.name}".`, workspace.id);
     saveDb();
-    return sendJson(res, 200, { ok: true, conversation: publicConversation(conv, true) });
+    return sendJson(res, 200, { ok: true, conversation: publicConversation(conv, true, workspace) });
   }
   if (resource === 'conversations' && req.method === 'GET') {
     if (parts[2]) {
       const conv = db.conversations.find((c) => c.id === parts[2]);
       if (!inScope(conv, workspace)) return sendJson(res, 404, { ok: false, error: 'Conversa não encontrada.' });
-      return sendJson(res, 200, { conversation: publicConversation(conv, true) });
+      if (conv.unread) { conv.unread = 0; saveDb(); }
+      return sendJson(res, 200, { conversation: publicConversation(conv, true, workspace) });
     }
-    return sendJson(res, 200, {
-      conversations: db.conversations
-        .filter((c) => c.workspaceId === workspace.id)
-        .map((c) => publicConversation(c)),
-    });
+    const all = db.conversations.filter((c) => c.workspaceId === workspace.id);
+    const accounts = channelAccounts(workspace).map((a) => ({ ...a,
+      total: all.filter((c) => conversationAccountKey(c, workspace) === a.key).length,
+      unread: all.filter((c) => conversationAccountKey(c, workspace) === a.key)
+        .reduce((sum, c) => sum + (c.unread || 0), 0) }));
+    const account = String(url.searchParams.get('account') || '');
+    const q = normalize(url.searchParams.get('q') || '');
+    const list = all.filter((c) => (!account || conversationAccountKey(c, workspace) === account) &&
+      (!q || normalize((c.username || '') + ' ' + (c.accountLabel || '') + ' ' +
+        ((c.messages[c.messages.length - 1] || {}).text || '')).includes(q)));
+    return sendJson(res, 200, { accounts, selectedAccount: account,
+      totalUnread: all.reduce((sum, c) => sum + (c.unread || 0), 0),
+      conversations: list.map((c) => publicConversation(c, false, workspace)) });
   }
 
   /* ---------- simulador (dentro do workspace) ---------- */
@@ -7772,6 +7837,7 @@ async function handleApi(req, res, url) {
             whatsapp: Boolean(body.ai.channels.whatsapp),
             messenger: Boolean(body.ai.channels.messenger) };
         }
+        if (Array.isArray(body.ai.accountKeys)) { const keys = sanitizeAccountKeys(body.ai.accountKeys, workspace); it.ai.accountKeys = keys; getIntegrations(workspace).ai.accountKeys = keys; }
         it.ai.instructions = String(body.ai.instructions || '').slice(0, 4000);
         if (body.ai.goal != null) it.ai.goal = String(body.ai.goal).slice(0, 300);
         it.ai.knowledge = String(body.ai.knowledge || '').slice(0, 60000);
@@ -9325,7 +9391,7 @@ var HELP_VARS={};
 var HELP_TEXTS={
 'campanhas':{t:'Campanhas e fluxos',h:'<p>Cada campanha espera uma palavra-chave no direct ou num comentário e conduz a conversa passo a passo até virar lead.</p><ul><li><strong>Editor visual:</strong> arraste os cards e ligue as setinhas.</li><li><strong>Editar fluxo:</strong> o mesmo fluxo em lista.</li><li>Pausar não apaga nada: a campanha só para de responder.</li></ul><p>Teste antes no Simulador para ver a conversa como o seguidor vê.</p>'},
 'editor-fluxo':{t:'Editor visual de fluxos',h:'<p>Arraste os cards para organizar. Para ligar um passo ao próximo, clique no círculo de saída do card e depois no card de destino.</p><p>Clique num card para editar o conteúdo dele ao lado. Use <strong>Expandir editor</strong> para trabalhar em tela cheia e <strong>Esc</strong> para sair.</p><p>Passos úteis: mensagem com botões, coletar nome/WhatsApp/e-mail, tag, link, WhatsApp, webhook, planilha, CRM, agente de IA e agendamento.</p>'},
-'inbox':{t:'Caixa de entrada',h:'<p>Todas as conversas do Instagram, WhatsApp, Messenger e do simulador num lugar só.</p><p>Ao <strong>assumir uma conversa</strong>, a IA e os fluxos automáticos pausam nela e você responde manualmente pelo mesmo canal. Devolva para a automação quando terminar.</p>'},
+'inbox':{t:'Caixa de entrada',h:'<p>Escolha a conta no seletor para ver só a caixa daquele número de WhatsApp, @ do Instagram ou Página do Facebook, ou veja todas juntas.</p><p>Ao <strong>assumir uma conversa</strong>, a IA e os fluxos automáticos pausam nela e você responde manualmente pelo mesmo canal. Devolva para a automação quando terminar.</p>'},
 'reunioes':{t:'Reuniões agendadas',h:'<p>Reuniões marcadas pelo agente de IA nas conversas e as criadas manualmente ficam aqui, com calendário, link para participar e o lead.</p><p><strong>Google Agenda:</strong> use <strong>Adicionar ao Google Agenda</strong> ou baixe o arquivo <strong>.ics</strong> em cada reunião. Ainda não há sincronização automática de ida e volta sem conectar sua conta Google; o link do Calendly/Google configurado em Integrações → Calendário é enviado ao lead e usado para consultar ocupados.</p><p>Você recebe alerta 1 hora antes e no horário. Mensagem automática ao lead não sai sozinha fora da janela de 24h.</p>'},
 'leads':{t:'Leads capturados',h:'<p>Quem deixou nome, WhatsApp ou e-mail nas conversas aparece aqui, com a rede de origem.</p><p>Arraste os cards entre as colunas conforme o atendimento avança. Clique num card para ver a ficha completa, o histórico da conversa e suas anotações.</p>'},
 'vendas':{t:'Vendas pelo chat',h:'<p>Cadastre os produtos aqui. Na conversa, o agente apresenta o catálogo e, ao fechar o pedido, gera o Pix usando a <strong>sua chave do Asaas</strong> (Integrações → Asaas) e o dinheiro cai direto na sua conta.</p><p>Quando o cliente paga, o pedido é marcado como pago, o lead vai para <strong>Ganho</strong> e você recebe um alerta.</p><p>Sem a chave do Asaas configurada, o agente apresenta o catálogo mas não gera o Pix.</p>'},
@@ -10158,8 +10224,42 @@ async function viewDashboard(el){
     +'<button class="btn ghost small dash-more" onclick="go(\\'leads\\')">Ver todos os leads</button>'
     +'</div></div>';
 }
+
+function accountIcon(ch){return ch==='whatsapp'?'🟢':ch==='instagram'?'📷':ch==='messenger'?'💬':'🧪'}
+function accountDisplay(a){
+  if(!a)return 'Todas as contas';
+  return accountIcon(a.channel)+' '+(a.channel==='whatsapp'?'WhatsApp ':'')+a.label+(a.primary?' (principal)':'')+(a.paused?' — pausada pelo plano':'');
+}
+function accountBadges(keys){
+  var all=state.channelAccounts||[];
+  if(!keys||!keys.length)return '<span class="badge neutral">Todas as contas</span>';
+  return keys.map(function(k){
+    var a=all.find(function(x){return x.key===k});
+    return '<span class="badge neutral">'+esc(a?accountDisplay(a):k)+'</span>';
+  }).join(' ');
+}
+function accountPickerHtml(selected,onchangeName){
+  var all=state.channelAccounts||[];
+  if(!all.length)return '<p class="muted">Nenhuma conta conectada ainda. Conecte WhatsApp/Instagram para escolher onde roda.</p>';
+  return '<label>Contas onde esta automação roda '+infoBtn('campanhas')+'</label>'
+    +'<p class="muted" style="margin:4px 0 8px">Nenhuma marcada = roda em todas as contas. Marque só os números/@ que devem responder.</p>'
+    +'<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">'
+    +all.map(function(a){
+      var on=(selected||[]).indexOf(a.key)>=0;
+      return '<label class="badge neutral" style="cursor:'+(a.paused?'not-allowed':'pointer')+';padding:8px 10px;display:inline-flex;gap:7px;align-items:center;max-width:100%">'
+        +'<input type="checkbox" style="width:auto;margin:0" '+(on?'checked':'')+(a.paused?' disabled':'')
+        +' onchange="'+onchangeName+'(this.dataset.key,this.checked)" data-key="'+esc(a.key)+'">'
+        +(a.profilePictureUrl?'<img src="'+esc(a.profilePictureUrl)+'" alt="" style="width:20px;height:20px;border-radius:50%;object-fit:cover">':'')
+        +'<span style="overflow:hidden;text-overflow:ellipsis">'+esc(accountDisplay(a))+'</span></label>';
+    }).join('')+'</div>';
+}
+function toggleCampaignAccount(key,on){
+  var keys=state.editing.accountKeys||[];
+  state.editing.accountKeys=on?keys.concat([key]):keys.filter(function(k){return k!==key});
+}
+
 async function viewCampaigns(el){
-  var d=await api(scoped('/api/campaigns'));state.campaigns=d.campaigns;
+  var d=await api(scoped('/api/campaigns'));state.campaigns=d.campaigns;state.channelAccounts=d.channelAccounts||[];
   if(state.editing!==null&&state.visualEditor){viewFlowEditor(el);return}
   if(state.editing!==null){viewCampaignEditor(el);return}
   el.innerHTML='<h1>Campanhas e <span class="grad">fluxos</span> '+infoBtn('campanhas')+'</h1>'
@@ -10168,7 +10268,7 @@ async function viewCampaigns(el){
     +(d.campaigns.length?d.campaigns.map(function(c){
       return '<div class="card hover" style="margin-bottom:14px"><div class="row"><div><h2>'+esc(c.name)+'</h2>'
         +'<p class="muted" style="margin:0">Gatilho: '+(c.trigger.type==='comment'?'comentário em post':'direct')
-        +' com <strong style="color:#fff">'+esc(c.trigger.keyword)+'</strong> · '+c.steps.length+' passos</p></div>'
+        +' com <strong style="color:#fff">'+esc(c.trigger.keyword)+'</strong> · '+c.steps.length+' passos</p><div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:7px">'+accountBadges(c.accountKeys)+'</div></div>'
         +'<div style="flex:0 0 auto;display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">'
         +(c.status==='draft'
           ?'<span class="badge warn">● Rascunho</span>'
@@ -10189,10 +10289,10 @@ async function viewCampaigns(el){
     }).join('')
     :'<div class="card empty"><div class="big">⚡</div><h2>Nenhuma campanha ainda</h2><p>Crie a primeira e veja o Instagram trabalhando por você.</p></div>');
 }
-function newCampaign(){state.editing={name:'',active:true,status:'draft',includeCalendarLink:false,trigger:{type:'direct',keyword:'',intent:''},steps:[{type:'message',text:'',buttons:[]}]};render()}
+function newCampaign(){state.editing={name:'',active:true,status:'draft',includeCalendarLink:false,accountKeys:[],trigger:{type:'direct',keyword:'',intent:''},steps:[{type:'message',text:'',buttons:[]}]};render()}
 function editingFromCampaign(c){
   var e=JSON.parse(JSON.stringify(c));
-  if(e.draft){e.name=e.draft.name;e.trigger=e.draft.trigger;e.steps=e.draft.steps;e.includeCalendarLink=e.draft.includeCalendarLink}
+  if(e.draft){e.name=e.draft.name;e.trigger=e.draft.trigger;e.steps=e.draft.steps;e.includeCalendarLink=e.draft.includeCalendarLink;e.accountKeys=e.draft.accountKeys||[]}
   return e;
 }
 function campaignStatusBadges(c){
@@ -10335,6 +10435,7 @@ function viewFlowEditor(el){
     +'<div><label>Palavra-chave</label><input value="'+esc(c.trigger.keyword)+'" oninput="state.editing.trigger.keyword=this.value"></div></div>'
     +'<label>Intenção (opcional — a IA dispara o fluxo quando a mensagem combina, mesmo sem a palavra-chave)</label>'
     +'<input value="'+esc(c.trigger.intent||'')+'" oninput="state.editing.trigger.intent=this.value" placeholder="ex.: pessoa quer saber preço ou pedir orçamento">'
+    +accountPickerHtml(c.accountKeys,'toggleCampaignAccount')
     +'<div class="flow-palette"><span class="muted" style="align-self:center;font-weight:800">Adicionar:</span>'
     +Object.keys(STEP_LABELS).filter(function(t){return t!=='save'}).map(function(t){
         return '<button onclick="addFlowStep(\\''+t+'\\')">'+STEP_LABELS[t]+'</button>';
@@ -10430,6 +10531,7 @@ function viewCampaignEditor(el){
     +'<div><label>Palavra-chave</label><input value="'+esc(c.trigger.keyword)+'" oninput="state.editing.trigger.keyword=this.value" placeholder="ex.: AGENTE"></div></div>'
     +'<label>Intenção (opcional — a IA dispara o fluxo quando a mensagem combina, mesmo sem a palavra-chave)</label>'
     +'<input value="'+esc(c.trigger.intent||'')+'" oninput="state.editing.trigger.intent=this.value" placeholder="ex.: pessoa quer saber preço ou pedir orçamento">'
+    +accountPickerHtml(c.accountKeys,'toggleCampaignAccount')
     +'<label style="display:flex;gap:9px;align-items:center;margin:16px 0 4px;cursor:pointer">'
     +'<input type="checkbox" style="width:auto;margin:0" '+(c.includeCalendarLink?'checked':'')
     +' onchange="state.editing.includeCalendarLink=this.checked">'
@@ -10506,28 +10608,66 @@ async function checkOrder(id){
     toast(d.order.status==='pago'?'Pagamento confirmado! 🎉':'Ainda aguardando pagamento.');render();}catch(e){toast(e.message)}
 }
 async function viewInbox(el){
-  var d=await api(scoped('/api/conversations'));
+  var saved='';try{saved=sessionStorage.getItem('techne-inbox-account-'+(state.workspaceId||''))||''}catch(e){}
+  if(state.inboxAccount===undefined)state.inboxAccount=saved;
+  var qs=[];
+  if(state.inboxAccount)qs.push('account='+encodeURIComponent(state.inboxAccount));
+  if(state.inboxSearch)qs.push('q='+encodeURIComponent(state.inboxSearch));
+  var d=await api(scoped('/api/conversations'+(qs.length?'?'+qs.join('&'):'')));
+  state.channelAccounts=d.accounts||[];
   try{var ig=await api(scoped('/api/integrations'));state.quickReplies=ig.integrations.quickReplies||[]}catch(e){state.quickReplies=state.quickReplies||[]}
-  el.innerHTML='<h1>Caixa de <span class="grad">entrada</span> '+infoBtn('inbox')+'</h1>'
-    +'<p class="subtitle">Todas as conversas deste espaço, do simulador e do Instagram conectado.</p>'
+  var selected=(d.accounts||[]).find(function(a){return a.key===state.inboxAccount});
+  var title=selected?('Caixa de entrada — '+accountDisplay(selected)):'Caixa de entrada — Todas as contas';
+  el.innerHTML='<h1>'+esc(title)+' '+infoBtn('inbox')+'</h1>'
+    +'<p class="subtitle">'+(selected
+      ?'Você está olhando só as conversas desta conta. Responder aqui sai por ela.'
+      :'Todas as conversas deste espaço. Escolha uma conta para ver a caixa exclusiva dela.')+'</p>'
+    +'<div class="card" style="margin-bottom:16px"><div style="display:flex;gap:10px;flex-wrap:wrap;align-items:end">'
+    +'<div style="flex:1;min-width:min(320px,100%)"><label>Conta / número</label>'
+    +'<select onchange="setInboxAccount(this.value)" style="margin:0">'
+    +'<option value=""'+(!state.inboxAccount?' selected':'')+'>Todas as contas'+(d.totalUnread?' ('+d.totalUnread+' não lida(s))':'')+'</option>'
+    +(d.accounts||[]).map(function(a){
+      return '<option value="'+esc(a.key)+'"'+(state.inboxAccount===a.key?' selected':'')+(a.paused?' disabled':'')+'>'
+        +esc(accountDisplay(a))+' · '+a.total+' conversa(s)'+(a.unread?' · '+a.unread+' não lida(s)':'')+'</option>';
+    }).join('')+'</select></div>'
+    +'<div style="flex:1;min-width:min(240px,100%)"><label>Buscar nesta caixa</label>'
+    +'<input value="'+esc(state.inboxSearch||'')+'" placeholder="Nome, @ ou texto da última mensagem" '
+    +'onchange="state.inboxSearch=this.value;render()" style="margin:0"></div>'
+    +(state.inboxSearch?'<button class="btn ghost" onclick="state.inboxSearch=\\'\\';render()">Limpar busca</button>':'')
+    +'</div>'
+    +((d.accounts||[]).length?'<div style="display:flex;gap:7px;flex-wrap:wrap;margin-top:12px">'
+      +'<button class="btn '+(!state.inboxAccount?'':'ghost')+' small" onclick="setInboxAccount(\\'\\')">Todas</button>'
+      +d.accounts.map(function(a){
+        return '<button class="btn '+(state.inboxAccount===a.key?'':'ghost')+' small" '+(a.paused?'disabled':'')
+          +' data-key="'+esc(a.key)+'" onclick="setInboxAccount(this.dataset.key)">'
+          +(a.profilePictureUrl?'<img src="'+esc(a.profilePictureUrl)+'" alt="" style="width:18px;height:18px;border-radius:50%;vertical-align:-4px;margin-right:5px;object-fit:cover">':'')
+          +esc(accountDisplay(a))+(a.unread?' · '+a.unread:'')+'</button>';
+      }).join('')+'</div>':'<p class="muted" style="margin:10px 0 0">Nenhuma conta de WhatsApp/Instagram conectada ainda.</p>')
+    +'</div>'
     +'<div class="card">'
     +(d.conversations.length
-      ? '<table><tr><th>Seguidor</th><th>Canal</th><th>Última mensagem</th><th>Tags</th><th>Atualizada</th></tr>'
+      ? '<div style="overflow-x:auto"><table><tr><th>Contato</th><th>Conta</th><th>Última mensagem</th><th>Tags</th><th>Atualizada</th></tr>'
         +d.conversations.map(function(c){
-          return '<tr class="conv" onclick="openConversation(\\''+c.id+'\\')"><td><strong>@'+esc(c.username||'desconhecido')+'</strong>'
+          return '<tr class="conv" onclick="openConversation(\\''+c.id+'\\')"><td><strong>'+(c.channel==='instagram'?'@':'')+esc(c.username||'desconhecido')+'</strong>'
+            +(c.unread?' <span class="badge warn">'+c.unread+' nova(s)</span>':'')
             +(c.humanTakeover?' <span class="badge warn">humano</span>':'')+(c.goalReached?' <span class="badge ok">meta ✓</span>':'')+'</td>'
-            +'<td><span class="badge neutral">'+esc(c.channel)+'</span></td>'
+            +'<td><span class="badge neutral">'+esc(c.accountLabel||channelLabel(c.channel))+'</span></td>'
             +'<td>'+esc(c.lastMessage?c.lastMessage.text:'')+'</td>'
             +'<td>'+(c.tags||[]).map(function(t){return '<span class="tag">'+esc(t)+'</span>'}).join('')+'</td>'
-            +'<td class="muted">'+fmtDate(c.updatedAt)+'</td></tr>'}).join('')+'</table>'
-      : '<div class="empty"><div class="big">✉</div><h2>Nenhuma conversa ainda</h2><p>As conversas do simulador e do Instagram aparecem aqui.</p></div>')
+            +'<td class="muted">'+fmtDate(c.updatedAt)+'</td></tr>'}).join('')+'</table></div>'
+      : '<div class="empty"><div class="big">✉</div><h2>Nenhuma conversa nesta caixa</h2><p>Quando alguém chamar nesta conta, a conversa aparece aqui.</p></div>')
     +'</div><div id="convDetail" style="margin-top:16px"></div>';
+}
+function setInboxAccount(key){
+  state.inboxAccount=key||'';
+  try{sessionStorage.setItem('techne-inbox-account-'+(state.workspaceId||''),state.inboxAccount)}catch(e){}
+  render();
 }
 async function openConversation(id){
   var d=await api(scoped('/api/conversations/'+id));var c=d.conversation;
   var qr=state.quickReplies||[];
   document.getElementById('convDetail').innerHTML='<div class="card"><div class="row"><div><h2>@'+esc(c.username||'desconhecido')
-    +' <span class="badge neutral">'+esc(channelLabel(c.channel))+'</span>'
+    +' <span class="badge neutral">'+esc(c.accountLabel||channelLabel(c.channel))+'</span>'
     +(c.humanTakeover?' <span class="badge warn">atendimento humano</span>':'')
     +(c.goalReached?' <span class="badge ok">meta atingida ✓</span>':'')+'</h2></div>'
     +'<div style="flex:0 0 auto"><button class="btn ghost small" onclick="toggleTakeover(\\''+c.id+'\\','+(c.humanTakeover?'false':'true')+')">'
@@ -10542,7 +10682,7 @@ async function openConversation(id){
     +(qr.length?'<div style="display:flex;gap:7px;flex-wrap:wrap;margin:12px 0 4px">'
       +qr.map(function(q,i){return '<button class="btn ghost small" onclick="useQuickReply('+i+')">'+esc(q.slice(0,42))+'</button>'}).join('')+'</div>':'')
     +'<div style="display:flex;gap:9px;margin-top:10px;flex-wrap:wrap">'
-    +'<input id="convReply" data-rich data-vars="nome,empresa" data-max="1000" placeholder="Responder manualmente pelo '+esc(channelLabel(c.channel))+'…" style="flex:1;min-width:220px" '
+    +'<input id="convReply" data-rich data-vars="nome,empresa" data-max="1000" placeholder="Responder manualmente por '+esc(c.accountLabel||channelLabel(c.channel))+'…" style="flex:1;min-width:220px" '
     +'onkeydown="if(event.key===\\'Enter\\')sendConvReply(\\''+c.id+'\\')">'
     +'<button class="btn" onclick="sendConvReply(\\''+c.id+'\\')">Enviar</button></div>'
     +'<p class="muted" style="margin:8px 0 0">Assumir a conversa pausa a IA e os fluxos automáticos nela até você devolver.</p></div>';
@@ -11676,7 +11816,7 @@ async function disconnectWhatsApp(){
   }catch(e){toast(e.message)}
 }
 async function viewIntegrations(el){
-  var d=await api(scoped('/api/integrations'));var it=d.integrations;
+  var d=await api(scoped('/api/integrations'));var it=d.integrations;state.channelAccounts=it.channelAccounts||state.channelAccounts||[];aiAccountSelection=(it.ai.accountKeys||[]).slice();
   if(!isAdmin()){
     el.innerHTML='<h1>Integrações</h1><p class="subtitle">Conecte seu WhatsApp e configure o recebimento das suas vendas pelo chat.</p>'
       +'<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr))">'+whatsappCard(it,false)+asaasCard(it)+emailSmtpCard(it)+placesCard(it)+'</div>';
@@ -11722,6 +11862,7 @@ async function viewIntegrations(el){
           +'<input type="checkbox" id="aiCh_'+c[0]+'" style="width:auto;margin:0"'+(on?' checked':'')+'> '+c[1]+'</label>';
       }).join('')
     +'</div>'
+    +accountPickerHtml(it.ai.accountKeys,'toggleAiAccount')
     +'<label>Provedor preferencial</label><select id="aiProvider" onchange="aiProviderHint()">'
     +[['openai','OpenAI (ChatGPT)'],['gemini','Google Gemini'],['claude','Anthropic Claude']]
       .map(function(o){return '<option value="'+o[0]+'"'+(it.ai.provider===o[0]?' selected':'')+'>'+o[1]+'</option>'}).join('')+'</select>'
@@ -12010,6 +12151,11 @@ function addKnowledgeFiles(input){
   });
   input.value='';
 }
+var aiAccountSelection=null;
+function toggleAiAccount(key,on){
+  if(aiAccountSelection===null)aiAccountSelection=[];
+  aiAccountSelection=on?aiAccountSelection.concat([key]):aiAccountSelection.filter(function(k){return k!==key});
+}
 function saveAi(){
   saveIntegration({ai:{enabled:document.getElementById('aiEnabled').checked,
     provider:document.getElementById('aiProvider').value,
@@ -12022,7 +12168,8 @@ function saveAi(){
     channels:{instagram:document.getElementById('aiCh_instagram').checked,
       comments:document.getElementById('aiCh_comments').checked,
       whatsapp:document.getElementById('aiCh_whatsapp').checked,
-      messenger:document.getElementById('aiCh_messenger').checked}}},
+      messenger:document.getElementById('aiCh_messenger').checked},
+    accountKeys:aiAccountSelection||[]}},
     'Pronto! Agente de IA salvo.');
 }
 function saveCrmProviders(){
