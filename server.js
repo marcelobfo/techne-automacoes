@@ -2614,13 +2614,78 @@ const SCHEDULE_TYPES = ['reel', 'post', 'carrossel'];
 const SCHEDULE_POLL_MS = Number(process.env.SCHEDULE_POLL_MS || 5000);
 const SCHEDULE_POLL_MAX = Number(process.env.SCHEDULE_POLL_MAX || 24);
 
+const CAROUSEL_MIN_SLIDES = 2;
+const CAROUSEL_MAX_SLIDES = 10; // limite do Instagram
+function validHttpsUrl(value) {
+  const url = String(value || '').trim().slice(0, 1000);
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' ? url : '';
+  } catch { return ''; }
+}
+/* Slides de um carrossel já salvo. Agendamentos antigos (antes do
+ * carrossel de vários slides) só têm mediaUrl: devolve 1 item e a
+ * publicação segue como imagem única, sem quebrar o que já estava
+ * programado. */
+function scheduleSlides(schedule) {
+  if (Array.isArray(schedule.mediaUrls) && schedule.mediaUrls.length) {
+    return schedule.mediaUrls.map((u) => String(u || '').trim()).filter(Boolean);
+  }
+  return schedule.mediaUrl ? [String(schedule.mediaUrl).trim()] : [];
+}
+function isVideoUrl(url) {
+  try { return /\.(mp4|mov)$/i.test(new URL(url).pathname); } catch { return false; }
+}
 function sanitizeSchedule(input, workspaceId, existing) {
   const type = SCHEDULE_TYPES.includes(input.type) ? input.type : 'post';
-  const mediaUrl = String(input.mediaUrl || '').trim().slice(0, 1000);
-  let parsed = null;
-  try { parsed = new URL(mediaUrl); } catch { /* inválida */ }
-  if (!parsed || parsed.protocol !== 'https:') {
+  let mediaUrls = [];
+  if (type === 'carrossel') {
+    const raw = Array.isArray(input.mediaUrls)
+      ? input.mediaUrls
+      : String(input.mediaUrls || '').split(/\r?\n/);
+    mediaUrls = raw.map((u) => String(u || '').trim()).filter(Boolean);
+    if (!mediaUrls.length && input.mediaUrl) mediaUrls = [String(input.mediaUrl).trim()];
+    if (mediaUrls.length < CAROUSEL_MIN_SLIDES) {
+      return { error: 'O carrossel precisa de pelo menos 2 imagens. ' +
+        'Envie ou cole o link de cada slide (de 2 a 10), ou troque o tipo para Post se for uma imagem só.' };
+    }
+    if (mediaUrls.length > CAROUSEL_MAX_SLIDES) {
+      return { error: 'O carrossel aceita no máximo 10 slides e você colocou ' +
+        mediaUrls.length + '. Tire os excedentes para salvar.' };
+    }
+    for (let i = 0; i < mediaUrls.length; i++) {
+      if (!validHttpsUrl(mediaUrls[i])) {
+        return { error: 'O slide ' + (i + 1) + ' do carrossel está sem link válido. ' +
+          'Envie a imagem ou cole o link público começando com https://.' };
+      }
+      mediaUrls[i] = validHttpsUrl(mediaUrls[i]);
+    }
+  }
+  const mediaUrl = type === 'carrossel' ? mediaUrls[0] : validHttpsUrl(input.mediaUrl);
+  if (!mediaUrl) {
     return { error: 'Envie o arquivo ou cole o link público da mídia começando com https://.' };
+  }
+  /* Capa do Reel (opcional): imagem própria (cover_url) ou o segundo do
+   * vídeo que vira capa (thumb_offset). Só vale para Reel. */
+  let coverUrl = '';
+  let thumbOffsetSeconds = null;
+  if (type === 'reel') {
+    if (String(input.coverUrl || '').trim()) {
+      coverUrl = validHttpsUrl(input.coverUrl);
+      if (!coverUrl) {
+        return { error: 'O link da capa do Reel não é válido. Envie a imagem da capa ' +
+          'ou cole um link público começando com https://, ou deixe o campo vazio.' };
+      }
+    }
+    const rawThumb = input.thumbOffsetSeconds;
+    if (rawThumb !== undefined && rawThumb !== null && String(rawThumb).trim() !== '') {
+      const secs = Number(String(rawThumb).replace(',', '.'));
+      if (!Number.isFinite(secs) || secs < 0 || secs > 3600) {
+        return { error: 'Informe em qual segundo do vídeo fica a capa, com um número ' +
+          'a partir de 0 (ex.: 2 ou 2,5), ou deixe o campo vazio.' };
+      }
+      thumbOffsetSeconds = Math.round(secs * 1000) / 1000;
+    }
   }
   const when = new Date(input.scheduledAt || '');
   if (Number.isNaN(when.getTime())) return { error: 'Informe a data e a hora da publicação.' };
@@ -2628,11 +2693,16 @@ function sanitizeSchedule(input, workspaceId, existing) {
     schedule: {
       id: existing ? existing.id : uid('post'),
       workspaceId, type, mediaUrl,
+      mediaUrls: type === 'carrossel' ? mediaUrls : [],
+      coverUrl, thumbOffsetSeconds,
       caption: String(input.caption || '').slice(0, 2200),
-        crossPostFacebook: input.crossPostFacebook !== false,
+      crossPostFacebook: input.crossPostFacebook !== false,
       scheduledAt: when.toISOString(),
       status: 'agendado',
-      containerId: null, mediaId: null, error: '',
+      containerId: null, childContainerIds: [], mediaId: null, error: '',
+      facebookPostId: existing ? (existing.facebookPostId || null) : null,
+      facebookPage: existing ? (existing.facebookPage || '') : '',
+      facebookError: existing ? (existing.facebookError || '') : '',
       metrics: existing ? (existing.metrics || null) : null,
       metricsError: existing ? (existing.metricsError || '') : '',
       publishedAt: null,
@@ -2691,6 +2761,33 @@ async function publishToFacebookPage(workspace, schedule) {
     if (!finish.ok) return { ok: false, error: publishErrorMessage(finish.data, finish.status) };
     return { ok: true, pageName: page.name, id: String(videoId) };
   }
+  const slides = schedule.type === 'carrossel' ? scheduleSlides(schedule) : [];
+  if (slides.length > 1) {
+    /* Álbum na Página: sobe cada foto como não publicada e junta tudo
+     * num post só (attached_media). Slide em vídeo não entra nesse
+     * formato: nesse caso nada é postado na Página e o motivo fica
+     * registrado, sem fingir que saiu. */
+    if (slides.some(isVideoUrl)) {
+      return { ok: false, error: 'Carrossel com vídeo ainda não é publicado na Página do Facebook. ' +
+        'Ele saiu no Instagram; na Página, poste manualmente se quiser.' };
+    }
+    const photoIds = [];
+    for (let i = 0; i < slides.length; i++) {
+      const up = await graphFetch(`/${encodeURIComponent(page.id)}/photos`, {
+        method: 'POST', token, form: { url: slides[i], published: 'false' } });
+      if (!up.ok || !up.data.id) {
+        return { ok: false, error: 'A Página recusou a foto ' + (i + 1) + ' do carrossel: ' +
+          publishErrorMessage(up.data, up.status) };
+      }
+      photoIds.push(String(up.data.id));
+    }
+    const form = { message: stripRichMarkup(schedule.caption) };
+    photoIds.forEach((id, i) => { form['attached_media[' + i + ']'] = JSON.stringify({ media_fbid: id }); });
+    const feed = await graphFetch(`/${encodeURIComponent(page.id)}/feed`, {
+      method: 'POST', token, form });
+    if (!feed.ok || !feed.data.id) return { ok: false, error: publishErrorMessage(feed.data, feed.status) };
+    return { ok: true, pageName: page.name, id: String(feed.data.id) };
+  }
   const photo = await graphFetch(`/${encodeURIComponent(page.id)}/photos`, {
     method: 'POST', token, form: { url: schedule.mediaUrl, caption: stripRichMarkup(schedule.caption) } });
   if (!photo.ok || !photo.data.id) return { ok: false, error: publishErrorMessage(photo.data, photo.status) };
@@ -2720,11 +2817,61 @@ async function publishSchedule(schedule, actor) {
   schedule.updatedAt = now();
   saveDb();
   console.log(`[agendamentos] publicando workspace=${workspace.slug} tipo=${schedule.type} id=${schedule.id}`);
+  /* Aguarda um container ficar pronto (mesmo polling de sempre). */
+  const waitContainer = async (containerId, label) => {
+    for (let i = 0; i < SCHEDULE_POLL_MAX; i++) {
+      const st = await graphFetch(
+        `/${encodeURIComponent(containerId)}?fields=status_code`, { token: ig.accessToken });
+      const code = st.data && st.data.status_code;
+      if (code === 'FINISHED') return '';
+      if (code === 'ERROR' || code === 'EXPIRED') {
+        return 'A Meta não conseguiu processar ' + label + ' (status ' + code + '). ' +
+          'Confira formato, tamanho e se a URL é pública.';
+      }
+      if (i < SCHEDULE_POLL_MAX - 1) await new Promise((r) => setTimeout(r, SCHEDULE_POLL_MS));
+    }
+    return 'A mídia demorou demais para processar na Meta (' + label + '). ' +
+      'Tente publicar de novo em alguns minutos.';
+  };
   try {
     const plainCaption = stripRichMarkup(schedule.caption);
-    const form = schedule.type === 'reel'
-      ? { media_type: 'REELS', video_url: schedule.mediaUrl, caption: plainCaption, share_to_feed: 'true' }
-      : { image_url: schedule.mediaUrl, caption: plainCaption };
+    const slides = schedule.type === 'carrossel' ? scheduleSlides(schedule) : [];
+    let form;
+    if (schedule.type === 'reel') {
+      form = { media_type: 'REELS', video_url: schedule.mediaUrl, caption: plainCaption, share_to_feed: 'true' };
+      /* Capa própria tem prioridade; sem capa, vale o segundo escolhido
+       * (a Meta espera thumb_offset em milissegundos). */
+      if (schedule.coverUrl) form.cover_url = schedule.coverUrl;
+      else if (schedule.thumbOffsetSeconds != null) {
+        form.thumb_offset = String(Math.round(Number(schedule.thumbOffsetSeconds) * 1000));
+      }
+    } else if (slides.length > 1) {
+      /* Carrossel: um container filho por slide (is_carousel_item),
+       * na ordem, aguardando cada um; depois o container pai. */
+      schedule.childContainerIds = [];
+      for (let i = 0; i < slides.length; i++) {
+        const childForm = isVideoUrl(slides[i])
+          ? { media_type: 'VIDEO', video_url: slides[i], is_carousel_item: 'true' }
+          : { image_url: slides[i], is_carousel_item: 'true' };
+        const child = await graphFetch(`/${encodeURIComponent(ig.accountId)}/media`, {
+          method: 'POST', token: ig.accessToken, form: childForm,
+        });
+        if (!child.ok || !child.data.id) {
+          return fail('A Meta recusou o slide ' + (i + 1) + ' do carrossel: ' +
+            publishErrorMessage(child.data, child.status));
+        }
+        schedule.childContainerIds.push(String(child.data.id));
+        schedule.updatedAt = now();
+        saveDb();
+        const childError = await waitContainer(String(child.data.id), 'o slide ' + (i + 1) + ' do carrossel');
+        if (childError) return fail(childError);
+      }
+      form = { media_type: 'CAROUSEL', children: schedule.childContainerIds.join(','), caption: plainCaption };
+    } else {
+      /* Post, ou carrossel antigo de 1 mídia já programado antes desta
+       * versão: publica como imagem única, como sempre foi. */
+      form = { image_url: schedule.mediaUrl, caption: plainCaption };
+    }
     const created = await graphFetch(`/${encodeURIComponent(ig.accountId)}/media`, {
       method: 'POST', token: ig.accessToken, form,
     });
@@ -2732,19 +2879,8 @@ async function publishSchedule(schedule, actor) {
     schedule.containerId = String(created.data.id);
     schedule.updatedAt = now();
     saveDb();
-    let ready = false;
-    for (let i = 0; i < SCHEDULE_POLL_MAX; i++) {
-      const st = await graphFetch(
-        `/${encodeURIComponent(schedule.containerId)}?fields=status_code`, { token: ig.accessToken });
-      const code = st.data && st.data.status_code;
-      if (code === 'FINISHED') { ready = true; break; }
-      if (code === 'ERROR' || code === 'EXPIRED') {
-        return fail('A Meta não conseguiu processar a mídia (status ' + code + '). ' +
-          'Confira formato, tamanho e se a URL é pública.');
-      }
-      if (i < SCHEDULE_POLL_MAX - 1) await new Promise((r) => setTimeout(r, SCHEDULE_POLL_MS));
-    }
-    if (!ready) return fail('A mídia demorou demais para processar na Meta. Tente publicar de novo em alguns minutos.');
+    const waitError = await waitContainer(schedule.containerId, 'a mídia');
+    if (waitError) return fail(waitError);
     const published = await graphFetch(`/${encodeURIComponent(ig.accountId)}/media_publish`, {
       method: 'POST', token: ig.accessToken, form: { creation_id: schedule.containerId },
     });
@@ -7672,7 +7808,7 @@ const PAGE = `<!doctype html>
   .ig-user{font-weight:800;font-size:14px;color:#111;line-height:1.2;word-break:break-all}
   .ig-sub{font-size:12px;color:#5b6b82}
   .ig-type{margin-left:auto;flex:none}
-  .ig-media{background:#0f172a;aspect-ratio:4/5;display:grid;place-items:center;overflow:hidden}
+  .ig-media{background:#0f172a;aspect-ratio:4/5;display:grid;place-items:center;overflow:hidden;position:relative}
   .ig-media.reel{aspect-ratio:9/16;max-height:560px;width:100%}
   .ig-media img,.ig-media video{width:100%;height:100%;object-fit:cover;display:block}
   .ig-media video{object-fit:contain;background:#000}
@@ -7695,6 +7831,21 @@ const PAGE = `<!doctype html>
   .upload-bar{height:8px;background:#e3e8ef;border-radius:999px;overflow:hidden;margin-top:8px;display:none}
   .upload-bar>div{height:100%;width:0;background:var(--accent);transition:width .2s ease}
   .btn[disabled]{opacity:.55;cursor:wait}
+  .ig-count{position:absolute;top:10px;right:10px;background:rgba(15,23,42,.78);color:#fff;
+    border-radius:999px;padding:3px 10px;font-size:12px;font-weight:800;z-index:2}
+  .ig-dots{position:absolute;bottom:10px;left:0;right:0;display:flex;gap:5px;justify-content:center;z-index:2}
+  .ig-dots span{width:6px;height:6px;border-radius:50%;background:rgba(255,255,255,.55)}
+  .ig-dots span.on{background:#fff}
+  .sch-slides{display:grid;grid-template-columns:repeat(auto-fill,minmax(86px,1fr));gap:10px;margin:10px 0 4px}
+  .sch-slide{border:1px solid var(--line);border-radius:12px;overflow:hidden;background:var(--panel)}
+  .sch-slide img{width:100%;aspect-ratio:4/5;object-fit:cover;display:block;background:#0f172a}
+  .sch-slide .sch-slide-bar{display:flex;align-items:center;gap:2px;padding:4px 6px;font-size:12px;color:var(--muted)}
+  .sch-slide .sch-slide-bar b{color:var(--ink);margin-right:auto}
+  .sch-slide button{border:0;background:transparent;color:var(--muted);cursor:pointer;
+    font-size:14px;line-height:1;padding:5px 6px;border-radius:7px;min-width:28px;min-height:28px}
+  .sch-slide button:hover{color:var(--ink);background:var(--bg)}
+  body.dark .upload-box{background:#101825;border-color:var(--line)}
+  body.dark .upload-box input[type=file]{background:#0f141c;color:var(--text)}
   @media (max-width:900px){
     .sch-layout{grid-template-columns:1fr}
     .preview-wrap{position:static;order:-1}
@@ -8304,7 +8455,7 @@ var HELP_TEXTS={
 'instagram':{t:'Conectar o Instagram',h:'<p>Clique em <strong>Conectar Instagram</strong> e entre com a conta do Facebook que administra a Página vinculada ao Instagram profissional da empresa.</p><p>Autorize as permissões pedidas: são elas que permitem responder directs e comentários e publicar os posts agendados, tudo pela API oficial da Meta.</p><p>Se aparecer mais de uma conta, escolha a da empresa. Para trocar de conta depois, use <strong>Reconectar</strong>.</p>'},
 'instagram-manual':{t:'Conexão manual (contingência)',h:'<p>Use só se o login oficial ainda não estiver liberado.</p><ol><li>No painel da Meta, gere um token de acesso da conta profissional.</li><li>Cole aqui o ID da conta, o @ e o token.</li><li>Salve: o token fica guardado sem exibição e usado só neste espaço.</li></ol>'},
 'instagram-webhook':{t:'Webhook da Meta',h:'<p>No app da Meta, cadastre a URL do webhook mostrada nesta tela e assine os campos:</p><ul><li><code>messages</code></li><li><code>messaging_postbacks</code></li><li><code>comments</code></li></ul><p>Os eventos são roteados automaticamente para o cliente dono da conta, e cada conta conectada é assinada nos webhooks pela plataforma.</p><p>Login unificado com a configuração personalizada do app. Permissões: <code>instagram_basic</code>, <code>instagram_manage_messages</code>, <code>instagram_manage_comments</code>, <code>instagram_content_publish</code> e permissões de Página.</p>'},
-'agendamentos':{t:'Agendamentos',h:'<p>Programe Reels, posts e carrosséis: a plataforma publica sozinha no Instagram conectado, no horário escolhido, e também na Página do Facebook vinculada se a opção estiver marcada.</p><p>Envie o arquivo do seu aparelho ou cole um link público. Na prévia você vê como o post vai ficar.</p><p>Depois de publicado, as métricas (visualizações, curtidas, comentários) aparecem aqui para você saber o que mais rendeu.</p>'},
+'agendamentos':{t:'Agendamentos',h:'<p>Programe Reels, posts e carrosséis: a plataforma publica sozinha no Instagram conectado, no horário escolhido, e também na Página do Facebook vinculada se a opção estiver marcada.</p><p>Envie o arquivo do seu aparelho ou cole um link público. Na prévia você vê como o post vai ficar.</p><p><strong>Carrossel:</strong> envie de 2 a 10 imagens de uma vez (ou cole um link por linha). A ordem dos slides é a ordem da lista; use as setas nas miniaturas para trocar.</p><p><strong>Capa do Reel:</strong> opcional. Envie uma imagem de capa ou informe em qual segundo do vídeo fica a capa. Se os dois forem preenchidos, vale a imagem de capa.</p><p>Depois de publicado, as métricas (visualizações, curtidas, comentários) aparecem aqui para você saber o que mais rendeu.</p>'},
 'criativo-post':{t:'Criar post com IA',h:'<p>Descreva o post do seu negócio (ex.: “sexta da pizza, foto apetitosa, promoção de hoje”) e a IA cria a imagem e a legenda já com o nome da empresa.</p><p>Você pode gerar um post só ou uma sequência de vários dias. Confira a prévia, ajuste a legenda se quiser e agende.</p>'},
 'webhook':{t:'Webhook de saída',h:'<p>Avisamos outra ferramenta (POST JSON) quando um lead é criado/atualizado ou uma conversa começa.</p><ol><li>Cole a URL de destino da ferramenta.</li><li>Marque os eventos que quer receber.</li><li>Salve e clique em <strong>Enviar teste</strong> para conferir a chegada.</li></ol>'},
 'whatsapp':{t:'WhatsApp (Meta Cloud API)',h:'<p>Envie mensagem para os leads direto da tela de Leads, pelo número oficial da empresa. Texto livre só dentro da janela de 24h desde a última mensagem do cliente; fora dela, use um template aprovado.</p><p>Onde pegar os dados: no app da Meta, em WhatsApp → Configuração da API, ficam o <strong>Phone number ID</strong> e o <strong>ID da conta (WABA)</strong>. O token permanente é gerado em Configurações do negócio → Usuários do sistema, com as permissões de mensagens e gerenciamento do WhatsApp.</p><p>Você pode cadastrar vários números: com o canal WhatsApp ligado no agente de IA, ele responde em todos eles.</p>'},
@@ -9778,7 +9929,7 @@ function intStatus(ok,label){
   return '<span class="badge '+(ok?'on':'neutral')+'">● '+(ok?(label||'Configurado'):'Não configurado')+'</span>';
 }
 
-var SCHEDULE_LABELS={reel:'Reel',post:'Post (imagem)',carrossel:'Carrossel (1 mídia)'};
+var SCHEDULE_LABELS={reel:'Reel',post:'Post (imagem)',carrossel:'Carrossel (2 a 10 imagens)'};
 var SCHEDULE_STATUS={agendado:['Agendado','neutral'],publicando:['Publicando…','neutral'],
   publicado:['Publicado','on'],erro:['Erro','off'],cancelado:['Cancelado','off']};
 function toLocalInput(iso){
@@ -9794,12 +9945,16 @@ function igPreview(sch){
   var user=(state.igUsername||'').replace(/^@/,'')
     || String(state.me.workspace.name||'suaempresa').toLowerCase().replace(/[^a-z0-9._]/g,'');
   var typeLabel=sch.type==='reel'?'Reel':(sch.type==='carrossel'?'Carrossel':'Post');
-  var url=String(sch.mediaUrl||'').trim();
+  var slides=(sch.type==='carrossel'&&Array.isArray(sch.mediaUrls))
+    ?sch.mediaUrls.filter(function(u){return String(u||'').trim()})
+    :(sch.mediaUrl?[sch.mediaUrl]:[]);
+  var url=String(slides[0]||sch.mediaUrl||'').trim();
   var media;
   if(!url){
     media='<div class="ig-placeholder" style="display:grid">Envie o arquivo ao lado<br>ou cole o link para ver a prévia aqui.</div>';
   }else if(sch.type==='reel'){
-    media='<video src="'+esc(url)+'" controls playsinline preload="metadata" '
+    media='<video src="'+esc(url)+'"'+(sch.coverUrl?' poster="'+esc(sch.coverUrl)+'"':'')
+      +' controls playsinline preload="metadata" '
       +'onerror="this.style.display=\\'none\\';this.nextElementSibling.style.display=\\'grid\\'"></video>'
       +'<div class="ig-placeholder">Não conseguimos carregar esse vídeo.<br>Confira se o arquivo ou link é MP4 ou MOV e está público.</div>';
   }else{
@@ -9813,7 +9968,12 @@ function igPreview(sch){
     +'<div><div class="ig-user">'+esc(user)+'</div>'
     +'<div class="ig-sub">'+(sch.type==='reel'?'Vídeo · Reel':'Publicação do feed')+'</div></div>'
     +'<span class="badge neutral ig-type">'+typeLabel+'</span></div>'
-    +'<div class="ig-media'+(sch.type==='reel'?' reel':'')+'">'+media+'</div>'
+    +'<div class="ig-media'+(sch.type==='reel'?' reel':'')+'">'+media
+    +(sch.type==='carrossel'&&slides.length>1
+      ?'<span class="ig-count">1/'+slides.length+'</span><span class="ig-dots">'
+        +slides.map(function(_,i){return '<span'+(i===0?' class="on"':'')+'></span>'}).join('')+'</span>'
+      :'')
+    +'</div>'
     +'<div class="ig-actions">'
     +igIcon('<path d="M12 20.7C6.4 17 3 13.6 3 9.9 3 7.2 5 5 7.6 5c1.7 0 3.4.9 4.4 2.4C13 5.9 14.7 5 16.4 5 19 5 21 7.2 21 9.9c0 3.7-3.4 7.1-9 10.8z"/>')
     +igIcon('<path d="M21 11.5a8.5 8.5 0 0 1-8.5 8.5c-1.5 0-3-.4-4.2-1.1L3 20l1.1-5.3A8.5 8.5 0 1 1 21 11.5z"/>')
@@ -9829,22 +9989,92 @@ function uploadAccept(type){
   return type==='reel'?'video/mp4,video/quicktime,.mp4,.mov':'image/jpeg,image/png,.jpg,.jpeg,.png';
 }
 function uploadHint(type){
-  return type==='reel'
-    ?'Vídeo do Reel em MP4 ou MOV, até 100 MB. Ao terminar o envio, a prévia atualiza sozinha.'
-    :'Imagem do post em JPG ou PNG, até 100 MB. Ao terminar o envio, a prévia atualiza sozinha.';
+  if(type==='reel')return 'Vídeo do Reel em MP4 ou MOV, até 100 MB. Ao terminar o envio, a prévia atualiza sozinha.';
+  if(type==='carrossel')return 'Imagens do carrossel em JPG ou PNG (de 2 a 10). Selecione várias de uma vez; a ordem de seleção é a ordem dos slides.';
+  return 'Imagem do post em JPG ou PNG, até 100 MB. Ao terminar o envio, a prévia atualiza sozinha.';
 }
 function formatFileSize(bytes){
   if(bytes>=1024*1024)return (bytes/1024/1024).toFixed(1).replace('.',',')+' MB';
   return Math.max(1,Math.round(bytes/1024))+' KB';
 }
-function setUploadStatus(msg,cls){
-  var el=document.getElementById('schUploadStatus');
+function setUploadStatus(msg,cls,elId){
+  var el=document.getElementById(elId||'schUploadStatus');
   if(el){el.textContent=msg||'';el.className='upload-status'+(cls?' '+cls:'')}
 }
-function uploadScheduleMedia(input){
+function slideUrlsFromEditor(){
+  var box=document.getElementById('schSlides');
+  if(!box)return [];
+  return box.value.split('\\n').map(function(u){return u.trim()}).filter(Boolean);
+}
+function setSlideUrls(urls){
+  var box=document.getElementById('schSlides');
+  if(box)box.value=urls.join('\\n');
+  renderSlideThumbs();updateSchedulePreview();
+}
+function renderSlideThumbs(){
+  var wrap=document.getElementById('schSlideThumbs');if(!wrap)return;
+  var urls=slideUrlsFromEditor();
+  var count=document.getElementById('schSlideCount');
+  if(count)count.textContent=urls.length
+    ?urls.length+' slide(s) — o carrossel aceita de 2 a 10.'
+    :'Nenhum slide ainda — envie de 2 a 10 imagens.';
+  wrap.innerHTML=urls.map(function(u,i){
+    return '<div class="sch-slide"><img src="'+esc(u)+'" alt="Slide '+(i+1)+'">'
+      +'<div class="sch-slide-bar"><b>'+(i+1)+'</b>'
+      +'<button type="button" title="Mover para antes" onclick="moveSlide('+i+',-1)">←</button>'
+      +'<button type="button" title="Mover para depois" onclick="moveSlide('+i+',1)">→</button>'
+      +'<button type="button" title="Tirar este slide" onclick="removeSlide('+i+')">✕</button>'
+      +'</div></div>';
+  }).join('');
+}
+function removeSlide(i){var urls=slideUrlsFromEditor();urls.splice(i,1);setSlideUrls(urls)}
+function moveSlide(i,dir){
+  var urls=slideUrlsFromEditor();var j=i+dir;
+  if(j<0||j>=urls.length)return;
+  var tmp=urls[i];urls[i]=urls[j];urls[j]=tmp;setSlideUrls(urls);
+}
+async function uploadCarouselMedia(input){
+  var files=Array.prototype.slice.call(input.files||[]);
+  if(!files.length||state.uploadingMedia)return;
+  var urls=slideUrlsFromEditor();
+  if(urls.length+files.length>10){
+    setUploadStatus('O carrossel aceita no máximo 10 slides. Você já tem '+urls.length
+      +' e selecionou '+files.length+'. Selecione menos imagens.','err','schCarouselStatus');
+    input.value='';return;
+  }
+  state.uploadingMedia=true;
+  var saveBtn=document.getElementById('schSaveBtn');if(saveBtn)saveBtn.disabled=true;
+  input.disabled=true;
+  try{
+    for(var i=0;i<files.length;i++){
+      var file=files[i];
+      var name=String(file.name||'').toLowerCase();
+      if(!(name.endsWith('.jpg')||name.endsWith('.jpeg')||name.endsWith('.png'))){
+        throw new Error('Para o carrossel, escolha imagens JPG ou PNG. O arquivo '+file.name+' não é imagem.');
+      }
+      if(file.size>100*1024*1024)throw new Error('Arquivo grande demais ('+formatFileSize(file.size)+'). O limite é 100 MB.');
+      setUploadStatus('Enviando slide '+(i+1)+' de '+files.length+': '+file.name+'…','','schCarouselStatus');
+      var res=await fetch(scoped('/api/media/upload?expect=image'),{method:'POST',
+        headers:{'Content-Type':file.type||'application/octet-stream'},body:file});
+      var data={};try{data=await res.json()}catch(e){}
+      if(res.status===401){showLogin();throw new Error('Sua sessão expirou. Entre de novo para continuar.')}
+      if(!res.ok||!data.url)throw new Error(data.error||'Não conseguimos enviar '+file.name+'. Tente de novo.');
+      urls.push(data.url);setSlideUrls(urls);
+    }
+    setUploadStatus(files.length+' imagem(ns) enviada(s) ✓ Confira a ordem dos slides e salve o agendamento.','ok','schCarouselStatus');
+    toast('Slides enviados. Confira a ordem e salve o agendamento.');
+  }catch(e){
+    setUploadStatus(e.message,'err','schCarouselStatus');toast(e.message);
+  }finally{
+    state.uploadingMedia=false;input.disabled=false;input.value='';
+    if(saveBtn)saveBtn.disabled=false;
+  }
+}
+function uploadScheduleMedia(input,target){
   var file=input.files&&input.files[0];if(!file||state.uploadingMedia)return;
   var type=document.getElementById('schType').value;
-  var expect=type==='reel'?'video':'image';
+  var expect=target==='cover'?'image':(type==='reel'?'video':'image');
+  var statusId=target==='cover'?'schCoverStatus':'schUploadStatus';
   var name=String(file.name||'').toLowerCase();
   var okExt=expect==='video'
     ?(name.endsWith('.mp4')||name.endsWith('.mov'))
@@ -9852,11 +10082,11 @@ function uploadScheduleMedia(input){
   if(!okExt){
     setUploadStatus(expect==='video'
       ?'Para Reel, escolha um vídeo MP4 ou MOV.'
-      :'Para post, escolha uma imagem JPG ou PNG.','err');
+      :'Para post, escolha uma imagem JPG ou PNG.','err',statusId);
     input.value='';return;
   }
   if(file.size>100*1024*1024){
-    setUploadStatus('Arquivo grande demais ('+formatFileSize(file.size)+'). O limite é 100 MB.','err');
+    setUploadStatus('Arquivo grande demais ('+formatFileSize(file.size)+'). O limite é 100 MB.','err',statusId);
     input.value='';return;
   }
   state.uploadingMedia=true;
@@ -9866,7 +10096,7 @@ function uploadScheduleMedia(input){
   var fill=document.getElementById('schUploadBarFill');
   if(bar)bar.style.display='block';
   if(fill)fill.style.width='0%';
-  setUploadStatus('Enviando '+file.name+' ('+formatFileSize(file.size)+')… 0%');
+  setUploadStatus('Enviando '+file.name+' ('+formatFileSize(file.size)+')… 0%','',statusId);
   function finish(){
     state.uploadingMedia=false;input.disabled=false;
     if(saveBtn)saveBtn.disabled=false;
@@ -9879,33 +10109,36 @@ function uploadScheduleMedia(input){
     if(ev.lengthComputable){
       var pct=Math.round(ev.loaded/ev.total*100);
       if(fill)fill.style.width=pct+'%';
-      setUploadStatus('Enviando '+file.name+'… '+pct+'%');
+      setUploadStatus('Enviando '+file.name+'… '+pct+'%','',statusId);
     }
   };
   xhr.onload=function(){
     var data={};try{data=JSON.parse(xhr.responseText||'{}')}catch(e){}
     finish();
     if(xhr.status>=200&&xhr.status<300&&data.url){
-      var mediaInput=document.getElementById('schMedia');
+      var mediaInput=document.getElementById(target==='cover'?'schCover':'schMedia');
       if(mediaInput)mediaInput.value=data.url;
-      if(state.editingSchedule)state.editingSchedule.mediaUrl=data.url;
+      if(state.editingSchedule){
+        if(target==='cover')state.editingSchedule.coverUrl=data.url;
+        else state.editingSchedule.mediaUrl=data.url;
+      }
       if(fill)fill.style.width='100%';
       setUploadStatus('Arquivo enviado ✓ '+file.name+' ('+formatFileSize(file.size)
-        +'). Confira a prévia e salve o agendamento.','ok');
+        +'). Confira a prévia e salve o agendamento.','ok',statusId);
       updateSchedulePreview();
-      toast('Arquivo enviado. Confira a prévia e salve o agendamento.');
+      toast(target==='cover'?'Capa enviada. Confira a prévia e salve o agendamento.':'Arquivo enviado. Confira a prévia e salve o agendamento.');
     }else{
       if(bar)bar.style.display='none';
       if(xhr.status===401)showLogin();
       var msg=data.error||'Não conseguimos enviar o arquivo. Tente de novo.';
-      setUploadStatus(msg,'err');toast(msg);
+      setUploadStatus(msg,'err',statusId);toast(msg);
     }
   };
   xhr.onerror=xhr.onabort=function(){
     finish();
     if(bar)bar.style.display='none';
     var msg='O envio não terminou. Confira sua conexão e tente de novo.';
-    setUploadStatus(msg,'err');toast(msg);
+    setUploadStatus(msg,'err',statusId);toast(msg);
   };
   xhr.send(file);
 }
@@ -9917,9 +10150,20 @@ function updateSchedulePreview(){
   if(fileInput)fileInput.accept=uploadAccept(type);
   var hint=document.getElementById('schUploadHint');
   if(hint)hint.textContent=uploadHint(type);
+  var single=document.getElementById('schSingleBox');
+  if(single)single.style.display=type==='carrossel'?'none':'';
+  var carousel=document.getElementById('schCarouselBox');
+  if(carousel)carousel.style.display=type==='carrossel'?'':'none';
+  var cover=document.getElementById('schCoverBox');
+  if(cover)cover.style.display=type==='reel'?'':'none';
+  if(type==='carrossel')renderSlideThumbs();
+  var slides=slideUrlsFromEditor();
+  var coverInput=document.getElementById('schCover');
   box.innerHTML=igPreview({
     type:type,
-    mediaUrl:document.getElementById('schMedia').value,
+    mediaUrl:type==='carrossel'?(slides[0]||''):document.getElementById('schMedia').value,
+    mediaUrls:slides,
+    coverUrl:coverInput?coverInput.value.trim():'',
     caption:document.getElementById('schCaption').value,
     scheduledAt:when?new Date(when).toISOString():''
   });
@@ -10010,6 +10254,10 @@ async function viewSchedules(el){
       +(isTop?' <span class="badge star">⭐ Mais destaque</span>':'')
       +'<div class="muted" style="font-size:13px;max-width:340px">'+esc((sch.caption||'').slice(0,110))+'</div>'
       +postMetricsHtml(sch,isTop)
+      +(sch.type==='carrossel'&&Array.isArray(sch.mediaUrls)&&sch.mediaUrls.length>1
+        ?'<div class="muted" style="font-size:12.5px">'+sch.mediaUrls.length+' slides</div>':'')
+      +(sch.type==='reel'&&(sch.coverUrl||sch.thumbOffsetSeconds!=null)
+        ?'<div class="muted" style="font-size:12.5px">capa '+(sch.coverUrl?'personalizada':'no segundo '+sch.thumbOffsetSeconds)+'</div>':'')
       +'<div style="font-size:12px"><a href="'+esc(sch.mediaUrl)+'" target="_blank" rel="noopener">ver mídia</a></div></td>'
       +'<td>'+esc(fmtDate(sch.scheduledAt))
       +(sch.publishedAt?'<div class="muted" style="font-size:12.5px">publicado em '+esc(fmtDate(sch.publishedAt))+'</div>':'')+'</td>'
@@ -10109,7 +10357,7 @@ async function generateAiCaption(){
   }catch(e){msg.textContent=e.message}
   btn.disabled=false;
 }
-function newSchedule(){state.editingSchedule={type:'reel',mediaUrl:'',caption:'',scheduledAt:new Date(Date.now()+3600e3).toISOString()};render()}
+function newSchedule(){state.editingSchedule={type:'reel',mediaUrl:'',mediaUrls:[],coverUrl:'',thumbOffsetSeconds:null,caption:'',scheduledAt:new Date(Date.now()+3600e3).toISOString()};render()}
 function editSchedule(id){
   var sch=state.schedules.filter(function(x){return x.id===id})[0];
   if(sch){state.editingSchedule=Object.assign({},sch);render()}
@@ -10123,6 +10371,7 @@ function viewScheduleEditor(el){
     +Object.keys(SCHEDULE_LABELS).map(function(t){
       return '<option value="'+t+'"'+(sch.type===t?' selected':'')+'>'+SCHEDULE_LABELS[t]+'</option>'}).join('')
     +'</select>'
+    +'<div id="schSingleBox"'+(sch.type==='carrossel'?' style="display:none"':'')+'>'
     +'<label>Enviar arquivo</label>'
     +'<div class="upload-box">'
     +'<div id="schUploadHint" class="muted" style="font-size:13.5px;line-height:1.5">'+uploadHint(sch.type)+'</div>'
@@ -10131,7 +10380,33 @@ function viewScheduleEditor(el){
     +'<div id="schUploadBar" class="upload-bar"><div id="schUploadBarFill"></div></div>'
     +'</div>'
     +'<label>ou cole o link público (https)</label>'
-    +'<input id="schMedia" placeholder="https://seudominio.com.br/video.mp4" value="'+esc(sch.mediaUrl||'')+'" oninput="updateSchedulePreview()">'
+    +'<input id="schMedia" placeholder="https://seudominio.com.br/video.mp4" value="'+esc(sch.mediaUrl||'')+'" oninput="updateSchedulePreview()"></div>'
+    +'<div id="schCarouselBox"'+(sch.type==='carrossel'?'':' style="display:none"')+'>'
+    +'<label>Imagens do carrossel (2 a 10 slides)</label>'
+    +'<div class="upload-box">'
+    +'<div class="muted" style="font-size:13.5px;line-height:1.5">'+uploadHint('carrossel')+'</div>'
+    +'<input type="file" id="schCarouselFiles" accept="image/jpeg,image/png,.jpg,.jpeg,.png" multiple onchange="uploadCarouselMedia(this)">'
+    +'<div id="schCarouselStatus" class="upload-status"></div>'
+    +'<div id="schSlideCount" class="muted" style="font-size:13px"></div>'
+    +'<div id="schSlideThumbs" class="sch-slides"></div>'
+    +'</div>'
+    +'<label>ou cole os links públicos (https), um por linha, na ordem dos slides</label>'
+    +'<textarea id="schSlides" rows="4" placeholder="https://seudominio.com.br/slide-1.jpg" oninput="renderSlideThumbs();updateSchedulePreview()">'
+    +esc((Array.isArray(sch.mediaUrls)&&sch.mediaUrls.length?sch.mediaUrls:(sch.type==='carrossel'&&sch.mediaUrl?[sch.mediaUrl]:[])).join('\\n'))
+    +'</textarea></div>'
+    +'<div id="schCoverBox"'+(sch.type==='reel'?'':' style="display:none"')+'>'
+    +'<label>Capa do Reel (opcional)</label>'
+    +'<div class="upload-box">'
+    +'<div class="muted" style="font-size:13.5px;line-height:1.5">Envie uma imagem de capa em JPG ou PNG, ou informe abaixo em qual segundo do vídeo fica a capa. Se os dois forem preenchidos, vale a imagem.</div>'
+    +'<input type="file" id="schCoverFile" accept="image/jpeg,image/png,.jpg,.jpeg,.png" onchange="uploadScheduleMedia(this,\\'cover\\')">'
+    +'<div id="schCoverStatus" class="upload-status"></div>'
+    +'</div>'
+    +'<label>ou cole o link público da capa (https)</label>'
+    +'<input id="schCover" placeholder="https://seudominio.com.br/capa.jpg" value="'+esc(sch.coverUrl||'')+'" oninput="updateSchedulePreview()">'
+    +'<label>ou capa no segundo do vídeo</label>'
+    +'<input id="schThumb" type="number" min="0" step="0.1" inputmode="decimal" placeholder="Ex.: 2" value="'
+    +(sch.thumbOffsetSeconds!=null?esc(sch.thumbOffsetSeconds):'')+'">'
+    +'</div>'
     +'<label>Legenda</label><textarea id="schCaption" rows="5" maxlength="2200" data-rich placeholder="Escreva a legenda com hashtags… ou descreva o post e clique em Gerar legenda com IA" oninput="updateSchedulePreview()">'+esc(sch.caption||'')+'</textarea>'
     +'<p class="muted" style="margin:0 0 4px">No Instagram a legenda sai em texto puro: emojis e quebras de linha são mantidos, negrito/itálico não aparecem lá.</p>'
     +'<label style="display:flex;gap:9px;align-items:center;margin:12px 0;cursor:pointer"><input type="checkbox" id="schCrossFb" style="width:auto;margin:0"'+(sch.crossPostFacebook!==false?' checked':'')+'> Publicar também na Página do Facebook vinculada</label>'
@@ -10144,13 +10419,26 @@ function viewScheduleEditor(el){
     +'<button class="btn ghost" onclick="state.editingSchedule=null;render()">Voltar</button></div></div>'
     +'<div class="preview-wrap"><p class="preview-title">Prévia no Instagram</p>'
     +'<div id="schPreview">'+igPreview(sch)+'</div></div></div>';
+  renderSlideThumbs();
 }
 async function saveSchedule(){
   if(state.uploadingMedia){toast('Aguarde o envio do arquivo terminar para salvar.');return}
   var sch=state.editingSchedule;
   var when=document.getElementById('schWhen').value;
-  var body={type:document.getElementById('schType').value,
-    mediaUrl:document.getElementById('schMedia').value.trim(),
+  var type=document.getElementById('schType').value;
+  var slides=slideUrlsFromEditor();
+  if(type==='carrossel'&&slides.length<2){
+    toast('O carrossel precisa de pelo menos 2 imagens. Envie ou cole o link de cada slide (de 2 a 10), ou troque o tipo para Post se for uma imagem só.');return;
+  }
+  if(type==='carrossel'&&slides.length>10){
+    toast('O carrossel aceita no máximo 10 slides e você colocou '+slides.length+'. Tire os excedentes para salvar.');return;
+  }
+  var thumbRaw=document.getElementById('schThumb').value.trim();
+  var body={type:type,
+    mediaUrl:type==='carrossel'?(slides[0]||''):document.getElementById('schMedia').value.trim(),
+    mediaUrls:type==='carrossel'?slides:[],
+    coverUrl:type==='reel'?document.getElementById('schCover').value.trim():'',
+    thumbOffsetSeconds:type==='reel'&&thumbRaw!==''?thumbRaw:null,
     caption:document.getElementById('schCaption').value,
     crossPostFacebook:document.getElementById('schCrossFb').checked,
     scheduledAt:when?new Date(when).toISOString():''};
