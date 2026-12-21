@@ -8560,6 +8560,61 @@ const PAGE = `<!doctype html>
   #toast{border-radius:12px;background:#101f38}
   .alert-card{border-radius:14px}
 
+
+  /* cabecalho do painel: uma linha enxuta, sem quebrar */
+  .main .topbar{flex-wrap:nowrap}
+  .topbar-left{flex:0 1 360px;min-width:220px}
+  .topbar-right{display:flex;align-items:center;gap:10px;flex-wrap:nowrap;flex:none;margin-left:auto}
+  .ws-picker-wrap{position:relative;margin-top:8px}
+  .ws-picker-btn{display:flex;align-items:center;gap:10px;width:100%;min-height:52px;
+    background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.2);color:#fff;
+    border-radius:12px;padding:8px 12px;cursor:pointer;text-align:left}
+  .ws-picker-btn:hover{background:rgba(255,255,255,.14)}
+  .ws-picker-text{flex:1;min-width:0}
+  .ws-picker-text b{display:block;font-size:14px;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .ws-picker-text small{display:block;color:#9fb3cc;font-size:12px;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .ws-picker-caret{flex:none;color:#c7d2e0}
+  .ws-current{display:flex;align-items:center;gap:10px;margin-top:6px;min-width:0}
+  .ws-current .ws-picker-text b{font-size:17px;font-weight:900;color:#fff}
+  .user-meta{min-width:0;max-width:230px}
+  .user-name{font-weight:850;font-size:14px;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .user-email{color:#9fb3cc;font-size:12px;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .user-chip{flex:none}
+  @media (max-width:900px){
+    .main .topbar{flex-wrap:nowrap;gap:8px;margin:0 -16px 16px;padding:10px 12px;align-items:center}
+    .topbar-left{flex:1 1 auto;min-width:0}
+    .main .topbar .crumb{display:none}
+    .ws-picker-wrap{margin-top:0}
+    .ws-picker-btn{min-height:46px;border-radius:999px;padding:5px 10px 5px 6px;gap:8px}
+    .ws-picker-btn .avatar,.ws-current .avatar{width:32px!important;height:32px!important;font-size:12px}
+    .ws-picker-text b{font-size:13.5px}
+    .ws-picker-text small{font-size:11.5px}
+    .ws-current{margin-top:0;gap:8px}
+    .ws-current .ws-picker-text b{font-size:15px}
+    .topbar-right{gap:8px}
+    .bell-btn{width:40px;height:40px;font-size:17px}
+    .bell-panel{position:fixed;left:12px;right:12px;top:118px;width:auto}
+    .user-chip{gap:6px;padding:4px}
+    .user-chip .user-meta{display:none}
+    .user-chip .avatar{width:32px;height:32px;font-size:12px}
+    .user-chip .btn.small{min-height:36px;padding:0 11px}
+    .grid{grid-template-columns:1fr 1fr;gap:10px}
+    .card{padding:16px;min-width:0}
+    .metric{font-size:28px}
+    .metric-label{font-size:13px;line-height:1.4}
+    .hero{padding:20px}
+    .hero .btn{flex:1 1 150px}
+  }
+  @media (max-width:420px){
+    .grid{grid-template-columns:1fr 1fr}
+    .main .topbar{padding:9px 10px;gap:7px}
+    .topbar-right{gap:7px}
+    .user-chip .btn.small{padding:0 9px}
+  }
+  @media (max-width:340px){
+    .grid{grid-template-columns:1fr}
+    .ws-picker-text small{display:none}
+  }
   /* metricas das publicacoes */
   .post-metrics{display:flex;gap:14px;flex-wrap:wrap;margin-top:8px;font-size:13px;color:var(--text)}
   .post-metrics span{white-space:nowrap}
@@ -8965,11 +9020,11 @@ const PAGE = `<!doctype html>
   </aside>
   <div class="main">
     <div class="topbar">
-      <div>
+      <div class="topbar-left">
         <div class="crumb" id="crumb">Techne Automações</div>
         <div id="workspacePicker"></div>
       </div>
-      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <div class="topbar-right">
         <div class="bell-wrap">
           <button class="bell-btn" id="bellBtn" onclick="toggleBell()" title="Alertas em tempo real" aria-label="Alertas">🔔<span class="bell-badge hidden" id="bellBadge">0</span></button>
           <div class="bell-panel" id="bellPanel"></div>
@@ -9726,11 +9781,11 @@ function renderChrome(){
     return pic?'<span class="avatar" style="width:'+size+'px;height:'+size+'px;position:relative;overflow:hidden">'+esc(initials(w.name))+'<img src="'+esc(pic)+'" alt="" onerror="this.remove()" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover"></span>'
       :'<span class="avatar" style="width:'+size+'px;height:'+size+'px">'+esc(initials(w.name))+'</span>'}
   document.getElementById('workspacePicker').innerHTML=isAdmin
-    ? '<div style="position:relative;margin-top:8px">'
-      +'<button onclick="document.getElementById(\\'wsMenu\\').style.display=document.getElementById(\\'wsMenu\\').style.display===\\'block\\'?\\'none\\':\\'block\\'" '
-      +'style="display:flex;align-items:center;gap:10px;width:100%;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.2);color:#fff;border-radius:12px;padding:8px 12px;cursor:pointer;text-align:left">'
-      +wsAvatar(cur,34)+'<span style="flex:1;min-width:0"><b style="display:block;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">'+esc(cur.name)+'</b>'
-      +'<small style="color:#9fb3cc">'+(cur.instagram&&cur.instagram.username?'@'+esc(cur.instagram.username):'sem Instagram conectado')+'</small></span><span>▾</span></button>'
+    ? '<div class="ws-picker-wrap">'
+      +'<button class="ws-picker-btn" onclick="document.getElementById(\\'wsMenu\\').style.display=document.getElementById(\\'wsMenu\\').style.display===\\'block\\'?\\'none\\':\\'block\\'" '
+      +'>'
+      +wsAvatar(cur,34)+'<span class="ws-picker-text"><b>'+esc(cur.name)+'</b>'
+      +'<small>'+(cur.instagram&&cur.instagram.username?'@'+esc(cur.instagram.username):'sem Instagram conectado')+'</small></span><span class="ws-picker-caret">▾</span></button>'
       +'<div id="wsMenu" style="display:none;position:absolute;top:calc(100% + 6px);left:0;right:0;z-index:80;background:#1d2c4a;border:1px solid rgba(255,255,255,.18);border-radius:12px;padding:6px;box-shadow:0 18px 40px rgba(0,0,0,.4)">'
       +state.me.workspaces.map(function(w){
         return '<button onclick="switchWorkspace(\\''+w.id+'\\')" style="display:flex;align-items:center;gap:10px;width:100%;background:'+(w.id===state.workspaceId?'rgba(255,255,255,.13)':'transparent')+';border:0;color:#fff;border-radius:9px;padding:8px;cursor:pointer;text-align:left">'
@@ -9738,12 +9793,12 @@ function renderChrome(){
           +'<small style="color:#9fb3cc">'+(w.instagram&&w.instagram.username?'@'+esc(w.instagram.username):'sem Instagram')+'</small></span>'
           +(w.id===state.workspaceId?'<span style="color:#67e8f9">✓</span>':'')+'</button>'}).join('')
       +'</div></div>'
-    : '<div style="display:flex;align-items:center;gap:10px;margin-top:6px">'+wsAvatar(ws,36)
-      +'<div><div style="font-weight:900;font-size:17px;color:#fff">'+esc(ws.name)+'</div>'
-      +'<small style="color:#9fb3cc">'+(ws.instagram&&ws.instagram.username?'@'+esc(ws.instagram.username):'')+'</small></div></div>';
+    : '<div class="ws-current">'+wsAvatar(ws,36)
+      +'<span class="ws-picker-text"><b>'+esc(ws.name)+'</b>'
+      +'<small>'+(ws.instagram&&ws.instagram.username?'@'+esc(ws.instagram.username):'')+'</small></span></div>';
   document.getElementById('userChip').innerHTML=
-    '<div><div style="font-weight:850;font-size:14px">'+esc(state.me.user.name)+'</div>'
-    +'<div class="muted" style="font-size:12px">'+esc(state.me.user.email)+'</div></div>'
+    '<div class="user-meta"><div class="user-name">'+esc(state.me.user.name)+'</div>'
+    +'<div class="user-email">'+esc(state.me.user.email)+'</div></div>'
     +'<div class="avatar">'+esc(initials(state.me.user.name))+'</div>'
     +'<button class="btn ghost small" onclick="toggleTheme()" title="Modo escuro/claro">◐</button>'
     +'<button class="btn ghost small" onclick="logout()">Sair</button>';
