@@ -6829,7 +6829,7 @@ async function handleApi(req, res, url) {
       leadsTotal: leads.length,
       leadsToday: leads.filter((l) => (l.createdAt || '').startsWith(today)).length,
       series,
-      recentLeads: leads.slice(0, 5),
+      recentLeads: leads.slice().sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || ''))).slice(0, 10),
       recentConversations: conversations.slice(0, 5).map((c) => publicConversation(c)),
     });
   }
@@ -8159,6 +8159,19 @@ const PAGE = `<!doctype html>
     padding:2px 4px;line-height:1}
   .alert-close:hover{color:var(--ink)}
 
+  .dash-panels{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr);gap:14px;margin-top:16px;align-items:start}
+  .dash-panels>.card{min-width:0}
+  .recent-leads-list{max-height:360px;overflow-y:auto;overscroll-behavior:contain;padding-right:6px;scrollbar-width:thin}
+  .recent-lead{padding:11px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+  .recent-lead:first-child{padding-top:2px}
+  .recent-lead:last-child{border-bottom:0;padding-bottom:2px}
+  .recent-lead b{display:block;color:var(--ink);line-height:1.4}
+  .recent-lead span{display:block;color:var(--muted);font-size:13px;line-height:1.5;margin-top:2px}
+  .dash-panels .dash-more{margin-top:14px;width:100%}
+  @media (max-width:900px){
+    .dash-panels{grid-template-columns:minmax(0,1fr)}
+    .recent-leads-list{max-height:330px}
+  }
   .chart{display:flex;align-items:flex-end;gap:10px;height:160px;padding-top:14px}
   .bar-wrap{flex:1;display:flex;flex-direction:column;align-items:center;gap:8px;height:100%;justify-content:flex-end;min-width:0}
   .bar{width:min(42px,80%);border-radius:7px 7px 3px 3px;min-height:5px;background:var(--accent);transition:height .5s ease}
@@ -9184,6 +9197,14 @@ document.addEventListener('keydown',function(ev){
 window.addEventListener('resize',function(){closeHelp()});
 
 function fmtDate(s){if(!s)return'';return new Date(s).toLocaleString('pt-BR')}
+function fmtPhoneBR(v){var d=String(v||'').replace(/\\D/g,'');
+  if((d.length===12||d.length===13)&&d.slice(0,2)==='55')d=d.slice(2);
+  if(d.length===11)return d.slice(0,2)+' '+d.slice(2,7)+'-'+d.slice(7);
+  if(d.length===10)return d.slice(0,2)+' '+d.slice(2,6)+'-'+d.slice(6);
+  return String(v||'')}
+function fmtDateShort(s){if(!s)return'';var d=new Date(s);if(isNaN(d))return'';
+  return d.toLocaleDateString('pt-BR',{day:'2-digit',month:'2-digit',year:'numeric'})
+    +' às '+d.toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'})}
 function initials(name){return String(name||'?').trim().split(/\\s+/).slice(0,2)
   .map(function(p){return p[0]}).join('').toUpperCase()}
 function isAdmin(){return !!(state.me&&state.me.user.role==='admin')}
@@ -9873,13 +9894,18 @@ async function viewDashboard(el){
     +metric(d.leadsTotal,'Leads capturados')
     +metric(d.leadsToday,'Leads hoje',d.leadsToday?'▲ capturando agora':'')
     +'</div>'
-    +'<div class="row" style="margin-top:16px"><div class="card" style="flex:1.4"><h2>Movimento dos últimos 7 dias</h2>'
+    +'<div class="dash-panels"><div class="card"><h2>Movimento dos últimos 7 dias</h2>'
     +'<p class="muted" style="margin:0">Leads + conversas por dia neste espaço.</p><div class="chart">'+chart+'</div></div>'
     +'<div class="card"><h2>Leads recentes</h2>'
-    +(d.recentLeads.length?d.recentLeads.map(function(l){
-      return '<p><strong>'+esc(l.nome||l.username||'Sem nome')+'</strong> <span class="muted">'+esc(l.whatsapp||l.email||'')+'</span><br>'
-        +'<span class="muted">'+esc(l.campaignName)+' · '+fmtDate(l.createdAt)+'</span></p>'}).join('')
+    +(d.recentLeads.length?'<div class="recent-leads-list" tabindex="0" aria-label="Lista de leads recentes">'
+      +d.recentLeads.slice(0,10).map(function(l){
+        var contato=l.whatsapp?fmtPhoneBR(l.whatsapp):(l.email||'');
+        var meta=[l.campaignName,fmtDateShort(l.createdAt)].filter(Boolean).join(' · ');
+        return '<div class="recent-lead"><b>'+esc(l.nome||l.username||'Sem nome')+'</b>'
+          +(contato?'<span>'+esc(contato)+'</span>':'')
+          +(meta?'<span>'+esc(meta)+'</span>':'')+'</div>'}).join('')+'</div>'
       :'<div class="empty"><div class="big">◎</div><p>Nenhum lead ainda.<br>Teste uma campanha no Simulador.</p></div>')
+    +'<button class="btn ghost small dash-more" onclick="go(\\'leads\\')">Ver todos os leads</button>'
     +'</div></div>';
 }
 async function viewCampaigns(el){
