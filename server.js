@@ -10714,9 +10714,43 @@ function meetingBadge(st){
   var cls=st==='cancelada'||st==='faltou'?'off':(st==='realizada'?'neutral':'on');
   return '<span class="badge '+cls+'">'+esc(meetingStatusLabel(st))+'</span>';
 }
-function meetingCard(m){
+
+var MEETING_COLORS=['#0e7490','#1d4ed8','#15803d','#b45309','#be185d','#6d28d9','#0f766e','#9a3412'];
+function meetingDayKey(m){return new Date(m.startsAt).toLocaleDateString('en-CA',{timeZone:'America/Sao_Paulo'})}
+function meetingColorFor(m,all){
+  var day=(all||state.meetings||[]).filter(function(x){return meetingDayKey(x)===meetingDayKey(m)&&x.status!=='cancelada'})
+    .sort(function(a,b){return String(a.startsAt).localeCompare(String(b.startsAt))||String(a.id).localeCompare(String(b.id))});
+  var idx=day.findIndex(function(x){return x.id===m.id});
+  return MEETING_COLORS[(idx<0?0:idx)%MEETING_COLORS.length];
+}
+function openMeeting(id){
+  var m=(state.meetings||[]).find(function(x){return x.id===id});if(!m)return;
+  var color=meetingColorFor(m);
+  var box=document.getElementById('meetingModal');if(!box)return;
+  box.innerHTML='<div class="modal-overlay" onclick="if(event.target===this)closeMeeting()">'
+    +'<div class="login-card" role="dialog" aria-modal="true" style="width:min(560px,94vw);max-height:90vh;overflow-y:auto;padding:0;overflow-x:hidden">'
+    +'<div style="background:'+color+';color:#fff;padding:18px 20px;display:flex;justify-content:space-between;gap:12px;align-items:flex-start">'
+    +'<div><div style="font-size:12px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;opacity:.92">Reunião</div>'
+    +'<h2 style="margin:4px 0 0;color:#fff">'+esc(m.title||('Reunião com '+(m.name||'lead')))+'</h2>'
+    +'<div style="margin-top:6px;font-weight:700">📅 '+esc(m.whenLabel||fmtDate(m.startsAt))+'</div></div>'
+    +'<button class="btn ghost small" style="background:rgba(255,255,255,.16);color:#fff;border-color:rgba(255,255,255,.45)" onclick="closeMeeting()" aria-label="Fechar">✕</button></div>'
+    +'<div style="padding:18px 20px">'+meetingCard(m,color,true)+'</div></div></div>';
+}
+function openMeetingDay(key){
+  var day=(state.meetings||[]).filter(function(m){return meetingDayKey(m)===key&&m.status!=='cancelada'})
+    .sort(function(a,b){return String(a.startsAt).localeCompare(String(b.startsAt))});
+  var box=document.getElementById('meetingModal');if(!box||!day.length)return;
+  box.innerHTML='<div class="modal-overlay" onclick="if(event.target===this)closeMeeting()">'
+    +'<div class="login-card" role="dialog" aria-modal="true" style="width:min(560px,94vw);max-height:90vh;overflow-y:auto">'
+    +'<button class="modal-close" onclick="closeMeeting()" aria-label="Fechar">×</button>'
+    +'<h2 style="margin-top:0">Reuniões do dia</h2>'
+    +day.map(function(m){return meetingCard(m,meetingColorFor(m),true)}).join('')+'</div></div>';
+}
+function closeMeeting(){var box=document.getElementById('meetingModal');if(box)box.innerHTML=''}
+
+function meetingCard(m,color,inModal){
   var wa=String(m.phone||'').replace(/\D/g,'');
-  return '<div class="card" style="margin-bottom:12px"><div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap">'
+  return '<div class="card" style="margin-bottom:12px;'+(color?'border-top:6px solid '+color+';':'')+(inModal?'box-shadow:none;':'')+'">'+'<div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap">'
     +'<div><strong style="font-size:16px">'+esc(m.title||('Reunião com '+(m.name||'lead')))+'</strong>'
     +'<div class="muted" style="margin-top:4px">📅 '+esc(m.whenLabel||fmtDate(m.startsAt))+' · '+esc(m.name||'Lead')
     +(m.channel?' · '+esc(channelLabel(m.channel)):'')+' · '+(m.origin==='ia'?'agendada pela IA':'manual')+'</div>'
@@ -10752,13 +10786,18 @@ async function viewMeetings(el){
   for(var day=1;day<=days;day++){
     var key=y+'-'+String(mo+1).padStart(2,'0')+'-'+String(day).padStart(2,'0');
     var dayMeetings=d.meetings.filter(function(m){
-      return new Date(m.startsAt).toLocaleDateString('en-CA',{timeZone:'America/Sao_Paulo'})===key&&m.status!=='cancelada';});
-    cells+='<div style="min-height:74px;border:1px solid var(--border,#e2e8f0);border-radius:10px;padding:6px;background:var(--surface,#fff)">'
+      return meetingDayKey(m)===key&&m.status!=='cancelada';})
+      .sort(function(a,b){return String(a.startsAt).localeCompare(String(b.startsAt))});
+    var isToday=key===new Date().toLocaleDateString('en-CA',{timeZone:'America/Sao_Paulo'});
+    cells+='<div style="min-height:84px;border:'+(isToday?'2px solid #0e7490':'1px solid var(--border,#e2e8f0)')+';border-radius:10px;padding:6px;background:var(--surface,#fff)">'
       +'<strong style="font-size:12px">'+day+'</strong>'
-      +dayMeetings.slice(0,3).map(function(m){
-        return '<div style="font-size:11px;margin-top:4px;background:var(--surface-2,#eef1f5);border-radius:6px;padding:3px 5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="'+esc(m.title||m.name||'')+'">'
-          +new Date(m.startsAt).toLocaleTimeString('pt-BR',{timeZone:'America/Sao_Paulo',hour:'2-digit',minute:'2-digit'})+' '+esc(m.name||'Lead')+'</div>';}).join('')
-      +(dayMeetings.length>3?'<div class="muted" style="font-size:11px">+'+(dayMeetings.length-3)+'</div>':'')+'</div>';
+      +dayMeetings.slice(0,4).map(function(m){
+        var color=meetingColorFor(m,d.meetings);
+        return '<button type="button" data-meeting-id="'+esc(m.id)+'" onclick="openMeeting(this.dataset.meetingId)" '
+          +'style="display:block;width:100%;text-align:left;font-size:11.5px;font-weight:800;line-height:1.25;margin-top:5px;background:'+color+';color:#fff;border:0;border-radius:7px;padding:5px 6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer;box-shadow:0 1px 3px rgba(15,23,42,.28)" '
+          +'title="'+esc((m.title||m.name||'Reunião')+' — clique para abrir')+'">'
+          +new Date(m.startsAt).toLocaleTimeString('pt-BR',{timeZone:'America/Sao_Paulo',hour:'2-digit',minute:'2-digit'})+' '+esc(m.name||'Lead')+'</button>';}).join('')
+      +(dayMeetings.length>4?'<button type="button" class="btn ghost small" style="width:100%;margin-top:5px;padding:4px 6px" data-day="'+key+'" onclick="openMeetingDay(this.dataset.day)">+'+(dayMeetings.length-4)+' reunião(ões)</button>':'')+'</div>';
   }
   var monthName=base.toLocaleDateString('pt-BR',{month:'long',year:'numeric'});
   el.innerHTML='<h1>Reuniões <span class="grad">agendadas</span> '+infoBtn('reunioes')+'</h1>'
@@ -10786,9 +10825,10 @@ async function viewMeetings(el){
     +[['proximas','Próximas'],['todas','Todas'],['agendada','Agendadas'],['cancelada','Canceladas'],['realizada','Realizadas'],['faltou','Faltou']]
       .map(function(f){return '<button class="btn '+(meetingState.filter===f[0]?'':'ghost')+' small" onclick="meetingState.filter=\\''+f[0]+'\\';render()">'+f[1]+'</button>'}).join('')
     +'</div>'
-    +(list.length?list.map(meetingCard).join('')
+    +(list.length?list.map(function(m){return meetingCard(m,meetingColorFor(m,d.meetings))}).join('')
       :'<div class="card"><div class="empty"><div class="big">📅</div><h2>Nenhuma reunião aqui</h2>'
-       +'<p>Quando o agente confirmar um horário na conversa, a reunião aparece nesta tela e você recebe um alerta.</p></div></div>');
+       +'<p>Quando o agente confirmar um horário na conversa, a reunião aparece nesta tela e você recebe um alerta.</p></div></div>')
+    +'<div id="meetingModal"></div>';
 }
 function shiftMeetingMonth(delta){
   var base=meetingState.month?new Date(meetingState.month+'T12:00:00'):new Date();
