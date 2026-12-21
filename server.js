@@ -275,7 +275,7 @@ function seedDb() {
     events: [],
     schedules: [],
     media: [],
-    prospects: [], prospectSearches: [],
+    prospects: [], prospectSearches: [], meetings: [],
     contacts: [],
     broadcasts: [],
     audit: [],
@@ -472,6 +472,7 @@ function ensureStateShape() {
   if (!db || typeof db !== 'object') return;
   if (!Array.isArray(db.prospects)) db.prospects = [];
   if (!Array.isArray(db.prospectSearches)) db.prospectSearches = [];
+  if (!Array.isArray(db.meetings)) db.meetings = [];
   if (!Array.isArray(db.sessions)) db.sessions = [];
   if (!Array.isArray(db.accessLog)) db.accessLog = [];
   if (!Array.isArray(db.subscriptions)) db.subscriptions = [];
@@ -1495,6 +1496,188 @@ async function runFollowUps() {
   finally { followUpRunning = false; }
 }
 
+/* ===== Reuniões agendadas pela IA / manuais ===== */
+const MEETING_STATUSES = ['agendada','confirmada','cancelada','realizada','faltou'];
+function meetingWhen(v){
+  if(!v) return null;
+  let t=String(v).trim();
+  // "2026-12-22T14:00" sem fuso = horário de São Paulo
+  if(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(t)) t=t+(t.length===16?':00':'')+'-03:00';
+  const d=new Date(t); return Number.isNaN(d.getTime())?null:d;
+}
+function fmtMeetingWhen(iso){
+  const d=new Date(iso); if(Number.isNaN(d.getTime())) return '';
+  return d.toLocaleString('pt-BR',{timeZone:'America/Sao_Paulo',day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'});
+}
+function publicMeeting(m){
+  const start=new Date(m.startsAt), end=new Date(m.endsAt||new Date(start.getTime()+30*60000));
+  const fmt=(d)=>d.toISOString().replace(/[-:]/g,'').replace(/\.\d{3}/,'');
+  const title=m.title||('Reunião com '+(m.name||'lead'));
+  const details=['Lead: '+(m.name||''),m.phone?'WhatsApp: '+m.phone:'',m.email?'E-mail: '+m.email:'',
+    m.meetingLink?'Link da reunião: '+m.meetingLink:'','Agendado pela Techne Automações'].filter(Boolean).join('\n');
+  const google='https://calendar.google.com/calendar/render?action=TEMPLATE&text='+encodeURIComponent(title)+
+    '&dates='+fmt(start)+'/'+fmt(end)+'&details='+encodeURIComponent(details)+
+    (m.meetingLink?'&location='+encodeURIComponent(m.meetingLink):'')+'&ctz=America%2FSao_Paulo';
+  return {...m, googleCalendarUrl:google, whenLabel:fmtMeetingWhen(m.startsAt)};
+}
+function meetingIcs(m){
+  const esc=(x)=>String(x||'').replace(/\\/g,'\\\\').replace(/;/g,'\\;').replace(/,/g,'\\,').replace(/\n/g,'\\n');
+  const fmt=(d)=>new Date(d).toISOString().replace(/[-:]/g,'').replace(/\.\d{3}/,'');
+  return ['BEGIN:VCALENDAR','VERSION:2.0','PRODID:-//Techne Automacoes//Reunioes//PT-BR','BEGIN:VEVENT',
+    'UID:'+m.id+'@automacoes.technedigital.com.br','DTSTAMP:'+fmt(new Date()),'DTSTART:'+fmt(m.startsAt),
+    'DTEND:'+fmt(m.endsAt||new Date(new Date(m.startsAt).getTime()+30*60000)),
+    'SUMMARY:'+esc(m.title||('Reunião com '+(m.name||'lead'))),
+    'DESCRIPTION:'+esc(['Lead: '+(m.name||''),m.phone?'WhatsApp: '+m.phone:'',m.meetingLink||''].filter(Boolean).join('\n')),
+    m.meetingLink?'LOCATION:'+esc(m.meetingLink):'','STATUS:'+(m.status==='cancelada'?'CANCELLED':'CONFIRMED'),
+    'END:VEVENT','END:VCALENDAR'].filter(Boolean).join('\r\n');
+}
+function meetingConflict(workspaceId,start,end,ignoreId){
+  return (db.meetings||[]).find((m)=>m.workspaceId===workspaceId&&m.id!==ignoreId&&
+    ['agendada','confirmada'].includes(m.status)&&new Date(m.startsAt)<end&&new Date(m.endsAt||m.startsAt)>start)||null;
+}
+function upsertMeeting(workspace,input,actor){
+  if(!Array.isArray(db.meetings)) db.meetings=[];
+  const start=meetingWhen(input.startsAt||input.start||input.dataHora);
+  if(!start) return {error:'Informe data e hora válidas da reunião.'};
+  const duration=Math.min(480,Math.max(5,Number(input.durationMinutes)||30));
+  const end=input.endsAt?meetingWhen(input.endsAt):new Date(start.getTime()+duration*60000);
+  if(!end||end<=start) return {error:'Horário de término inválido.'};
+  const phone=String(input.phone||input.whatsapp||'').replace(/\D/g,'');
+  const email=String(input.email||'').trim().toLowerCase();
+  let lead=input.leadId?(db.leads||[]).find((l)=>l.id===input.leadId&&l.workspaceId===workspace.id):null;
+  if(!lead&&input.conversationId) lead=(db.leads||[]).find((l)=>l.conversationId===input.conversationId&&l.workspaceId===workspace.id);
+  if(!lead&&(phone||email)) lead=(db.leads||[]).find((l)=>l.workspaceId===workspace.id&&
+    ((phone&&String(l.whatsapp||'').replace(/\D/g,'').endsWith(phone.slice(-10)))||(email&&String(l.email||'').toLowerCase()===email)));
+  const dup=db.meetings.find((m)=>m.workspaceId===workspace.id&&['agendada','confirmada'].includes(m.status)&&
+    Math.abs(new Date(m.startsAt)-start)<60000&&
+    ((lead&&m.leadId===lead.id)||(phone&&String(m.phone||'').replace(/\D/g,'').endsWith(phone.slice(-10)))||
+     (input.conversationId&&m.conversationId===input.conversationId)));
+  if(dup&&!input.forceNew) return {meeting:dup,duplicated:true};
+  const cal=getIntegrations(workspace).calendar||{};
+  const m={id:uid('meet'),workspaceId:workspace.id,leadId:lead?lead.id:(input.leadId||''),
+    contactId:input.contactId||'',name:String(input.name||(lead&&(lead.nome||lead.username))||'').slice(0,120),
+    phone:phone||(lead?String(lead.whatsapp||'').replace(/\D/g,''):''),email:email||(lead?lead.email||'':''),
+    channel:input.channel||(lead?lead.channel:'')||'',startsAt:start.toISOString(),endsAt:end.toISOString(),
+    timezone:'America/Sao_Paulo',title:String(input.title||'').slice(0,160)||('Reunião com '+String(input.name||(lead&&(lead.nome||lead.username))||'lead')),
+    meetingLink:String(input.meetingLink||input.link||cal.link||'').slice(0,500),
+    status:MEETING_STATUSES.includes(input.status)?input.status:'agendada',
+    origin:input.origin==='manual'?'manual':'ia',conversationId:input.conversationId||(lead?lead.conversationId||'':''),
+    notes:String(input.notes||'').slice(0,1000),reminder1hSentAt:null,reminderAtSentAt:null,
+    createdAt:now(),updatedAt:now()};
+  const conflict=meetingConflict(workspace.id,start,end,null);
+  if(conflict) m.conflictWith=conflict.id;
+  db.meetings.unshift(m);
+  if(lead){lead.stage='agendado';lead.updatedAt=now();}
+  recordEvent(workspace.id,'meeting','📅 Reunião agendada',
+    (m.name||'Lead')+' · '+fmtMeetingWhen(m.startsAt)+(m.meetingLink?' · link na ficha':''),
+    m.channel||'sistema',{conversationId:m.conversationId,leadId:m.leadId,section:'meetings'});
+  audit(actor||null,'meeting.created','Reunião '+(m.origin==='ia'?'agendada pela IA':'criada manualmente')+
+    ' em "'+workspace.name+'" para '+fmtMeetingWhen(m.startsAt)+' ('+(m.name||'lead')+').',workspace.id);
+  saveDb();
+  return {meeting:m,conflict:conflict?publicMeeting(conflict):null};
+}
+function parseMeetingDateHeuristic(text){
+  const t=String(text||'');
+  const nowSp=new Date(new Date().toLocaleString('en-US',{timeZone:'America/Sao_Paulo'}));
+  let day=null;
+  const dm=t.match(/\b(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?\b/);
+  const tm=t.match(/\b(?:às|as|para as|horário de)?\s*(\d{1,2})(?:[:h](\d{2}))?\s*(?:h|horas)?\b/i);
+  if(/amanh[ãa]/i.test(t)){day=new Date(nowSp);day.setDate(day.getDate()+1);}
+  else if(/\bhoje\b/i.test(t)){day=new Date(nowSp);}
+  else if(dm){day=new Date(Number(dm[3]?(dm[3].length===2?'20'+dm[3]:dm[3]):nowSp.getFullYear()),Number(dm[2])-1,Number(dm[1]));}
+  if(!day||!tm) return null;
+  const hh=Number(tm[1]),mm=Number(tm[2]||0);
+  if(hh>23||mm>59) return null;
+  const pad=(n)=>String(n).padStart(2,'0');
+  return day.getFullYear()+'-'+pad(day.getMonth()+1)+'-'+pad(day.getDate())+'T'+pad(hh)+':'+pad(mm);
+}
+async function processAiMeeting(workspace,conv,replyText,userText){
+  let text=String(replyText||'');
+  const marker=text.match(/\[\[REUNIAO(?::([^\]]+))?\]\]/i);
+  const cancel=/\[\[REUNIAO_CANCELAR\]\]/i.test(text);
+  const resched=text.match(/\[\[REUNIAO_REMARCAR:([^\]]+)\]\]/i);
+  text=text.replace(/\[\[REUNIAO(?::[^\]]+)?\]\]/gi,'').replace(/\[\[REUNIAO_CANCELAR\]\]/gi,'')
+    .replace(/\[\[REUNIAO_REMARCAR:[^\]]+\]\]/gi,'').trim();
+  if(!conv) return text;
+  const d=(conv.state&&conv.state.data)||{};
+  const base={name:d.nome||conv.username||'',phone:d.whatsapp||(conv.channel==='whatsapp'?conv.userId:''),
+    email:d.email||'',channel:conv.channel,conversationId:conv.id,origin:'ia'};
+  const future=(db.meetings||[]).filter((m)=>m.workspaceId===workspace.id&&m.conversationId===conv.id&&
+    ['agendada','confirmada'].includes(m.status)&&new Date(m.startsAt)>new Date(Date.now()-3600e3))
+    .sort((a,b)=>String(a.startsAt).localeCompare(String(b.startsAt)))[0];
+  try{
+    if(cancel&&future){
+      future.status='cancelada';future.updatedAt=now();
+      recordEvent(workspace.id,'meeting','📅 Reunião cancelada',(future.name||'Lead')+' · '+fmtMeetingWhen(future.startsAt),
+        conv.channel,{conversationId:conv.id,leadId:future.leadId,section:'meetings'});
+      audit(null,'meeting.cancelled','Reunião cancelada pela IA em "'+workspace.name+'".',workspace.id);saveDb();
+      return text;
+    }
+    if(resched&&future){
+      let data={};try{data=JSON.parse(resched[1]);}catch{data={startsAt:resched[1]};}
+      const start=meetingWhen(data.startsAt||data.dataHora||parseMeetingDateHeuristic(resched[1]));
+      if(start){const dur=new Date(future.endsAt)-new Date(future.startsAt);
+        future.startsAt=start.toISOString();future.endsAt=new Date(start.getTime()+dur).toISOString();
+        future.status='agendada';future.reminder1hSentAt=null;future.reminderAtSentAt=null;future.updatedAt=now();
+        recordEvent(workspace.id,'meeting','📅 Reunião remarcada',(future.name||'Lead')+' · '+fmtMeetingWhen(future.startsAt),
+          conv.channel,{conversationId:conv.id,leadId:future.leadId,section:'meetings'});
+        audit(null,'meeting.rescheduled','Reunião remarcada pela IA em "'+workspace.name+'" para '+fmtMeetingWhen(future.startsAt)+'.',workspace.id);
+        saveDb();}
+      return text;
+    }
+    let data=null;
+    if(marker&&marker[1]){try{data=JSON.parse(marker[1]);}catch{data={startsAt:marker[1]};}}
+    else if(/(agendad[oa]|confirmad[oa]|marcad[oa]|registrad[oa]|te espero|nos vemos)/i.test(text)&&
+      /(reuni[ãa]o|liga[çc][ãa]o|chamada|encontro|hor[áa]rio)/i.test(text+' '+(userText||''))){
+      const when=parseMeetingDateHeuristic(text)||parseMeetingDateHeuristic(userText);
+      if(when) data={startsAt:when};
+    }
+    if(data&&(data.startsAt||data.dataHora)){
+      if(!conv.state) conv.state={data:{}};
+      if(!conv.state.data) conv.state.data={};
+      if(base.name&&!conv.state.data.nome) conv.state.data.nome=base.name;
+      if(base.phone&&conv.channel==='whatsapp'&&!conv.state.data.whatsapp)
+        conv.state.data.whatsapp=String(base.phone).replace(/\D/g,'').replace(/^55(?=\d{10,11}$)/,'');
+      upsertLead(conv);
+      const r=upsertMeeting(workspace,{...base,...data,name:data.name||base.name,
+        phone:data.phone||data.whatsapp||base.phone,email:data.email||base.email,
+        meetingLink:data.meetingLink||data.link||''},null);
+      if(r.meeting&&!r.duplicated){
+        const link=r.meeting.meetingLink;
+        if(link&&!text.includes(link)) text+='\n\n📅 Reunião registrada para '+fmtMeetingWhen(r.meeting.startsAt)+
+          '.\nLink para participar: '+link;
+        else if(!/registrad|agendad/i.test(text)) text+='\n\n📅 Reunião registrada para '+fmtMeetingWhen(r.meeting.startsAt)+'.';
+      }
+    }
+  }catch(err){console.log('[reunioes] workspace='+workspace.slug+': '+err.message);}
+  return text;
+}
+async function processAiActions(workspace,conv,replyText,userText){
+  const afterSale=await processAiSale(workspace,conv,replyText);
+  return processAiMeeting(workspace,conv,afterSale,userText);
+}
+function runMeetingReminders(){
+  if(!Array.isArray(db.meetings)) return;
+  let changed=false;const t=Date.now();
+  for(const m of db.meetings){
+    if(!['agendada','confirmada'].includes(m.status)) continue;
+    const start=new Date(m.startsAt).getTime();
+    if(!m.reminder1hSentAt&&start-t<=3600e3&&start-t>0){
+      m.reminder1hSentAt=now();changed=true;
+      recordEvent(m.workspaceId,'meeting','⏰ Reunião em 1 hora',(m.name||'Lead')+' · '+fmtMeetingWhen(m.startsAt),
+        m.channel||'sistema',{conversationId:m.conversationId,leadId:m.leadId,section:'meetings'});
+    }
+    if(!m.reminderAtSentAt&&start<=t&&t-start<15*60000){
+      m.reminderAtSentAt=now();changed=true;
+      recordEvent(m.workspaceId,'meeting','📅 Reunião agora',(m.name||'Lead')+' · '+fmtMeetingWhen(m.startsAt)+
+        (m.meetingLink?' · link no menu Reuniões':''),m.channel||'sistema',
+        {conversationId:m.conversationId,leadId:m.leadId,section:'meetings'});
+    }
+  }
+  if(changed) saveDb();
+}
+
+
 async function aiReply(workspace, userText, extraInstructions = '', conv = null) {
   if (automationsBlocked(workspace)) return null;
   const resolvedAi = resolveAiWithSource(workspace);
@@ -1519,6 +1702,7 @@ async function aiReply(workspace, userText, extraInstructions = '', conv = null)
   instructions += '\n\nData/hora atual: ' + new Date().toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' }) + ' (America/Sao_Paulo).';
   instructions += '\nREGRAS DE ATENDIMENTO: você TEM memória desta conversa (histórico abaixo). Nunca recomece do zero, nunca se reapresente se já se apresentou, nunca peça de novo o que a pessoa já informou (nome, interesse, dia, horário). Avance sempre para o próximo passo. Se a pessoa quer agendar: colete nome, interesse e dia/horário; confira a agenda informada; se o horário estiver livre, RESUMA o agendamento (nome, interesse, dia e hora) e peça confirmação; quando ela confirmar, finalize dizendo que está agendado/registrado e que a equipe enviará a confirmação, e pergunte se precisa de algo mais. Se já finalizou, só responda dúvidas novas. Não prometa horário ocupado.';
   if (calLink) instructions += '\nLink oficial de agendamento (envie quando for agendar/confirmar): ' + calLink;
+  instructions += '\nREGISTRO DE REUNIÃO (obrigatório): quando a pessoa CONFIRMAR dia e horário de reunião/ligação, termine a resposta com o marcador interno exato [[REUNIAO:{"name":"nome","startsAt":"AAAA-MM-DDTHH:MM","durationMinutes":30,"title":"Reunião com nome"}]] usando data/hora de America/Sao_Paulo. O marcador é removido antes de enviar e cria a reunião no painel. Nunca mostre nem explique o marcador. Se cancelar, termine com [[REUNIAO_CANCELAR]]. Se remarcar, termine com [[REUNIAO_REMARCAR:{"startsAt":"AAAA-MM-DDTHH:MM"}]]. Só use marcador com confirmação explícita, nunca para horário apenas sugerido.';
   const catalog = (db.products || []).filter((pr) => pr.workspaceId === workspace.id && pr.active);
   if (catalog.length) {
     instructions += '\nCATÁLOGO (apresente quando fizer sentido; preços em R$):\n' +
@@ -1928,7 +2112,7 @@ async function runFlow(conv) {
       const d = conv.state.data || {};
       const aiText = ws ? await aiReply(ws, renderText(step.prompt || 'Cumprimente e ajude o cliente.', d),
         step.instructions || '') : null;
-      if (aiText) replies.push({ text: aiText, buttons: [] });
+      if (aiText) replies.push({ text: await processAiActions(ws, conv, aiText, ''), buttons: [] });
       else if (step.fallback) replies.push({ text: renderText(step.fallback, d), buttons: [] });
       advance();
     } else if (step.type === 'setfield') {
@@ -2014,7 +2198,7 @@ async function startCampaignIfMatches(workspace, conv, triggerType, text) {
     }
     if (channels.instagram === false) return [];
     const aiText = await aiReply(workspace, text, '', conv);
-    if (aiText) return [{ text: await processAiSale(workspace, conv, aiText), buttons: [] }];
+    if (aiText) return [{ text: await processAiActions(workspace, conv, aiText, text), buttons: [] }];
     const fallback = db.campaigns.find((c) => c.workspaceId === workspace.id && isLiveCampaign(c) && c.trigger.type === 'direct');
     const keyword = fallback ? fallback.trigger.keyword : 'AGENTE';
     return [{
@@ -4583,7 +4767,7 @@ async function handleWhatsAppWebhook(payload) {
           }
           let reply = await aiReply(found.ws, msg.text.body,
             'Você está respondendo no WhatsApp da empresa. Seja breve e acolhedor.', conv);
-          if (reply) reply = await processAiSale(found.ws, conv, reply);
+          if (reply) reply = await processAiActions(found.ws, conv, reply, msg.text.body);
           if (reply) {
             pushMessage(conv, 'bot', reply);
             saveDb();
@@ -4628,7 +4812,7 @@ async function handleMessengerWebhook(payload) {
         const offMs = optOut ? null : offHoursReply(ws, conv);
         let reply = optOut ? OPT_OUT_CONFIRMATION : (offMs || await aiReply(ws, text,
           'Você está respondendo no Messenger da empresa. Seja breve e acolhedor.', conv));
-        if (reply && !offMs && !optOut) reply = await processAiSale(ws, conv, reply);
+        if (reply && !offMs && !optOut) reply = await processAiActions(ws, conv, reply, text);
         if (reply) { pushMessage(conv, 'bot', reply); saveDb(); }
         if (!reply) continue;
         const res = await fetch(`https://graph.facebook.com/${GRAPH_API_VERSION}/me/messages`, {
@@ -5113,7 +5297,7 @@ function workspaceExport(workspace) {
 function deleteWorkspaceData(workspace, actor) {
   const id = workspace.id;
   const counts = {};
-  for (const key of ['campaigns', 'leads', 'conversations', 'contacts', 'broadcasts', 'prospects', 'prospectSearches',
+  for (const key of ['campaigns', 'leads', 'conversations', 'contacts', 'broadcasts', 'prospects', 'prospectSearches', 'meetings',
       'products', 'orders', 'schedules', 'events', 'subscriptions', 'payments', 'usage']) {
     if (!Array.isArray(db[key])) continue;
     const before = db[key].length;
@@ -5465,7 +5649,7 @@ async function handleApi(req, res, url) {
         dashboard: ['GET'], campaigns: ['GET'], conversations: ['GET', 'PUT', 'POST'],
         leads: ['GET', 'PUT'], contacts: ['GET'], events: ['GET', 'POST'],
         simulator: ['POST'], integrations: ['GET'], settings: ['GET'],
-        schedules: ['GET'], instagram: ['GET'], prospecting: ['GET'],
+        schedules: ['GET'], instagram: ['GET'], prospecting: ['GET'], meetings: ['GET','POST','PUT'],
       };
       if (!allowed[resource] || !allowed[resource].includes(req.method) ||
           (resource === 'leads' && req.method === 'PUT' && !parts[2])) {
@@ -6179,7 +6363,7 @@ async function handleApi(req, res, url) {
     if (req.method === 'GET' && !parts[2]) {
       const list = db.contacts.filter((c) => c.workspaceId === workspace.id);
       const tagStats = contactTagStats(workspace);
-      return sendJson(res, 200, { contacts: list.slice(0, 500), total: list.length,
+      return sendJson(res, 200, { contacts: list.slice(0, 500).map((c)=>({...c, meetings:(db.meetings||[]).filter((m)=>m.workspaceId===workspace.id&&(m.contactId===c.id||(c.phone&&String(m.phone||'').replace(/\D/g,'').endsWith(String(c.phone).replace(/\D/g,'').slice(-10)))||(c.email&&m.email===c.email))).sort((a,b)=>String(a.startsAt).localeCompare(String(b.startsAt))).map(publicMeeting)})), total: list.length,
         tags: tagStats.map((t) => t.tag), tagStats });
     }
     if (req.method === 'POST' && parts[2] === 'import') {
@@ -6938,12 +7122,76 @@ async function handleApi(req, res, url) {
     }
   }
 
+
+  /* ---------- reuniões agendadas (IA/manual) ---------- */
+  if (resource === 'meetings') {
+    if (!Array.isArray(db.meetings)) db.meetings = [];
+    if (req.method === 'GET' && parts[2] && parts[3] === 'ics') {
+      const m = db.meetings.find((x) => x.id === parts[2] && x.workspaceId === workspace.id);
+      if (!m) return sendJson(res, 404, { ok: false, error: 'Reunião não encontrada.' });
+      res.writeHead(200, { 'Content-Type': 'text/calendar; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="reuniao-techne.ics"' });
+      return res.end(meetingIcs(m));
+    }
+    if (req.method === 'GET' && !parts[2]) {
+      const cal = getIntegrations(workspace).calendar || {};
+      return sendJson(res, 200, {
+        meetings: db.meetings.filter((m) => m.workspaceId === workspace.id)
+          .sort((a,b)=>String(a.startsAt).localeCompare(String(b.startsAt))).map(publicMeeting),
+        calendarConfigured: Boolean(cal.link || cal.icalUrl || cal.calendlyToken),
+        calendarLink: cal.link || '',
+        leads: db.leads.filter((l)=>l.workspaceId===workspace.id).slice(0,200)
+          .map((l)=>({id:l.id,nome:l.nome||l.username||'',whatsapp:l.whatsapp||'',email:l.email||''})),
+      });
+    }
+    if (req.method === 'POST' && !parts[2]) {
+      const body = await readBody(req);
+      const r = upsertMeeting(workspace, { ...body, origin: 'manual', forceNew: Boolean(body.forceNew) }, user);
+      if (r.error) return sendJson(res, 422, { ok: false, error: r.error });
+      return sendJson(res, 201, { ok: true, meeting: publicMeeting(r.meeting),
+        duplicated: Boolean(r.duplicated), conflict: r.conflict || null });
+    }
+    const m = db.meetings.find((x) => x.id === parts[2] && x.workspaceId === workspace.id);
+    if (!m) return sendJson(res, 404, { ok: false, error: 'Reunião não encontrada.' });
+    if (req.method === 'PUT') {
+      const body = await readBody(req);
+      if (body.status && MEETING_STATUSES.includes(body.status)) m.status = body.status;
+      if (body.startsAt) {
+        const start = meetingWhen(body.startsAt);
+        if (!start) return sendJson(res, 422, { ok: false, error: 'Data/hora inválidas.' });
+        const dur = new Date(m.endsAt) - new Date(m.startsAt);
+        m.startsAt = start.toISOString();
+        m.endsAt = body.endsAt && meetingWhen(body.endsAt) ? meetingWhen(body.endsAt).toISOString()
+          : new Date(start.getTime() + (Number(body.durationMinutes) ? Number(body.durationMinutes)*60000 : dur)).toISOString();
+        m.reminder1hSentAt = null; m.reminderAtSentAt = null;
+        if (m.status === 'cancelada') m.status = 'agendada';
+      }
+      for (const k of ['name','title','meetingLink','notes','phone','email']) {
+        if (body[k] != null) m[k] = String(body[k]).slice(0, k==='notes'?1000:500);
+      }
+      const conflict = meetingConflict(workspace.id, new Date(m.startsAt), new Date(m.endsAt), m.id);
+      m.conflictWith = conflict ? conflict.id : '';
+      m.updatedAt = now();
+      audit(user, 'meeting.updated', 'Reunião atualizada em "' + workspace.name + '": ' +
+        (m.name||'lead') + ' · ' + fmtMeetingWhen(m.startsAt) + ' · ' + m.status + '.', workspace.id);
+      saveDb();
+      return sendJson(res, 200, { ok: true, meeting: publicMeeting(m),
+        conflict: conflict ? publicMeeting(conflict) : null });
+    }
+    if (req.method === 'DELETE') {
+      db.meetings = db.meetings.filter((x) => x.id !== m.id);
+      audit(user, 'meeting.deleted', 'Reunião excluída em "' + workspace.name + '".', workspace.id);
+      saveDb();
+      return sendJson(res, 200, { ok: true });
+    }
+  }
+
   /* ---------- leads e conversas ---------- */
   if (resource === 'leads') {
     if (req.method === 'GET') {
       const leads = db.leads.filter((l) => l.workspaceId === workspace.id).map((l) => {
         const conv = db.conversations.find((c) => c.id === l.conversationId);
-        return { ...l, stage: l.stage || 'novo',
+        return { ...l, stage: l.stage || 'novo', meetings: (db.meetings||[]).filter((m)=>m.workspaceId===workspace.id&&(m.leadId===l.id||(l.conversationId&&m.conversationId===l.conversationId))).sort((a,b)=>String(a.startsAt).localeCompare(String(b.startsAt))).map(publicMeeting),
           optOut: Boolean(l.optOut) || optedOutForConversation(conv),
           channel: l.channel || (conv && conv.channel) || '',
           conversation: conv ? { channel: conv.channel, username: conv.username,
@@ -9062,7 +9310,7 @@ var state={section:'dashboard',me:null,workspaceId:null,campaigns:[],editing:nul
   uploadingMedia:false,events:[],unreadEvents:0,eventsSince:null,eventsTimer:null,alertCards:[],scheduleSort:'data'};
 var SECTIONS=[
   ['dashboard','Dashboard','▦'],['campaigns','Campanhas e fluxos','⚡'],
-  ['inbox','Caixa de entrada','✉'],['leads','Leads','◎'],['sales','Vendas','🛒'],
+  ['inbox','Caixa de entrada','✉'],['leads','Leads','◎'],['meetings','Reuniões','📅'],['sales','Vendas','🛒'],
   ['simulator','Simulador','◐'],['instagram','Instagram','⬢'],
   ['schedules','Agendamentos','▤'],['prospecting','Prospecção','◎'],['broadcasts','Disparos','➤'],['contacts','Contatos','☎'],
   ['integrations','Integrações','⇄'],
@@ -9078,6 +9326,7 @@ var HELP_TEXTS={
 'campanhas':{t:'Campanhas e fluxos',h:'<p>Cada campanha espera uma palavra-chave no direct ou num comentário e conduz a conversa passo a passo até virar lead.</p><ul><li><strong>Editor visual:</strong> arraste os cards e ligue as setinhas.</li><li><strong>Editar fluxo:</strong> o mesmo fluxo em lista.</li><li>Pausar não apaga nada: a campanha só para de responder.</li></ul><p>Teste antes no Simulador para ver a conversa como o seguidor vê.</p>'},
 'editor-fluxo':{t:'Editor visual de fluxos',h:'<p>Arraste os cards para organizar. Para ligar um passo ao próximo, clique no círculo de saída do card e depois no card de destino.</p><p>Clique num card para editar o conteúdo dele ao lado. Use <strong>Expandir editor</strong> para trabalhar em tela cheia e <strong>Esc</strong> para sair.</p><p>Passos úteis: mensagem com botões, coletar nome/WhatsApp/e-mail, tag, link, WhatsApp, webhook, planilha, CRM, agente de IA e agendamento.</p>'},
 'inbox':{t:'Caixa de entrada',h:'<p>Todas as conversas do Instagram, WhatsApp, Messenger e do simulador num lugar só.</p><p>Ao <strong>assumir uma conversa</strong>, a IA e os fluxos automáticos pausam nela e você responde manualmente pelo mesmo canal. Devolva para a automação quando terminar.</p>'},
+'reunioes':{t:'Reuniões agendadas',h:'<p>Reuniões marcadas pelo agente de IA nas conversas e as criadas manualmente ficam aqui, com calendário, link para participar e o lead.</p><p><strong>Google Agenda:</strong> use <strong>Adicionar ao Google Agenda</strong> ou baixe o arquivo <strong>.ics</strong> em cada reunião. Ainda não há sincronização automática de ida e volta sem conectar sua conta Google; o link do Calendly/Google configurado em Integrações → Calendário é enviado ao lead e usado para consultar ocupados.</p><p>Você recebe alerta 1 hora antes e no horário. Mensagem automática ao lead não sai sozinha fora da janela de 24h.</p>'},
 'leads':{t:'Leads capturados',h:'<p>Quem deixou nome, WhatsApp ou e-mail nas conversas aparece aqui, com a rede de origem.</p><p>Arraste os cards entre as colunas conforme o atendimento avança. Clique num card para ver a ficha completa, o histórico da conversa e suas anotações.</p>'},
 'vendas':{t:'Vendas pelo chat',h:'<p>Cadastre os produtos aqui. Na conversa, o agente apresenta o catálogo e, ao fechar o pedido, gera o Pix usando a <strong>sua chave do Asaas</strong> (Integrações → Asaas) e o dinheiro cai direto na sua conta.</p><p>Quando o cliente paga, o pedido é marcado como pago, o lead vai para <strong>Ganho</strong> e você recebe um alerta.</p><p>Sem a chave do Asaas configurada, o agente apresenta o catálogo mas não gera o Pix.</p>'},
 'instagram':{t:'Conectar o Instagram',h:'<p>Clique em <strong>Conectar Instagram</strong> e entre com a conta do Facebook que administra a Página vinculada ao Instagram profissional da empresa.</p><p>Autorize as permissões pedidas: são elas que permitem responder directs e comentários e publicar os posts agendados, tudo pela API oficial da Meta.</p><p>Se aparecer mais de uma conta, escolha a da empresa. Para trocar de conta depois, use <strong>Reconectar</strong>.</p>'},
@@ -9701,7 +9950,7 @@ function showAlertCard(ev){
   var card=document.createElement('div');
   card.className='alert-card'+(isImportantEvent(ev)?' important':'');
   card.id='alert-'+ev.id;
-  var openLabel=ev.section==='leads'?'Abrir lead':(ev.section==='sales'?'Abrir vendas':'Abrir conversa');
+  var openLabel=ev.section==='meetings'?'Abrir reuniões':(ev.section==='leads'?'Abrir lead':(ev.section==='sales'?'Abrir vendas':'Abrir conversa'));
   card.innerHTML='<button class="alert-close" title="Fechar" onclick="dismissAlertCard(\\''+ev.id+'\\')">✕</button>'
     +'<b>'+esc(ev.title)+'</b>'
     +(ev.detail?'<p>'+esc(ev.detail)+'</p>':'')
@@ -9847,6 +10096,7 @@ async function render(){
     else if(state.section==='campaigns')await viewCampaigns(el);
     else if(state.section==='inbox')await viewInbox(el);
     else if(state.section==='leads')await viewLeads(el);
+    else if(state.section==='meetings')await viewMeetings(el);
     else if(state.section==='sales')await viewSales(el);
     else if(state.section==='simulator')viewSimulator(el);
     else if(state.section==='instagram')await viewInstagram(el);
@@ -10316,6 +10566,146 @@ function channelLabel(c){
   return {whatsapp:'🟢 WhatsApp',instagram:'📷 Instagram',direct:'📷 Instagram direct',
     comment:'📷 Comentário Instagram',messenger:'💬 Messenger Facebook',simulator:'🧪 Simulador'}[c]||('🌐 '+(c||'Site'));
 }
+
+/* ===== Reuniões ===== */
+var meetingState={filter:'proximas',month:null,detail:null};
+function meetingStatusLabel(st){return {agendada:'Agendada',confirmada:'Confirmada',cancelada:'Cancelada',realizada:'Realizada',faltou:'Faltou'}[st]||st}
+function meetingBadge(st){
+  var cls=st==='cancelada'||st==='faltou'?'off':(st==='realizada'?'neutral':'on');
+  return '<span class="badge '+cls+'">'+esc(meetingStatusLabel(st))+'</span>';
+}
+function meetingCard(m){
+  var wa=String(m.phone||'').replace(/\D/g,'');
+  return '<div class="card" style="margin-bottom:12px"><div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap">'
+    +'<div><strong style="font-size:16px">'+esc(m.title||('Reunião com '+(m.name||'lead')))+'</strong>'
+    +'<div class="muted" style="margin-top:4px">📅 '+esc(m.whenLabel||fmtDate(m.startsAt))+' · '+esc(m.name||'Lead')
+    +(m.channel?' · '+esc(channelLabel(m.channel)):'')+' · '+(m.origin==='ia'?'agendada pela IA':'manual')+'</div>'
+    +(m.phone?'<div class="muted">📱 '+esc(m.phone)+'</div>':'')+(m.email?'<div class="muted">✉ '+esc(m.email)+'</div>':'')
+    +(m.conflictWith?'<div style="color:#b45309;font-weight:700;margin-top:4px">⚠ Conflita com outra reunião neste horário.</div>':'')
+    +'</div><div>'+meetingBadge(m.status)+'</div></div>'
+    +'<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">'
+    +(m.meetingLink?'<a class="btn small" style="text-decoration:none" target="_blank" rel="noopener" href="'+esc(m.meetingLink)+'">▶ Participar</a>':'')
+    +'<a class="btn ghost small" style="text-decoration:none" target="_blank" rel="noopener" href="'+esc(m.googleCalendarUrl||'#')+'">Adicionar ao Google Agenda</a>'
+    +'<a class="btn ghost small" style="text-decoration:none" href="'+esc(scoped('/api/meetings/'+m.id+'/ics'))+'">Baixar .ics</a>'
+    +(wa?'<a class="btn ghost small" style="text-decoration:none" target="_blank" rel="noopener" href="https://wa.me/'+(wa.length<=11?'55'+wa:wa)+'">WhatsApp do lead</a>':'')
+    +'<button class="btn ghost small" onclick="meetingAction(\\''+m.id+'\\',\\\'remarcar\\')">Remarcar</button>'
+    +(m.status==='agendada'||m.status==='confirmada'
+      ?'<button class="btn ghost small" onclick="meetingAction(\\''+m.id+'\\',\\\'realizada\\')">Realizada</button>'
+       +'<button class="btn ghost small" onclick="meetingAction(\\''+m.id+'\\',\\\'faltou\\')">Faltou</button>'
+       +'<button class="btn danger small" onclick="meetingAction(\\''+m.id+'\\',\\\'cancelada\\')">Cancelar</button>':'')
+    +'</div></div>';
+}
+async function viewMeetings(el){
+  var d=await api(scoped('/api/meetings'));
+  state.meetings=d.meetings;state.meetingLeads=d.leads||[];
+  var nowMs=Date.now();
+  var list=d.meetings.filter(function(m){
+    if(meetingState.filter==='proximas')return ['agendada','confirmada'].indexOf(m.status)>=0&&new Date(m.endsAt||m.startsAt).getTime()>=nowMs-3600e3;
+    if(meetingState.filter==='todas')return true;
+    return m.status===meetingState.filter;
+  });
+  var base=meetingState.month?new Date(meetingState.month+'T12:00:00'):new Date();
+  var y=base.getFullYear(),mo=base.getMonth();
+  var first=new Date(y,mo,1),startDay=first.getDay(),days=new Date(y,mo+1,0).getDate();
+  var cells='';
+  for(var i=0;i<startDay;i++)cells+='<div></div>';
+  for(var day=1;day<=days;day++){
+    var key=y+'-'+String(mo+1).padStart(2,'0')+'-'+String(day).padStart(2,'0');
+    var dayMeetings=d.meetings.filter(function(m){
+      return new Date(m.startsAt).toLocaleDateString('en-CA',{timeZone:'America/Sao_Paulo'})===key&&m.status!=='cancelada';});
+    cells+='<div style="min-height:74px;border:1px solid var(--border,#e2e8f0);border-radius:10px;padding:6px;background:var(--surface,#fff)">'
+      +'<strong style="font-size:12px">'+day+'</strong>'
+      +dayMeetings.slice(0,3).map(function(m){
+        return '<div style="font-size:11px;margin-top:4px;background:var(--surface-2,#eef1f5);border-radius:6px;padding:3px 5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="'+esc(m.title||m.name||'')+'">'
+          +new Date(m.startsAt).toLocaleTimeString('pt-BR',{timeZone:'America/Sao_Paulo',hour:'2-digit',minute:'2-digit'})+' '+esc(m.name||'Lead')+'</div>';}).join('')
+      +(dayMeetings.length>3?'<div class="muted" style="font-size:11px">+'+(dayMeetings.length-3)+'</div>':'')+'</div>';
+  }
+  var monthName=base.toLocaleDateString('pt-BR',{month:'long',year:'numeric'});
+  el.innerHTML='<h1>Reuniões <span class="grad">agendadas</span> '+infoBtn('reunioes')+'</h1>'
+    +'<p class="subtitle">Reuniões marcadas pelo agente de IA e manualmente, com link para participar. '
+    +(d.calendarConfigured?'Calendário externo configurado para consulta/link.':'Configure o link em Integrações → Calendário para o agente enviar ao lead.')
+    +' Para cair no seu Google Agenda, use o botão em cada reunião ou baixe o .ics.</p>'
+    +'<div class="card" style="margin-bottom:16px"><h2>Nova reunião manual</h2>'
+    +'<div class="row"><div><label>Lead (opcional)</label><select id="meetLead" onchange="fillMeetingLead(this.value)"><option value="">— sem lead —</option>'
+    +state.meetingLeads.map(function(l){return '<option value="'+l.id+'">'+esc(l.nome||l.whatsapp||l.email||'Lead')+'</option>'}).join('')+'</select></div>'
+    +'<div><label>Nome</label><input id="meetName" placeholder="Nome do lead"></div></div>'
+    +'<div class="row"><div><label>WhatsApp</label><input id="meetPhone" placeholder="DDD + número"></div>'
+    +'<div><label>E-mail</label><input id="meetEmail" type="email"></div></div>'
+    +'<div class="row"><div><label>Data e hora</label><input id="meetWhen" type="datetime-local"></div>'
+    +'<div><label>Duração (min)</label><input id="meetDuration" type="number" value="30" min="5" max="480"></div>'
+    +'<div><label>Link da reunião</label><input id="meetLink" placeholder="Meet, Zoom ou Calendly" value="'+esc(d.calendarLink||'')+'"></div></div>'
+    +'<button class="btn" onclick="createMeeting()">Agendar reunião</button></div>'
+    +'<div class="card" style="margin-bottom:16px"><div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">'
+    +'<h2 style="margin:0;text-transform:capitalize">'+esc(monthName)+'</h2><div style="display:flex;gap:8px">'
+    +'<button class="btn ghost small" onclick="shiftMeetingMonth(-1)">← Mês anterior</button>'
+    +'<button class="btn ghost small" onclick="shiftMeetingMonth(1)">Próximo mês →</button></div></div>'
+    +'<div style="display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:6px;margin-top:12px">'
+    +['Dom','Seg','Ter','Qua','Qui','Sex','Sáb'].map(function(x){return '<div class="muted" style="font-size:12px;font-weight:700;text-align:center">'+x+'</div>'}).join('')
+    +cells+'</div></div>'
+    +'<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px">'
+    +[['proximas','Próximas'],['todas','Todas'],['agendada','Agendadas'],['cancelada','Canceladas'],['realizada','Realizadas'],['faltou','Faltou']]
+      .map(function(f){return '<button class="btn '+(meetingState.filter===f[0]?'':'ghost')+' small" onclick="meetingState.filter=\\''+f[0]+'\\';render()">'+f[1]+'</button>'}).join('')
+    +'</div>'
+    +(list.length?list.map(meetingCard).join('')
+      :'<div class="card"><div class="empty"><div class="big">📅</div><h2>Nenhuma reunião aqui</h2>'
+       +'<p>Quando o agente confirmar um horário na conversa, a reunião aparece nesta tela e você recebe um alerta.</p></div></div>');
+}
+function shiftMeetingMonth(delta){
+  var base=meetingState.month?new Date(meetingState.month+'T12:00:00'):new Date();
+  base.setMonth(base.getMonth()+delta);
+  meetingState.month=base.getFullYear()+'-'+String(base.getMonth()+1).padStart(2,'0')+'-01';
+  render();
+}
+function fillMeetingLead(id){
+  var l=(state.meetingLeads||[]).find(function(x){return x.id===id});if(!l)return;
+  document.getElementById('meetName').value=l.nome||'';
+  document.getElementById('meetPhone').value=l.whatsapp||'';
+  document.getElementById('meetEmail').value=l.email||'';
+}
+async function createMeeting(){
+  var when=document.getElementById('meetWhen').value;
+  if(!when){toast('Informe data e hora da reunião.');return}
+  try{
+    var r=await api(scoped('/api/meetings'),{method:'POST',body:JSON.stringify({
+      leadId:document.getElementById('meetLead').value||undefined,
+      name:document.getElementById('meetName').value,phone:document.getElementById('meetPhone').value,
+      email:document.getElementById('meetEmail').value,startsAt:when,
+      durationMinutes:Number(document.getElementById('meetDuration').value)||30,
+      meetingLink:document.getElementById('meetLink').value})});
+    toast(r.duplicated?'Essa reunião já existia, não dupliquei.':(r.conflict?'Reunião criada, mas conflita com outra no horário.':'Reunião agendada.'));
+    render();
+  }catch(e){toast(e.message)}
+}
+async function meetingAction(id,action){
+  try{
+    if(action==='remarcar'){
+      var m=(state.meetings||[]).find(function(x){return x.id===id});
+      var current=m?new Date(m.startsAt).toLocaleString('sv-SE',{timeZone:'America/Sao_Paulo'}).slice(0,16).replace(' ','T'):'';
+      var when=prompt('Nova data e hora (AAAA-MM-DDTHH:MM):',current);
+      if(!when)return;
+      await api(scoped('/api/meetings/'+id),{method:'PUT',body:JSON.stringify({startsAt:when,status:'agendada'})});
+      toast('Reunião remarcada.');
+    }else{
+      if(action==='cancelada'&&!confirm('Cancelar esta reunião?'))return;
+      await api(scoped('/api/meetings/'+id),{method:'PUT',body:JSON.stringify({status:action})});
+      toast('Reunião atualizada: '+meetingStatusLabel(action)+'.');
+    }
+    render();
+  }catch(e){toast(e.message)}
+}
+function leadMeetingsHtml(meetings){
+  if(!meetings||!meetings.length)return '<h3 style="margin:20px 0 8px">Reuniões agendadas</h3><p class="muted">Nenhuma reunião registrada para este lead.</p>';
+  return '<h3 style="margin:20px 0 8px">Reuniões agendadas</h3>'+meetings.map(function(m){
+    return '<div style="border:1px solid var(--border,#e2e8f0);border-radius:12px;padding:12px;margin-bottom:10px">'
+      +'<strong>'+esc(m.title||('Reunião com '+(m.name||'lead')))+'</strong> '+meetingBadge(m.status)
+      +'<div class="muted" style="margin:4px 0">📅 '+esc(m.whenLabel||fmtDate(m.startsAt))+' · '+(m.origin==='ia'?'agendada pela IA':'manual')+'</div>'
+      +'<div style="display:flex;gap:8px;flex-wrap:wrap">'
+      +(m.meetingLink?'<a class="btn small" style="text-decoration:none" target="_blank" rel="noopener" href="'+esc(m.meetingLink)+'">▶ Participar</a>':'')
+      +'<a class="btn ghost small" style="text-decoration:none" target="_blank" rel="noopener" href="'+esc(m.googleCalendarUrl||'#')+'">Google Agenda</a>'
+      +'<a class="btn ghost small" style="text-decoration:none" href="'+esc(scoped('/api/meetings/'+m.id+'/ics'))+'">Baixar .ics</a>'
+      +'</div></div>';}).join('');
+}
+
 async function viewLeads(el){
   var d=await api(scoped('/api/leads'));
   state.leads=d.leads;
@@ -10391,6 +10781,7 @@ function openLead(id){
     +'</select></div>'
     +'<table>'+rows.filter(function(r){return r[1]}).map(function(r){
       return '<tr><th style="text-align:left;width:170px;vertical-align:top">'+esc(r[0])+'</th><td>'+esc(r[1])+'</td></tr>'}).join('')+'</table>'
+    +leadMeetingsHtml(l.meetings)
     +'<label style="margin-top:14px">Anotações do comercial</label>'
     +'<textarea id="leadNotes" rows="3" placeholder="Ex.: pediu retorno na sexta, orçamento enviado...">'+esc(l.notes||'')+'</textarea>'
     +'<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">'
@@ -12439,11 +12830,12 @@ async function viewContacts(el){
     +'<option value="">Todas as tags</option>'
     +(d.tagStats||[]).map(function(t){return '<option value="'+esc(t.tag)+'"'+(contactFilter.tag===t.tag?' selected':'')+'>'+esc(t.tag)+' ('+t.total+')</option>'}).join('')
     +'</select></div></div>'
-    +(list.length?'<div style="overflow-x:auto"><table><tr><th>Nome</th><th>WhatsApp</th><th>E-mail</th><th>Tags</th><th>Origem</th><th>Consentimento</th><th></th></tr>'
+    +(list.length?'<div style="overflow-x:auto"><table><tr><th>Nome</th><th>WhatsApp</th><th>E-mail</th><th>Tags</th><th>Origem</th><th>Reuniões</th><th>Consentimento</th><th></th></tr>'
       +list.slice(0,200).map(function(c){
         return '<tr><td><strong>'+esc(c.name||'—')+'</strong></td><td>'+esc(c.phone||'—')+'</td><td>'+esc(c.email||'—')+'</td>'
           +'<td>'+(c.tags||[]).map(function(t){return '<span class="badge neutral">'+esc(t)+'</span>'}).join(' ')+'</td>'
           +'<td>'+esc(c.source||'—')+'</td>'
+          +'<td>'+((c.meetings&&c.meetings.length)?c.meetings.filter(function(m){return m.status==='agendada'||m.status==='confirmada'}).slice(0,2).map(function(m){return '📅 '+esc(m.whenLabel||fmtDate(m.startsAt))+(m.meetingLink?' <a target="_blank" rel="noopener" href="'+esc(m.meetingLink)+'">participar</a>':'')}).join('<br>')||'—':'—')+'</td>'
           +'<td>'+(c.optIn===false||c.consentStatus==='opt-out'
               ?'<span class="badge off">Opt-out'+(c.optOutAt?' · '+fmtDate(c.optOutAt):'')+'</span>'
               :'<span class="badge on">Autorizado</span>'
@@ -13645,6 +14037,8 @@ dbReady.then(() => server.listen(PORT, () => {
   setInterval(runScheduler, 60 * 1000).unref();
   setInterval(pruneConversations, 3600 * 1000).unref();
   setInterval(() => { void runFollowUps(); }, 5 * 60 * 1000).unref();
+  runMeetingReminders();
+  setInterval(runMeetingReminders, 5 * 60 * 1000).unref();
   setInterval(() => { void runBroadcastScheduler(); }, 60 * 1000).unref();
   setInterval(() => { void runMetricsRefresh(); }, 6 * 3600 * 1000).unref();
   setTimeout(() => { void runMetricsRefresh(); }, 90 * 1000).unref();
