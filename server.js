@@ -131,6 +131,7 @@ function emptyIntegrations() {
     zapier: { url: '' },
     crm: { url: '', provider: '' },
     asaas: { apiKey: '', environment: 'sandbox', webhookToken: '' },
+    googlePlaces: { apiKey: '' },
     emailSmtp: { host: '', port: 587, secure: false, user: '', pass: '', from: '' },
     quickReplies: ['Olá! Como posso ajudar?', 'Obrigado pelo contato! Já te respondo.', 'Pode me passar seu WhatsApp com DDD?'],
     followUp: { enabled: false, hours: 4, message: 'Oi {nome}! Passando para saber se ainda posso te ajudar. 😊' },
@@ -172,6 +173,7 @@ function normalizeIntegrations(raw) {
       channels: { ...base.ai.channels, ...((raw.ai && raw.ai.channels) || {}) } },
     calendar: { ...base.calendar, ...(raw.calendar || {}) },
     asaas: { ...base.asaas, ...(raw.asaas || {}) },
+    googlePlaces: { ...base.googlePlaces, ...(raw.googlePlaces || {}) },
     emailSmtp: { ...base.emailSmtp, ...(raw.emailSmtp || {}) },
     quickReplies: Array.isArray(raw.quickReplies) ? raw.quickReplies.map((q) => String(q).slice(0, 500)).slice(0, 20) : base.quickReplies,
     followUp: { ...base.followUp, ...(raw.followUp || {}) },
@@ -224,6 +226,7 @@ function publicIntegrations(workspace) {
       secure: Boolean(it.emailSmtp.secure), user: it.emailSmtp.user || '',
       from: it.emailSmtp.from || '', hasPass: Boolean(it.emailSmtp.pass),
       configured: Boolean(it.emailSmtp.host && it.emailSmtp.from) },
+    googlePlaces: { hasApiKey: Boolean(it.googlePlaces.apiKey), configured: Boolean(it.googlePlaces.apiKey) },
     calendar: { link: it.calendar.link, icalUrl: it.calendar.icalUrl || '', hasCalendlyToken: Boolean(it.calendar.calendlyToken), calendlyEventType: it.calendar.calendlyEventType || '', configured: Boolean(it.calendar.link || it.calendar.icalUrl || it.calendar.calendlyToken) },
     sheets: { url: it.sheets.url, configured: Boolean(it.sheets.url) },
     zapier: { url: it.zapier.url, configured: Boolean(it.zapier.url) },
@@ -262,6 +265,9 @@ function seedDb() {
     events: [],
     schedules: [],
     media: [],
+    prospects: [],
+    contacts: [],
+    broadcasts: [],
     audit: [],
     sessions: [],
     accessLog: [],
@@ -454,6 +460,7 @@ function decryptStateInPlace(state) {
 
 function ensureStateShape() {
   if (!db || typeof db !== 'object') return;
+  if (!Array.isArray(db.prospects)) db.prospects = [];
   if (!Array.isArray(db.sessions)) db.sessions = [];
   if (!Array.isArray(db.accessLog)) db.accessLog = [];
   if (!Array.isArray(db.subscriptions)) db.subscriptions = [];
@@ -1822,7 +1829,9 @@ function captureLeadFromConversation(workspace, conv, lastText) {
   if (conv.channel === 'whatsapp' && conv.userId) conv.state.data.whatsapp = conv.state.data.whatsapp || conv.userId;
   if (conv.username && !conv.state.data.nome) conv.state.data.nome = conv.username;
   if (lastText && !conv.state.data.interesse) conv.state.data.interesse = String(lastText).slice(0, 200);
-  return upsertLead(conv);
+  const lead = upsertLead(conv);
+  markProspectReply(workspace, conv);
+  return lead;
 }
 
 async function runFlow(conv) {
@@ -4102,6 +4111,273 @@ async function handleMessengerWebhook(payload) {
   } catch (err) { console.error('[messenger] webhook:', err.message); }
 }
 
+
+/* ===== Prospecção com IA: encontrar empresas, validar e abordar ===== */
+const PROSPECT_STATUSES = ['encontrada', 'importada', 'abordada', 'respondeu', 'interessada', 'descartada', 'bloqueada'];
+function prospectList(workspace) {
+  if (!Array.isArray(db.prospects)) db.prospects = [];
+  return db.prospects.filter((p) => p.workspaceId === workspace.id);
+}
+function normalizePhoneBR(raw) {
+  let d = String(raw || '').replace(/\D/g, '');
+  if (d.startsWith('55') && d.length > 11) d = d.slice(2);
+  if (d.length === 10 && /^[1-9][0-9][6-9]/.test(d)) d = d.slice(0, 2) + '9' + d.slice(2);
+  const valid = /^[1-9][0-9]9[0-9]{8}$/.test(d) || /^[1-9][0-9][2-5][0-9]{7}$/.test(d);
+  const mobile = /^[1-9][0-9]9[0-9]{8}$/.test(d);
+  return { phone: valid ? d : d, valid, mobile, whatsappLikely: mobile };
+}
+function prospectScore(p) {
+  let s = 0;
+  if (p.name) s += 20;
+  if (p.phoneValid) s += 25;
+  if (p.whatsappLikely) s += 15;
+  if (p.emailValid) s += 20;
+  if (p.website) s += 10;
+  if (p.city) s += 5;
+  if (p.segment) s += 5;
+  return Math.min(100, s);
+}
+function enrichProspect(workspace, raw) {
+  const ph = normalizePhoneBR(raw.phone || raw.whatsapp || '');
+  const email = cleanEmail(raw.email || '');
+  const website = String(raw.website || raw.site || '').trim().slice(0, 500);
+  let domain = '';
+  try { if (website) domain = new URL(website.startsWith('http') ? website : 'https://' + website).hostname.replace(/^www\./, ''); } catch { /* site inválido */ }
+  const p = {
+    id: uid('prospect'), workspaceId: workspace.id,
+    name: String(raw.name || raw.empresa || '').trim().slice(0, 160),
+    segment: String(raw.segment || raw.segmento || '').trim().slice(0, 120),
+    city: String(raw.city || raw.cidade || '').trim().slice(0, 120),
+    region: String(raw.region || raw.regiao || '').trim().slice(0, 120),
+    size: String(raw.size || raw.porte || '').trim().slice(0, 60),
+    address: String(raw.address || '').trim().slice(0, 300),
+    phone: ph.phone, phoneValid: ph.valid, whatsappLikely: ph.whatsappLikely,
+    email, emailValid: Boolean(email && isEmail(email)),
+    website, domain,
+    social: String(raw.social || raw.redes || '').trim().slice(0, 300),
+    rating: Number(raw.rating) || null, reviews: Number(raw.reviews) || null,
+    placeId: String(raw.placeId || '').slice(0, 200),
+    source: String(raw.source || 'importacao').slice(0, 60),
+    sourceDetail: String(raw.sourceDetail || '').slice(0, 200),
+    status: 'encontrada', contactId: '', leadId: '', broadcastId: '',
+    createdAt: now(), updatedAt: now(),
+  };
+  p.score = prospectScore(p);
+  if (isOptedOut(workspace.id, { phone: p.phone, email: p.email })) p.status = 'bloqueada';
+  return p;
+}
+function prospectKey(p) {
+  if (p.placeId) return 'place:' + p.placeId;
+  if (p.phone && p.phoneValid) return 'phone:' + phoneKey(p.phone);
+  if (p.email) return 'email:' + p.email;
+  return 'name:' + normalize(p.name) + '|' + normalize(p.city);
+}
+function storeProspects(workspace, raws) {
+  if (!Array.isArray(db.prospects)) db.prospects = [];
+  const existing = new Map(prospectList(workspace).map((p) => [prospectKey(p), p]));
+  const contactPhones = new Set((db.contacts || []).filter((c) => c.workspaceId === workspace.id && c.phone).map((c) => phoneKey(c.phone)));
+  const contactEmails = new Set((db.contacts || []).filter((c) => c.workspaceId === workspace.id && c.email).map((c) => cleanEmail(c.email)));
+  let added = 0; let updated = 0; let skipped = 0; const items = [];
+  for (const raw of raws) {
+    const p = enrichProspect(workspace, raw);
+    if (!p.name && !p.phone && !p.email) { skipped += 1; continue; }
+    const key = prospectKey(p);
+    const old = existing.get(key);
+    p.alreadyContact = Boolean((p.phone && contactPhones.has(phoneKey(p.phone))) || (p.email && contactEmails.has(p.email)));
+    if (old) {
+      for (const f of ['name', 'segment', 'city', 'region', 'size', 'address', 'phone', 'email', 'website', 'domain', 'social']) {
+        if (!old[f] && p[f]) old[f] = p[f];
+      }
+      old.phoneValid = old.phoneValid || p.phoneValid;
+      old.whatsappLikely = old.whatsappLikely || p.whatsappLikely;
+      old.emailValid = old.emailValid || p.emailValid;
+      old.alreadyContact = p.alreadyContact;
+      if (p.status === 'bloqueada') old.status = 'bloqueada';
+      old.score = prospectScore(old); old.updatedAt = now();
+      updated += 1; items.push(old);
+    } else {
+      db.prospects.unshift(p); existing.set(key, p); added += 1; items.push(p);
+    }
+  }
+  return { added, updated, skipped, items };
+}
+function parseProspectsCsv(text) {
+  const lines = String(text || '').split(/\r?\n/).filter((l) => l.trim());
+  if (!lines.length) return [];
+  const sep = lines[0].includes(';') ? ';' : ',';
+  const header = lines[0].toLowerCase();
+  const hasHeader = /nome|empresa|telefone|whatsapp|phone|email|e-mail|cidade|segmento/.test(header);
+  const cols = hasHeader ? header.split(sep).map((c) => c.trim()) : ['empresa', 'telefone', 'email', 'cidade', 'segmento'];
+  const idx = (names) => cols.findIndex((c) => names.some((n) => c.includes(n)));
+  const map = { name: idx(['empresa', 'nome', 'name']), phone: idx(['whatsapp', 'telefone', 'phone', 'celular']),
+    email: idx(['email', 'e-mail']), city: idx(['cidade', 'city']), segment: idx(['segmento', 'ramo']),
+    website: idx(['site', 'website', 'url']), social: idx(['rede', 'instagram', 'social']) };
+  return lines.slice(hasHeader ? 1 : 0).map((line) => {
+    const parts = line.split(sep).map((x) => x.trim().replace(/^"|"$/g, ''));
+    const get = (k) => (map[k] >= 0 ? parts[map[k]] || '' : '');
+    return { name: get('name'), phone: get('phone'), email: get('email'), city: get('city'),
+      segment: get('segment'), website: get('website'), social: get('social'), source: 'lista-importada' };
+  }).filter((x) => x.name || x.phone || x.email);
+}
+async function googlePlacesSearch(workspace, { segment, region, size, limit }) {
+  const key = (getIntegrations(workspace).googlePlaces || {}).apiKey || '';
+  if (!key) return { needsKey: true };
+  const query = [segment, region].filter(Boolean).join(' em ');
+  const wanted = Math.max(1, Math.min(60, Number(limit) || 20));
+  const places = [];
+  let pageToken = '';
+  while (places.length < wanted) {
+    const url = 'https://maps.googleapis.com/maps/api/place/textsearch/json?query=' +
+      encodeURIComponent(query) + '&language=pt-BR&region=br&key=' + encodeURIComponent(key) +
+      (pageToken ? '&pagetoken=' + encodeURIComponent(pageToken) : '');
+    const res = await fetch(url, { signal: AbortSignal.timeout(20000) });
+    const data = await res.json().catch(() => ({}));
+    if (data.status === 'REQUEST_DENIED' || data.status === 'INVALID_REQUEST') {
+      throw new Error('O Google recusou a busca. Confira se a chave está correta e se a Places API está ativada no projeto. Detalhe: ' + (data.error_message || data.status));
+    }
+    if (data.status === 'OVER_QUERY_LIMIT') throw new Error('Limite de buscas do Google atingido por agora. Tente mais tarde ou confira a cota do projeto.');
+    for (const r of data.results || []) places.push(r);
+    pageToken = data.next_page_token || '';
+    if (!pageToken || !(data.results || []).length) break;
+    await new Promise((r) => setTimeout(r, 2100));
+  }
+  const raws = [];
+  for (const r of places.slice(0, wanted)) {
+    let detail = {};
+    try {
+      const dres = await fetch('https://maps.googleapis.com/maps/api/place/details/json?place_id=' +
+        encodeURIComponent(r.place_id) +
+        '&fields=name,formatted_phone_number,international_phone_number,website,url,formatted_address,types,rating,user_ratings_total,business_status&language=pt-BR&key=' +
+        encodeURIComponent(key), { signal: AbortSignal.timeout(20000) });
+      const ddata = await dres.json().catch(() => ({}));
+      detail = ddata.result || {};
+    } catch { /* mantém dados da busca */ }
+    const address = detail.formatted_address || r.formatted_address || '';
+    raws.push({
+      name: detail.name || r.name, segment, region, size,
+      city: region, address,
+      phone: detail.international_phone_number || detail.formatted_phone_number || '',
+      website: detail.website || '', social: detail.url || '',
+      rating: detail.rating || r.rating, reviews: detail.user_ratings_total || r.user_ratings_total,
+      placeId: r.place_id, source: 'google-places', sourceDetail: query,
+    });
+  }
+  return { raws };
+}
+function importProspectsToContacts(workspace, prospects, tag) {
+  if (!Array.isArray(db.contacts)) db.contacts = [];
+  if (!Array.isArray(db.leads)) db.leads = [];
+  let contacts = 0; let leads = 0;
+  for (const p of prospects) {
+    if (p.status === 'bloqueada' || p.status === 'descartada') continue;
+    let contact = findContact(workspace.id, { phone: p.phone, email: p.email });
+    const tags = [...new Set(['prospeccao', tag].filter(Boolean))];
+    if (!contact) {
+      contact = { id: uid('contact'), workspaceId: workspace.id, name: p.name, company: p.name,
+        phone: p.phoneValid ? p.phone : '', email: p.emailValid ? p.email : '', tags,
+        optIn: true, source: 'prospeccao', consentStatus: 'interesse-legitimo-prospeccao',
+        consentAt: now(), createdAt: now() };
+      db.contacts.unshift(contact); contacts += 1;
+    } else {
+      contact.company = contact.company || p.name;
+      contact.tags = [...new Set((contact.tags || []).concat(tags))];
+    }
+    p.contactId = contact.id;
+    let lead = db.leads.find((l) => l.workspaceId === workspace.id && l.prospectId === p.id);
+    if (!lead) {
+      lead = { id: uid('lead'), workspaceId: workspace.id, conversationId: '', prospectId: p.id,
+        username: '', channel: 'prospeccao', nome: p.name, whatsapp: p.phoneValid ? p.phone : '',
+        email: p.emailValid ? p.email : '', interesse: 'Prospecção: ' + (p.segment || 'empresa encontrada'),
+        data: { empresa: p.name, cidade: p.city, segmento: p.segment, site: p.website },
+        origin: 'Prospecção com IA', tags, stage: 'novo', notes: '', consentStatus: 'interesse-legitimo-prospeccao',
+        createdAt: now(), updatedAt: now() };
+      db.leads.unshift(lead); leads += 1;
+    }
+    p.leadId = lead.id;
+    if (['encontrada'].includes(p.status)) p.status = 'importada';
+    p.updatedAt = now();
+  }
+  return { contacts, leads };
+}
+function markProspectReply(workspace, conv) {
+  if (!conv || conv.channel === 'simulador' || !Array.isArray(db.prospects)) return;
+  const d = (conv.state && conv.state.data) || {};
+  const phone = conv.channel === 'whatsapp' ? conv.userId : d.whatsapp;
+  const email = d.email;
+  if (!phone && !email) return;
+  for (const p of db.prospects) {
+    if (p.workspaceId !== workspace.id) continue;
+    const match = (phone && p.phone && phoneKey(p.phone) === phoneKey(phone)) ||
+      (email && p.email && cleanEmail(p.email) === cleanEmail(email));
+    if (match && ['abordada', 'importada'].includes(p.status)) {
+      p.status = 'respondeu'; p.repliedAt = now(); p.updatedAt = now();
+      const lead = (db.leads || []).find((l) => l.id === p.leadId);
+      if (lead && lead.stage === 'novo') { lead.stage = 'atendimento'; lead.updatedAt = now(); }
+      recordEvent(workspace.id, 'prospect_reply', '🎯 Empresa prospectada respondeu',
+        p.name + ' respondeu. O vendedor já pode conversar com quem demonstrou interesse.',
+        conv.channel, { section: 'prospecting', leadId: p.leadId || '' });
+    }
+  }
+}
+async function aiText(workspace, system, userText) {
+  const resolved = resolveAiWithSource(workspace);
+  const ai = resolved.ai;
+  if (!ai.apiKey) return null;
+  if (usageLimitHit(workspace, 'tokens', resolved.source)) { notifyAiLimit(workspace, 'tokens'); return null; }
+  const provider = ai.provider || 'openai';
+  try {
+    if (provider === 'gemini') {
+      const model = effectiveAiModel('gemini', ai.model);
+      const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': ai.apiKey },
+        body: JSON.stringify({ systemInstruction: { parts: [{ text: system }] },
+          contents: [{ role: 'user', parts: [{ text: userText }] }],
+          generationConfig: { maxOutputTokens: 300, temperature: 0.7 } }),
+        signal: AbortSignal.timeout(25000) });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return null;
+      const um = data.usageMetadata || {};
+      recordUsage(workspace, 'ai_text', { provider, model, source: resolved.source,
+        inputTokens: um.promptTokenCount, outputTokens: um.candidatesTokenCount, totalTokens: um.totalTokenCount });
+      const parts = data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts;
+      return Array.isArray(parts) ? parts.map((x) => x.text || '').join('').trim() : null;
+    }
+    if (provider === 'claude') {
+      const model = effectiveAiModel('claude', ai.model);
+      const res = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'x-api-key': ai.apiKey, 'anthropic-version': '2023-06-01' },
+        body: JSON.stringify({ model, max_tokens: 300, temperature: 0.7, system,
+          messages: [{ role: 'user', content: userText }] }),
+        signal: AbortSignal.timeout(25000) });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return null;
+      recordUsage(workspace, 'ai_text', { provider, model, source: resolved.source,
+        inputTokens: data.usage && data.usage.input_tokens, outputTokens: data.usage && data.usage.output_tokens });
+      return Array.isArray(data.content) ? data.content.filter((b) => b.type === 'text').map((b) => b.text).join('').trim() : null;
+    }
+    const model = effectiveAiModel('openai', ai.model);
+    const res = await fetch(OPENAI_API_BASE + '/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + ai.apiKey },
+      body: JSON.stringify({ model, messages: [{ role: 'system', content: system }, { role: 'user', content: userText }],
+        max_tokens: 300, temperature: 0.7 }),
+      signal: AbortSignal.timeout(25000) });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) return null;
+    recordUsage(workspace, 'ai_text', { provider, model, source: resolved.source,
+      inputTokens: data.usage && data.usage.prompt_tokens, outputTokens: data.usage && data.usage.completion_tokens,
+      totalTokens: data.usage && data.usage.total_tokens });
+    return data.choices && data.choices[0] ? String(data.choices[0].message.content || '').trim() : null;
+  } catch { return null; }
+}
+function prospectCounters(workspace) {
+  const list = prospectList(workspace);
+  const by = {};
+  for (const s of PROSPECT_STATUSES) by[s] = list.filter((p) => p.status === s).length;
+  return { total: list.length, byStatus: by,
+    abordados: by.abordada + by.respondeu + by.interessada,
+    responderam: by.respondeu + by.interessada };
+}
+
 function parseContactsCsv(text) {
   const lines = String(text || '').split(/\r?\n/).filter((l) => l.trim());
   if (!lines.length) return [];
@@ -4166,7 +4442,7 @@ async function sendBroadcast(bc) {
   for (const contact of targets) {
     const text = String(bc.message || '')
       .replace(/\{nome\}/g, (contact.name || '').split(' ')[0] || '')
-      .replace(/\{empresa\}/g, workspace.name);
+      .replace(/\{empresa\}/g, contact.company || workspace.name);
     try {
       let ok = false;
       if (bc.channel === 'whatsapp') {
@@ -4205,6 +4481,14 @@ async function sendBroadcast(bc) {
   }
   bc.status = bc.failed && !bc.sent ? 'erro' : 'enviado';
   bc.finishedAt = now();
+  if (Array.isArray(bc.prospectIds) && bc.sent > 0 && Array.isArray(db.prospects)) {
+    for (const prospect of db.prospects) {
+      if (prospect.workspaceId === workspace.id && bc.prospectIds.includes(prospect.id) &&
+          ['encontrada', 'importada'].includes(prospect.status)) {
+        prospect.status = 'abordada'; prospect.approachedAt = now(); prospect.updatedAt = now();
+      }
+    }
+  }
   audit(null, 'broadcast.sent', 'Disparo "' + bc.name + '": ' + bc.sent + ' enviados, ' + bc.failed + ' falhas.', workspace.id);
   saveDb();
 }
@@ -4255,6 +4539,7 @@ function workspaceExport(workspace) {
     conversations: pick(db.conversations),
     schedules: pick(db.schedules),
     broadcasts: pick(db.broadcasts),
+    prospects: pick(db.prospects),
     products: pick(db.products),
     orders: pick(db.orders),
     subscription: stripSecretsDeep((db.subscriptions || [])
@@ -4267,7 +4552,7 @@ function workspaceExport(workspace) {
 function deleteWorkspaceData(workspace, actor) {
   const id = workspace.id;
   const counts = {};
-  for (const key of ['campaigns', 'leads', 'conversations', 'contacts', 'broadcasts',
+  for (const key of ['campaigns', 'leads', 'conversations', 'contacts', 'broadcasts', 'prospects',
       'products', 'orders', 'schedules', 'events', 'subscriptions', 'payments', 'usage']) {
     if (!Array.isArray(db[key])) continue;
     const before = db[key].length;
@@ -4619,7 +4904,7 @@ async function handleApi(req, res, url) {
         dashboard: ['GET'], campaigns: ['GET'], conversations: ['GET', 'PUT', 'POST'],
         leads: ['GET', 'PUT'], contacts: ['GET'], events: ['GET', 'POST'],
         simulator: ['POST'], integrations: ['GET'], settings: ['GET'],
-        schedules: ['GET'], instagram: ['GET'],
+        schedules: ['GET'], instagram: ['GET'], prospecting: ['GET'],
       };
       if (!allowed[resource] || !allowed[resource].includes(req.method) ||
           (resource === 'leads' && req.method === 'PUT' && !parts[2])) {
@@ -5160,6 +5445,124 @@ async function handleApi(req, res, url) {
     }
   }
 
+  if (resource === 'prospecting') {
+    if (!Array.isArray(db.prospects)) db.prospects = [];
+    if (req.method === 'GET' && !parts[2]) {
+      return sendJson(res, 200, { prospects: prospectList(workspace).slice(0, 500),
+        counters: prospectCounters(workspace),
+        placesConfigured: Boolean((getIntegrations(workspace).googlePlaces || {}).apiKey) });
+    }
+    if (req.method === 'POST' && parts[2] === 'search') {
+      const body = await readBody(req);
+      const segment = String(body.segment || '').trim().slice(0, 120);
+      const region = String(body.region || '').trim().slice(0, 120);
+      if (segment.length < 2) return sendJson(res, 400, { ok: false, error: 'Informe o segmento ou palavra-chave que você vende.' });
+      try {
+        const found = await googlePlacesSearch(workspace,
+          { segment, region, size: String(body.size || '').slice(0, 60), limit: body.limit });
+        if (found.needsKey) {
+          return sendJson(res, 422, { ok: false, needsKey: true,
+            error: 'Busca automática não configurada: cadastre a chave do Google Places em Integrações → Google Places, ou importe uma lista na tela de Prospecção.' });
+        }
+        const stored = storeProspects(workspace, found.raws);
+        audit(user, 'prospecting.search',
+          `Busca de prospecção "${segment}${region ? ' em ' + region : ''}": ${stored.added} nova(s), ${stored.updated} atualizada(s) em "${workspace.name}".`,
+          workspace.id);
+        saveDb();
+        return sendJson(res, 201, { ok: true, added: stored.added, updated: stored.updated,
+          skipped: stored.skipped, counters: prospectCounters(workspace) });
+      } catch (err) {
+        return sendJson(res, 422, { ok: false, error: err.message });
+      }
+    }
+    if (req.method === 'POST' && parts[2] === 'import') {
+      const body = await readBody(req);
+      const raws = parseProspectsCsv(body.csv || '').slice(0, 2000).map((r) => ({
+        ...r, segment: r.segment || String(body.segment || '').trim().slice(0, 120),
+        region: String(body.region || '').trim().slice(0, 120) }));
+      if (!raws.length) return sendJson(res, 400, { ok: false, error: 'Nenhuma empresa reconhecida na lista. Confira as colunas: empresa;telefone;email;cidade;segmento.' });
+      const stored = storeProspects(workspace, raws);
+      audit(user, 'prospecting.import',
+        `Lista de prospecção importada: ${stored.added} nova(s), ${stored.updated} atualizada(s) em "${workspace.name}".`,
+        workspace.id);
+      saveDb();
+      return sendJson(res, 201, { ok: true, added: stored.added, updated: stored.updated,
+        skipped: stored.skipped, counters: prospectCounters(workspace) });
+    }
+    if (req.method === 'POST' && parts[2] === 'import-contacts') {
+      const body = await readBody(req);
+      const ids = Array.isArray(body.ids) ? body.ids.map(String).slice(0, 500) : [];
+      const selected = prospectList(workspace).filter((p) => ids.includes(p.id));
+      if (!selected.length) return sendJson(res, 400, { ok: false, error: 'Selecione pelo menos uma empresa.' });
+      const result = importProspectsToContacts(workspace, selected, String(body.tag || '').trim().slice(0, 40));
+      audit(user, 'prospecting.import_contacts',
+        `${selected.length} empresa(s) de prospecção importadas para Contatos/Leads em "${workspace.name}".`, workspace.id);
+      saveDb();
+      return sendJson(res, 201, { ok: true, ...result, counters: prospectCounters(workspace) });
+    }
+    if (req.method === 'POST' && parts[2] === 'approach') {
+      const body = await readBody(req);
+      const ids = Array.isArray(body.ids) ? body.ids.map(String).slice(0, 500) : [];
+      const message = String(body.message || '').trim().slice(0, 1000);
+      const templateName = String(body.templateName || '').trim().slice(0, 120);
+      if (!message && !templateName) return sendJson(res, 400, { ok: false, error: 'Escreva a mensagem de abordagem ou informe o template aprovado.' });
+      const selected = prospectList(workspace).filter((p) => ids.includes(p.id) &&
+        p.status !== 'bloqueada' && p.status !== 'descartada' && p.phoneValid);
+      if (!selected.length) return sendJson(res, 400, { ok: false, error: 'Nenhuma empresa selecionada com telefone válido para abordar.' });
+      const tag = 'prospeccao-' + new Date().toISOString().slice(0, 10) + '-' + crypto.randomBytes(3).toString('hex');
+      importProspectsToContacts(workspace, selected, tag);
+      if (!Array.isArray(db.broadcasts)) db.broadcasts = [];
+      const bc = { id: uid('bc'), workspaceId: workspace.id,
+        name: 'Prospecção' + (body.segment ? ' — ' + String(body.segment).trim().slice(0, 60) : ''),
+        channel: 'whatsapp', message, templateName, templateLanguage: 'pt_BR',
+        tags: [tag], tag, whatsappNumberId: '', scheduledAt: new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString(),
+        status: 'rascunho', total: selected.length, sent: 0, failed: 0,
+        prospectIds: selected.map((p) => p.id), createdAt: now(), createdBy: user.id };
+      db.broadcasts.unshift(bc);
+      for (const p of selected) { p.broadcastId = bc.id; p.updatedAt = now(); }
+      audit(user, 'prospecting.approach_draft',
+        `Abordagem de prospecção criada em rascunho para ${selected.length} empresa(s) em "${workspace.name}" (sem envio automático).`,
+        workspace.id);
+      saveDb();
+      return sendJson(res, 201, { ok: true, broadcast: bc, total: selected.length });
+    }
+    if (req.method === 'POST' && parts[2] === 'ai-message') {
+      const body = await readBody(req);
+      const segment = String(body.segment || '').trim().slice(0, 120);
+      const region = String(body.region || '').trim().slice(0, 120);
+      const offer = String(body.offer || '').trim().slice(0, 300);
+      const text = await aiText(workspace,
+        'Você escreve mensagens curtas de primeiro contato comercial B2B em português brasileiro. ' +
+        'Tom humano, direto, sem exagero, sem prometer resultado, sem inventar números. ' +
+        'Use as variáveis {nome} e {empresa} literalmente. Termine com uma pergunta simples de sim/não. ' +
+        'Inclua uma saída fácil, como "se não fizer sentido, é só me dizer". Responda só com a mensagem.',
+        'Empresa que aborda: ' + workspace.name + '. Segmento alvo: ' + (segment || 'empresas') +
+        (region ? ' em ' + region : '') + '. Oferta: ' + (offer || 'solução da empresa') +
+        '. Escreva a mensagem de abordagem para WhatsApp, no máximo 3 frases curtas.');
+      if (!text) return sendJson(res, 422, { ok: false,
+        error: 'IA não configurada ou limite atingido. Cadastre a chave em Integrações → Agente de IA ou escreva a mensagem manualmente.' });
+      audit(user, 'prospecting.ai_message', `Mensagem de abordagem gerada com IA em "${workspace.name}".`, workspace.id);
+      saveDb();
+      return sendJson(res, 200, { ok: true, message: text.slice(0, 1000) });
+    }
+    if (req.method === 'POST' && parts[2] && parts[3] === 'status') {
+      const body = await readBody(req);
+      const p = prospectList(workspace).find((x) => x.id === parts[2]);
+      if (!p) return sendJson(res, 404, { ok: false, error: 'Empresa não encontrada.' });
+      const status = String(body.status || '');
+      if (!PROSPECT_STATUSES.includes(status)) return sendJson(res, 400, { ok: false, error: 'Status inválido.' });
+      p.status = status; p.updatedAt = now();
+      if (status === 'interessada') {
+        const lead = (db.leads || []).find((l) => l.id === p.leadId);
+        if (lead) { lead.stage = 'qualificado'; lead.updatedAt = now(); }
+      }
+      audit(user, 'prospecting.status', `Empresa "${p.name}" marcada como ${status} em "${workspace.name}".`, workspace.id);
+      saveDb();
+      return sendJson(res, 200, { ok: true, prospect: p, counters: prospectCounters(workspace) });
+    }
+    return sendJson(res, 404, { ok: false, error: 'Rota não encontrada.' });
+  }
+
   if (resource === 'contacts') {
     if (!Array.isArray(db.contacts)) db.contacts = [];
     if (req.method === 'GET' && !parts[2]) {
@@ -5275,6 +5678,18 @@ async function handleApi(req, res, url) {
       saveDb();
       if (bc.status === 'enviando') void sendBroadcast(bc);
       return sendJson(res, 201, { ok: true, broadcast: bc });
+    }
+    if (req.method === 'POST' && parts[2] && parts[3] === 'send') {
+      const bc = db.broadcasts.find((b) => b.id === parts[2] && b.workspaceId === workspace.id);
+      if (!bc) return sendJson(res, 404, { ok: false, error: 'Campanha não encontrada.' });
+      if (bc.status !== 'rascunho') return sendJson(res, 409, { ok: false, error: 'Só rascunho pode ser enviado por aqui.' });
+      const block = workspaceBlockInfo(workspace);
+      if (block) return sendJson(res, 403, { ok: false, error: block.message });
+      bc.status = 'enviando'; bc.scheduledAt = new Date().toISOString();
+      audit(user, 'broadcast.sent_draft', 'Rascunho de disparo "' + bc.name + '" enviado pelo usuário em "' + workspace.name + '".', workspace.id);
+      saveDb();
+      void sendBroadcast(bc);
+      return sendJson(res, 200, { ok: true, broadcast: bc });
     }
     if (req.method === 'POST' && parts[2] && parts[3] === 'cancel') {
       const bc = db.broadcasts.find((b) => b.id === parts[2] && b.workspaceId === workspace.id);
@@ -6315,7 +6730,7 @@ async function handleApi(req, res, url) {
     if (req.method === 'GET' && !parts[2]) {
       const pub = publicIntegrations(workspace);
       const limited = clientRoleOf(user) === 'owner'
-        ? { asaas: pub.asaas, emailSmtp: pub.emailSmtp, quickReplies: pub.quickReplies }
+        ? { asaas: pub.asaas, emailSmtp: pub.emailSmtp, googlePlaces: pub.googlePlaces, quickReplies: pub.quickReplies }
         : { quickReplies: pub.quickReplies };
       return sendJson(res, 200, { integrations: isAdminUser ? pub : limited });
     }
@@ -6350,6 +6765,7 @@ async function handleApi(req, res, url) {
       const rawBody = await readBody(req);
       const body = isAdminUser ? rawBody
         : { asaas: rawBody.asaas, quickReplies: rawBody.quickReplies,
+            googlePlaces: clientRoleOf(user) === 'owner' ? rawBody.googlePlaces : undefined,
             emailSmtp: clientRoleOf(user) === 'owner' ? rawBody.emailSmtp : undefined };
       const it = getIntegrations(workspace);
       const changed = [];
@@ -6463,6 +6879,12 @@ async function handleApi(req, res, url) {
           it.asaas.webhookToken = String(body.asaas.webhookToken).trim();
         }
         changed.push('Asaas (vendas)');
+      }
+      if (body.googlePlaces && typeof body.googlePlaces === 'object') {
+        const placesKey = String(body.googlePlaces.apiKey || '').trim();
+        if (placesKey) it.googlePlaces.apiKey = placesKey;
+        if (body.googlePlaces.clearApiKey) it.googlePlaces.apiKey = '';
+        changed.push('Google Places (prospecção)');
       }
       if (body.emailSmtp && typeof body.emailSmtp === 'object') {
         const sm = body.emailSmtp;
@@ -7863,7 +8285,7 @@ var SECTIONS=[
   ['dashboard','Dashboard','▦'],['campaigns','Campanhas e fluxos','⚡'],
   ['inbox','Caixa de entrada','✉'],['leads','Leads','◎'],['sales','Vendas','🛒'],
   ['simulator','Simulador','◐'],['instagram','Instagram','⬢'],
-  ['schedules','Agendamentos','▤'],['broadcasts','Disparos','➤'],['contacts','Contatos','☎'],
+  ['schedules','Agendamentos','▤'],['prospecting','Prospecção','◎'],['broadcasts','Disparos','➤'],['contacts','Contatos','☎'],
   ['integrations','Integrações','⇄'],
   ['clients','Clientes','♟',true],['billing','Financeiro','$',true],['usage','Uso e custos','◔'],['audit','Auditoria','☰',true],
   ['subscription','Minha assinatura','$'],['settings','Minha conta','⚙']
@@ -7903,6 +8325,10 @@ var HELP_TEXTS={
 'assinaturas':{t:'Assinaturas',h:'<p>Status de cada cliente: <strong>Aprovado/Ativo</strong>, <strong>Aguardando pagamento</strong>, <strong>Em atraso</strong> ou <strong>Desativado</strong>.</p><p>A sincronização com o Asaas é automática: pagamento confirmado ativa a conta sozinho. Se algo ficar pendente, clique em <strong>Verificar pagamento agora</strong> na linha do cliente.</p><p><strong>Liberar 7 dias</strong> destrava temporariamente; <strong>Bloquear</strong> pausa as automações na hora.</p>'},
 'disparos':{t:'Disparos de campanha',h:'<p>Importe contatos, segmente por tag e programe campanhas no WhatsApp ou Instagram.</p><p>Importação: CSV com colunas <code>nome;whatsapp;email;tags</code> (aceita vírgula ou ponto e vírgula). Quem responder PARE ou SAIR sai automaticamente dos próximos disparos.</p><p>No WhatsApp, texto livre só alcança quem falou com você nas últimas 24h. Para os demais, use um template aprovado pela Meta.</p>'},
 'templates':{t:'Templates do WhatsApp',h:'<p>Mensagens pré-aprovadas pela Meta para marketing e utilidade. São elas que alcançam quem está fora da janela de 24h.</p><p>Crie o template aqui e ele vai para aprovação da Meta. Depois de aprovado, ele aparece na lista para usar nos disparos. Use <code>{{1}}</code> no texto para o primeiro nome do contato.</p>'},
+'prospeccao':{t:'Prospecção com IA',h:'<p>Você define o perfil de empresa que vende e a plataforma encontra empresas com telefone, e-mail e site, valida os contatos e organiza o pipeline: encontradas, abordadas e quem respondeu.</p><p><strong>Fonte dos dados:</strong> Google Places (dados públicos de empresas) ou lista importada por você. A origem e a data de cada empresa ficam registradas.</p><p><strong>LGPD:</strong> aborde só empresas com relação comercial plausível (interesse legítimo), identifique sua empresa, ofereça saída fácil e nunca aborde quem pediu para sair: quem responde PARE ou SAIR é bloqueado automaticamente.</p>'},
+'prospeccao-busca':{t:'Buscar empresas',h:'<p>Informe segmento, região e porte. A busca usa a sua chave do Google Places (Integrações) e traz nome, telefone, site e avaliação das empresas encontradas.</p><p>Telefone celular com DDD é marcado como <strong>WhatsApp provável</strong>: é uma estimativa pelo formato do número, não uma confirmação da Meta. Confira antes de abordar em volume.</p><p>Sem chave do Google, importe uma lista CSV: a validação e a organização funcionam do mesmo jeito.</p>'},
+'prospeccao-abordagem':{t:'Abordagem sem spam',h:'<p>A abordagem vira um <strong>rascunho em Disparos</strong>: nada sai sem você revisar e clicar em enviar.</p><p>No primeiro contato pelo WhatsApp, a Meta exige <strong>template aprovado</strong> para quem nunca falou com você. Mensagem livre fora da janela de 24h pode não entregar e prejudicar seu número.</p><p>Quem responder aparece como <strong>Respondeu</strong> no pipeline e você recebe um alerta para o vendedor assumir a conversa.</p>'},
+'google-places':{t:'Google Places (prospecção)',h:'<p>Chave usada para buscar empresas por segmento e região na tela de Prospecção.</p><ol><li>No Google Cloud Console, crie ou escolha um projeto e ative a <strong>Places API</strong>.</li><li>Em APIs e serviços → Credenciais, crie uma <strong>chave de API</strong> e restrinja à Places API.</li><li>Cole a chave aqui e salve. Ela fica guardada criptografada e nunca aparece na tela.</li></ol><p>O Google cobra por busca/detalhe conforme a tabela dele, com cota gratuita mensal. Cada empresa buscada consome um detalhe.</p>'},
 'contatos':{t:'Contatos',h:'<p>Sua base para disparos e campanhas: importe, busque e organize por tags.</p><p>Importação: CSV com colunas <code>nome;whatsapp;email;tags</code> ou cole a lista direto. Contatos repetidos são atualizados, não duplicados.</p>'},
 'uso-custos':{t:'Uso e custos',h:'<p>Consumo do mês medido pela plataforma: tokens reais que o Gemini, OpenAI ou Claude reportam a cada resposta, imagens geradas e mensagens de WhatsApp.</p><p>O custo é uma estimativa pelos preços configurados nesta tela. A fatura oficial é a do provedor de IA e da Meta.</p><p>Você pode definir limites mensais por cliente para segurar o consumo.</p>'},
 'precos-uso':{t:'Preços para estimativa',h:'<p>Preços usados só para estimar o custo na tela. Ajuste quando o provedor mudar a tabela.</p><p>Valores em dólar: tokens de entrada e saída por milhão, custo por imagem e por mensagem de WhatsApp enviada, mais a cotação do dólar para converter.</p>'},
@@ -8638,6 +9064,7 @@ async function render(){
     else if(state.section==='simulator')viewSimulator(el);
     else if(state.section==='instagram')await viewInstagram(el);
     else if(state.section==='schedules')await viewSchedules(el);
+    else if(state.section==='prospecting')await viewProspecting(el);
     else if(state.section==='broadcasts')await viewBroadcasts(el);
     else if(state.section==='contacts')await viewContacts(el);
     else if(state.section==='integrations')await viewIntegrations(el);
@@ -9802,7 +10229,7 @@ async function viewIntegrations(el){
   var d=await api(scoped('/api/integrations'));var it=d.integrations;
   if(!isAdmin()){
     el.innerHTML='<h1>Integrações</h1><p class="subtitle">Configure aqui o recebimento das suas vendas pelo chat.</p>'
-      +'<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr))">'+asaasCard(it)+emailSmtpCard(it)+'</div>';
+      +'<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr))">'+asaasCard(it)+emailSmtpCard(it)+placesCard(it)+'</div>';
     return;
   }
   var ev=function(name,label){
@@ -9891,7 +10318,7 @@ async function viewIntegrations(el){
     +'<button class="btn" onclick="saveAi()">Salvar</button>'
     +'<button class="btn ghost" onclick="testIntegration(\\'ai\\')">Testar chave</button></div></div>'
 
-    +asaasCard(it)+emailSmtpCard(it)
+    +asaasCard(it)+emailSmtpCard(it)+placesCard(it)
     +'<div class="card"><div class="row"><div><h2>Atendimento: follow-up, horário e respostas rápidas '+infoBtn('atendimento')+'</h2>'
     +'</div>'
     +'<div style="flex:0 0 auto">'+intStatus(it.followUp.enabled||it.businessHours.enabled)+'</div></div>'
@@ -10552,8 +10979,151 @@ async function changePlan(planId){
   catch(e){toast(e.message)}
 }
 
-var BC_STATUS={agendado:['Agendado','neutral'],enviando:['Enviando...','neutral'],
+var BC_STATUS={rascunho:['Rascunho','neutral'],agendado:['Agendado','neutral'],enviando:['Enviando...','neutral'],
   enviado:['Enviado','on'],erro:['Erro','off'],cancelado:['Cancelado','off']};
+var PROSPECT_STATUS={encontrada:['Encontrada','neutral'],importada:['Importada','neutral'],
+  abordada:['Abordada','neutral'],respondeu:['Respondeu','on'],interessada:['Interessada','on'],
+  descartada:['Descartada','off'],bloqueada:['Bloqueada (opt-out)','off']};
+async function viewProspecting(el){
+  var d=await api(scoped('/api/prospecting'));
+  if(!state.prospectSel)state.prospectSel=[];
+  var c=d.counters;
+  var rows=d.prospects.map(function(p){
+    var st=PROSPECT_STATUS[p.status]||[p.status,'neutral'];
+    var checked=state.prospectSel.indexOf(p.id)>=0?' checked':'';
+    var disabled=(p.status==='bloqueada'||p.status==='descartada')?' disabled':'';
+    return '<tr><td><input type="checkbox" class="prospectCheck" value="'+esc(p.id)+'"'+checked+disabled
+      +' onchange="toggleProspect(this)" style="width:auto"></td>'
+      +'<td><strong>'+esc(p.name||'—')+'</strong>'+(p.alreadyContact?' <span class="badge neutral">já é contato</span>':'')
+      +'<br><span class="muted">'+esc(p.segment||'')+(p.city?' · '+esc(p.city):'')+'</span></td>'
+      +'<td>'+esc(p.phone||'—')+(p.phone?(p.whatsappLikely?'<br><span class="badge on">WhatsApp provável</span>'
+        :(p.phoneValid?'<br><span class="badge neutral">fixo/sem WhatsApp provável</span>':'<br><span class="badge off">telefone inválido</span>')):'')+'</td>'
+      +'<td>'+esc(p.email||'—')+(p.email&&!p.emailValid?'<br><span class="badge off">e-mail inválido</span>':'')
+      +(p.website?'<br><a href="'+esc(p.website)+'" target="_blank" rel="noopener">'+esc(p.domain||p.website)+'</a>':'')
+      +(p.social?'<br><a href="'+esc(p.social)+'" target="_blank" rel="noopener">perfil/redes</a>':'')+'</td>'
+      +'<td><strong>'+esc(p.score)+'</strong>/100</td>'
+      +'<td><span class="badge '+st[1]+'">'+esc(st[0])+'</span><br><span class="muted">'+esc(p.source||'')+'</span></td>'
+      +'<td><select onchange="setProspectStatus(\\''+p.id+'\\',this.value)" style="min-width:130px">'
+      +Object.keys(PROSPECT_STATUS).map(function(s){
+          return '<option value="'+s+'"'+(p.status===s?' selected':'')+'>'+PROSPECT_STATUS[s][0]+'</option>'}).join('')
+      +'</select></td></tr>';
+  }).join('');
+  el.innerHTML='<h1>Prospecção com IA '+infoBtn('prospeccao')+'</h1>'
+    +'<p class="subtitle">Defina o perfil de empresa que você vende, encontre empresas com contato validado e aborde só quem faz sentido. Quem responder cai no pipeline para o vendedor conversar.</p>'
+    +'<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(150px,1fr));margin-bottom:16px">'
+    +metric(c.total,'Empresas encontradas')+metric(c.abordados,'Abordados')
+    +metric(c.responderam,'Responderam')+metric(c.byStatus.interessada||0,'Interessadas')+'</div>'
+    +'<div class="card" style="margin-bottom:16px"><h2>Perfil que você vende '+infoBtn('prospeccao-busca')+'</h2>'
+    +(d.placesConfigured?'':'<div class="banner err">Busca automática ainda não configurada: cadastre a chave do Google Places em Integrações → Google Places. Enquanto isso, importe uma lista abaixo.</div>')
+    +'<div class="row"><div><label>Segmento / palavra-chave</label><input id="prSegment" placeholder="Ex.: clínicas e consultórios"></div>'
+    +'<div><label>Região / cidade / UF</label><input id="prRegion" placeholder="Ex.: Montes Claros MG"></div>'
+    +'<div><label>Porte</label><select id="prSize"><option value="">Qualquer porte</option><option>1 a 10 funcionários</option>'
+    +'<option>10 a 50 funcionários</option><option>50 a 200 funcionários</option><option>Mais de 200 funcionários</option></select></div>'
+    +'<div><label>Quantidade</label><select id="prLimit"><option>10</option><option selected>20</option><option>40</option><option>60</option></select></div></div>'
+    +'<div style="display:flex;gap:9px;flex-wrap:wrap"><button class="btn" id="prSearchBtn" onclick="searchProspects()">Buscar empresas</button></div>'
+    +'<p id="prMsg" class="muted"></p>'
+    +'<h3 style="margin:18px 0 6px">Ou importe sua lista</h3>'
+    +'<p class="muted">Cole CSV com colunas <code>empresa;telefone;email;cidade;segmento;site</code>. A plataforma valida telefone/e-mail, tira repetidos e bloqueia quem já pediu para sair.</p>'
+    +'<textarea id="prCsv" rows="4" placeholder="empresa;telefone;email;cidade;segmento&#10;Clínica Exemplo;31999998888;contato@clinica.com.br;Montes Claros;Clínicas"></textarea>'
+    +'<button class="btn ghost" onclick="importProspectsCsv()">Importar lista</button></div>'
+    +'<div class="card" style="margin-bottom:16px"><h2>Abordagem '+infoBtn('prospeccao-abordagem')+'</h2>'
+    +'<p class="muted" style="line-height:1.6">Selecione as empresas na lista, gere ou escreva a mensagem e crie o rascunho em Disparos. <strong>Nada é enviado automaticamente</strong>: você revisa e envia na tela de Disparos. No primeiro contato pelo WhatsApp, use um <strong>template aprovado pela Meta</strong>.</p>'
+    +'<label>O que você oferece (para a IA)</label><input id="prOffer" placeholder="Ex.: automação de atendimento no WhatsApp para clínicas">'
+    +'<label>Mensagem (use {nome} e {empresa})</label><textarea id="prMessage" rows="4" data-rich data-vars="nome,empresa" placeholder="Olá! Vi a {empresa} e pensei em uma forma de vocês responderem clientes mais rápido no WhatsApp. Posso te mostrar em 2 minutos?"></textarea>'
+    +'<label>Template aprovado da Meta (recomendado no 1º contato)</label><input id="prTemplate" placeholder="Nome do template aprovado (opcional)">'
+    +'<div style="display:flex;gap:9px;flex-wrap:wrap"><button class="btn ghost" onclick="aiProspectMessage()">Gerar mensagem de abordagem com IA</button>'
+    +'<button class="btn" onclick="importSelectedProspects()">Importar selecionadas para Contatos</button>'
+    +'<button class="btn" onclick="createProspectApproach()">Criar abordagem (rascunho em Disparos)</button></div>'
+    +'<p id="prActionMsg" class="muted"></p></div>'
+    +'<div class="card"><h2>Empresas ('+c.total+')</h2>'
+    +(d.prospects.length?'<div style="overflow-x:auto"><table><tr><th></th><th>Empresa</th><th>Telefone</th><th>E-mail / site</th><th>Qualidade</th><th>Status</th><th>Mudar status</th></tr>'
+      +rows+'</table></div>'
+      :'<p class="muted">Nenhuma empresa ainda. Busque pelo perfil acima ou importe uma lista para começar.</p>')
+    +'</div>';
+}
+function toggleProspect(cb){
+  if(!state.prospectSel)state.prospectSel=[];
+  if(cb.checked){if(state.prospectSel.indexOf(cb.value)<0)state.prospectSel.push(cb.value)}
+  else state.prospectSel=state.prospectSel.filter(function(x){return x!==cb.value});
+}
+function selectedProspects(){
+  var ids=(state.prospectSel||[]).slice();
+  document.querySelectorAll('.prospectCheck:checked').forEach(function(cb){
+    if(ids.indexOf(cb.value)<0)ids.push(cb.value)});
+  return ids;
+}
+async function searchProspects(){
+  var btn=document.getElementById('prSearchBtn');var msg=document.getElementById('prMsg');
+  btn.disabled=true;msg.textContent='Buscando empresas e validando contatos...';
+  try{
+    var d=await api(scoped('/api/prospecting/search'),{method:'POST',body:JSON.stringify({
+      segment:document.getElementById('prSegment').value,
+      region:document.getElementById('prRegion').value,
+      size:document.getElementById('prSize').value,
+      limit:Number(document.getElementById('prLimit').value)})});
+    toast(d.added+' empresa(s) nova(s), '+d.updated+' atualizada(s).');render();
+  }catch(e){msg.textContent=e.message;btn.disabled=false}
+}
+async function importProspectsCsv(){
+  var msg=document.getElementById('prMsg');
+  try{
+    var d=await api(scoped('/api/prospecting/import'),{method:'POST',body:JSON.stringify({
+      csv:document.getElementById('prCsv').value,
+      segment:document.getElementById('prSegment').value,
+      region:document.getElementById('prRegion').value})});
+    toast(d.added+' empresa(s) importada(s), '+d.updated+' atualizada(s), '+d.skipped+' ignorada(s).');render();
+  }catch(e){msg.textContent=e.message}
+}
+async function importSelectedProspects(){
+  var ids=selectedProspects();var msg=document.getElementById('prActionMsg');
+  if(!ids.length){msg.textContent='Selecione pelo menos uma empresa na lista.';return}
+  try{
+    var d=await api(scoped('/api/prospecting/import-contacts'),{method:'POST',body:JSON.stringify({ids:ids})});
+    toast(d.contacts+' contato(s) e '+d.leads+' lead(s) criados.');render();
+  }catch(e){msg.textContent=e.message}
+}
+async function createProspectApproach(){
+  var ids=selectedProspects();var msg=document.getElementById('prActionMsg');
+  if(!ids.length){msg.textContent='Selecione pelo menos uma empresa na lista.';return}
+  try{
+    var d=await api(scoped('/api/prospecting/approach'),{method:'POST',body:JSON.stringify({ids:ids,
+      message:document.getElementById('prMessage').value,
+      templateName:document.getElementById('prTemplate').value,
+      segment:document.getElementById('prSegment').value})});
+    toast('Rascunho criado em Disparos para '+d.total+' empresa(s). Revise e envie por lá.');
+    go('broadcasts');
+  }catch(e){msg.textContent=e.message}
+}
+async function aiProspectMessage(){
+  var msg=document.getElementById('prActionMsg');msg.textContent='Gerando mensagem com IA...';
+  try{
+    var d=await api(scoped('/api/prospecting/ai-message'),{method:'POST',body:JSON.stringify({
+      segment:document.getElementById('prSegment').value,
+      region:document.getElementById('prRegion').value,
+      offer:document.getElementById('prOffer').value})});
+    document.getElementById('prMessage').value=d.message;msg.textContent='Mensagem gerada. Revise antes de abordar.';
+  }catch(e){msg.textContent=e.message}
+}
+async function setProspectStatus(id,status){
+  try{await api(scoped('/api/prospecting/'+id+'/status'),{method:'POST',body:JSON.stringify({status:status})});render()}
+  catch(e){toast(e.message);render()}
+}
+function placesCard(it){
+  var gp=it.googlePlaces||{configured:false,hasApiKey:false};
+  return '<div class="card"><div class="row"><div><h2>Google Places (prospecção) '+infoBtn('google-places')+'</h2></div>'
+    +'<div style="flex:0 0 auto">'+intStatus(gp.configured)+'</div></div>'
+    +'<label>Chave da API do Google Places</label><input id="placesKey" type="password" autocomplete="off" placeholder="'
+    +(gp.hasApiKey?'Chave configurada — deixe vazio para manter':'Cole a chave do Google Cloud')+'">'
+    +'<div style="display:flex;gap:9px;flex-wrap:wrap;margin-top:10px"><button class="btn" onclick="savePlaces()">Salvar</button></div></div>';
+}
+async function savePlaces(){
+  try{
+    await api(scoped('/api/integrations'),{method:'PUT',body:JSON.stringify({
+      googlePlaces:{apiKey:document.getElementById('placesKey').value}})});
+    toast('Google Places salvo.');render();
+  }catch(e){toast(e.message)}
+}
+
 async function viewBroadcasts(el){
   var d=await api(scoped('/api/broadcasts'));
   var c=await api(scoped('/api/contacts'));
@@ -10634,6 +11204,7 @@ async function viewBroadcasts(el){
           +'<td><span class="badge '+st[1]+'">● '+st[0]+'</span></td>'
           +'<td>'+(b.total?b.sent+'/'+b.total+' enviados'+(b.failed?' · '+b.failed+' falhas':''):'—')+'</td>'
           +'<td style="white-space:nowrap">'
+          +(b.status==='rascunho'?'<button class="btn small" onclick="sendDraftBroadcast(\\''+b.id+'\\')">Enviar agora</button> ':'')
           +(b.status==='agendado'?'<button class="btn ghost small" onclick="cancelBroadcast(\\''+b.id+'\\')">Cancelar</button> ':'')
           +'<button class="btn danger small" onclick="deleteBroadcast(\\''+b.id+'\\')">Excluir</button></td></tr>';
       }).join('')+'</table>'
@@ -10692,6 +11263,10 @@ async function createBroadcast(){
     toast(d.broadcast.status==='agendado'?'Campanha programada!':'Campanha enviando...');
     render();
   }catch(e){msg.textContent=e.message}
+}
+async function sendDraftBroadcast(id){
+  if(!confirm('Enviar este rascunho agora para os contatos da tag? Confira mensagem/template antes.'))return;
+  try{await api(scoped('/api/broadcasts/'+id+'/send'),{method:'POST',body:'{}'});toast('Disparo enviando...');render()}catch(e){toast(e.message)}
 }
 async function cancelBroadcast(id){
   try{await api(scoped('/api/broadcasts/'+id+'/cancel'),{method:'POST',body:'{}'});render()}catch(e){toast(e.message)}
