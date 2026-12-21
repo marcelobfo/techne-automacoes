@@ -1,5 +1,5 @@
 'use strict';
-/* v2026-12-20 tres planos: Essencial 149, IA 249 destaque, Pro 399; IA integrada com limite */
+/* v2026-12-21 tres planos: Essencial 149, IA 249 destaque, Pro 499 multi-contas (3 IG/WA/FB) */
 /*
  * Techne Automações — plataforma multi-cliente (multi-tenant) de automação
  * de Instagram da Techne Digital. Aplicação original, sem dependências
@@ -212,7 +212,8 @@ function publicIntegrations(workspace) {
       embedded: { appId: META_APP_ID, configId: META_WHATSAPP_CONFIG_ID,
         configured: Boolean(META_APP_ID && META_WHATSAPP_CONFIG_ID) },
       configured: Boolean(it.whatsapp.phoneNumberId && it.whatsapp.token) },
-    whatsappNumbers: (it.whatsappNumbers || []).map((n) => ({ id: n.id, label: n.label || '',
+    accountLimits: planAccountLimits(workspace),
+    whatsappNumbers: (it.whatsappNumbers || []).map((n) => ({ id: n.id, label: n.label || '', displayPhone: n.displayPhone || '', verifiedName: n.verifiedName || '', method: n.method || '', paused: Boolean(n.paused), primary: Boolean(n.primary),
       phoneNumberId: n.phoneNumberId || '', wabaId: n.wabaId || '', hasToken: Boolean(n.token),
       configured: Boolean(n.phoneNumberId && n.token) })),
     ai: { enabled: Boolean(it.ai.enabled), provider: it.ai.provider || 'openai',
@@ -877,7 +878,9 @@ function publicEvent(ev, userId) {
 }
 
 function publicWorkspace(ws) {
+  ensureMultiAccounts(ws);
   const ig = ws.instagram || emptyInstagram();
+  const limits = planAccountLimits(ws);
   return {
     id: ws.id, name: ws.name, slug: ws.slug, active: ws.active,
     isAdminWorkspace: Boolean(ws.isAdminWorkspace), createdAt: ws.createdAt,
@@ -893,6 +896,15 @@ function publicWorkspace(ws) {
       availableAccounts: (ig.availableAccounts || []).map((a) => ({ id: String(a.id), username: a.username || '' })),
       webhookSubscription: ig.webhookSubscription || { status: 'unknown', fields: '', checkedAt: null, detail: '' },
     },
+    instagramAccounts: ws.instagramAccounts.map((a) => ({ accountId: a.accountId, username: a.username || '',
+      profilePictureUrl: a.profilePictureUrl || '', status: a.status, primary: Boolean(a.primary),
+      paused: Boolean(a.paused), connectedAt: a.connectedAt || null, hasToken: Boolean(a.accessToken) })),
+    facebookPages: ws.facebookPages.map((pg) => ({ id: pg.id, name: pg.name || '',
+      instagramAccountId: pg.instagramAccountId || '', primary: Boolean(pg.primary),
+      paused: Boolean(pg.paused), connectedAt: pg.connectedAt || null, hasToken: Boolean(pg.accessToken) })),
+    accountLimits: limits,
+    accountUsage: { instagram: ws.instagramAccounts.length, facebook: ws.facebookPages.length,
+      whatsapp: allWhatsAppNumbers(ws, true).length },
     counters: {
       campaigns: db.campaigns.filter((c) => c.workspaceId === ws.id).length,
       campaignsActive: db.campaigns.filter((c) => c.workspaceId === ws.id && c.active && c.status !== 'draft').length,
@@ -1618,17 +1630,20 @@ async function sendWhatsAppFromNumber(number, to, message, workspace) {
   const r = await sendWhatsAppDetailed(number, to, message, workspace);
   return r.ok;
 }
-function allWhatsAppNumbers(workspace) {
+function allWhatsAppNumbers(workspace, includePaused) {
   const it = getIntegrations(workspace);
   const list = [];
   if (it.whatsapp.phoneNumberId && it.whatsapp.token) {
-    list.push({ id: 'principal', label: 'Principal', phoneNumberId: it.whatsapp.phoneNumberId,
-      wabaId: it.whatsapp.wabaId || '', token: it.whatsapp.token });
+    list.push({ id: 'principal', label: it.whatsapp.label || 'Principal', phoneNumberId: it.whatsapp.phoneNumberId,
+      wabaId: it.whatsapp.wabaId || '', token: it.whatsapp.token, displayPhone: it.whatsapp.displayPhone || '',
+      verifiedName: it.whatsapp.verifiedName || '', method: it.whatsapp.method || '', primary: true, paused: false });
   }
   for (const n of it.whatsappNumbers || []) {
-    if (n.phoneNumberId && n.token) list.push(n);
+    if (n.phoneNumberId && n.token && !list.some((x) => x.phoneNumberId === n.phoneNumberId)) list.push(n);
   }
-  return list;
+  const limit = planAccountLimits(workspace).whatsapp;
+  list.forEach((n, i) => { n.paused = i >= limit; });
+  return includePaused ? list : list.filter((n) => !n.paused);
 }
 async function sendWhatsAppText(workspace, toDigits, message) {
   const wa = getIntegrations(workspace).whatsapp;
@@ -2243,9 +2258,22 @@ async function connectWhatsAppEmbedded(workspace, user, input) {
     if (info.ok) { displayPhone = info.data.display_phone_number || ''; verifiedName = info.data.verified_name || ''; }
   } catch { /* dados do número são complementares */ }
   const it = getIntegrations(workspace);
-  it.whatsapp = { ...it.whatsapp, phoneNumberId, wabaId, token,
-    label: verifiedName || displayPhone || 'WhatsApp', displayPhone, verifiedName,
-    method: 'embedded_signup', connectedAt: now() };
+  const existingNumbers = allWhatsAppNumbers(workspace, true);
+  const isNewNumber = !existingNumbers.some((n) => n.phoneNumberId === phoneNumberId);
+  if (isNewNumber && existingNumbers.length >= planAccountLimits(workspace).whatsapp) {
+    const e = new Error(accountLimitMessage('whatsapp', planAccountLimits(workspace).whatsapp));
+    e.status = 422; throw e;
+  }
+  if (!it.whatsapp.phoneNumberId || it.whatsapp.phoneNumberId === phoneNumberId) {
+    it.whatsapp = { ...it.whatsapp, phoneNumberId, wabaId, token,
+      label: verifiedName || displayPhone || 'WhatsApp', displayPhone, verifiedName,
+      method: 'embedded_signup', connectedAt: now() };
+  } else {
+    const extra = (it.whatsappNumbers || []).find((n) => n.phoneNumberId === phoneNumberId);
+    const record = { id: extra ? extra.id : uid('wa'), label: verifiedName || displayPhone || 'WhatsApp',
+      phoneNumberId, wabaId, token, displayPhone, verifiedName, method: 'embedded_signup', connectedAt: now() };
+    if (extra) Object.assign(extra, record); else it.whatsappNumbers.push(record);
+  }
   audit(user, 'whatsapp.embedded_connected',
     `WhatsApp conectado via Embedded Signup em "${workspace.name}"` +
     (displayPhone ? ` (${displayPhone})` : '') +
@@ -2254,10 +2282,22 @@ async function connectWhatsAppEmbedded(workspace, user, input) {
   console.log(`[whatsapp] embedded signup workspace=${workspace.slug}: conectado, assinatura=${subscriptionOk ? 'ok' : 'pendente'}`);
   return { subscriptionOk, subscriptionDetail: subscriptionOk ? '' : 'Número conectado, mas a assinatura de webhooks ficou pendente. Reconecte ou fale com a Techne se as mensagens não chegarem.' };
 }
-function disconnectWhatsApp(workspace, user) {
+function disconnectWhatsApp(workspace, user, numberId) {
   const it = getIntegrations(workspace);
-  it.whatsapp = { phoneNumberId: '', token: '', wabaId: '', label: '', displayPhone: '',
-    verifiedName: '', method: '', connectedAt: null };
+  if (numberId && numberId !== 'principal') {
+    it.whatsappNumbers = (it.whatsappNumbers || []).filter((n) => n.id !== numberId && n.phoneNumberId !== numberId);
+  } else {
+    const next = (it.whatsappNumbers || []).find((n) => n.phoneNumberId && n.token);
+    if (next) {
+      it.whatsapp = { phoneNumberId: next.phoneNumberId, token: next.token, wabaId: next.wabaId || '',
+        label: next.label || '', displayPhone: next.displayPhone || '', verifiedName: next.verifiedName || '',
+        method: next.method || 'manual', connectedAt: next.connectedAt || now() };
+      it.whatsappNumbers = it.whatsappNumbers.filter((n) => n !== next);
+    } else {
+      it.whatsapp = { phoneNumberId: '', token: '', wabaId: '', label: '', displayPhone: '',
+        verifiedName: '', method: '', connectedAt: null };
+    }
+  }
   audit(user, 'whatsapp.disconnected', `WhatsApp desconectado em "${workspace.name}" (credenciais locais removidas).`, workspace.id);
   saveDb();
 }
@@ -2301,6 +2341,8 @@ async function subscribeInstagramWebhooks(workspace) {
   try {
     const pages = await graphFetch('/me/accounts?fields=id,name,access_token,instagram_business_account{id,username}', { token: ig.accessToken });
     const list = (pages.data && pages.data.data) || [];
+    addFacebookPages(workspace, list.map((pg) => ({ id: pg.id, name: pg.name, accessToken: pg.access_token,
+      instagramAccountId: pg.instagram_business_account && pg.instagram_business_account.id })));
     console.log(`[instagram] paginas vinculadas encontradas: ${list.length} (HTTP ${pages.status})`);
     for (const page of list) {
       const linkedId = page.instagram_business_account && String(page.instagram_business_account.id);
@@ -2321,8 +2363,8 @@ async function subscribeInstagramWebhooks(workspace) {
  * Envia mensagem usando o token DO WORKSPACE dono da conversa, pelo
  * host do login unificado. Sem token, registra em modo simulação.
  */
-async function sendInstagramMessage(workspace, recipient, { text, buttons }) {
-  const ig = normalizeInstagram(workspace.instagram);
+async function sendInstagramMessage(workspace, recipient, { text, buttons, accountId }) {
+  const ig = instagramAccountFor(workspace, accountId) || normalizeInstagram(workspace.instagram);
   const token = ig.accessToken;
   if (!token || !ig.accountId) {
     console.log(`[instagram:simulado] workspace=${workspace.slug} ->`, text,
@@ -2352,8 +2394,8 @@ async function sendInstagramMessage(workspace, recipient, { text, buttons }) {
 
 function workspaceByInstagramAccount(accountId) {
   if (!accountId) return null;
-  return db.workspaces.find(
-    (w) => w.active && w.instagram && String(w.instagram.accountId) === String(accountId)) || null;
+  return db.workspaces.find((w) => w.active && instagramAccountsOf(w)
+    .some((a) => String(a.accountId) === String(accountId) && !a.paused)) || null;
 }
 
 function readRawBody(req) {
@@ -2417,7 +2459,7 @@ async function handleWebhook(req, res, url) {
         });
         console.log(`[webhook] direct processado workspace=${workspace.slug} respostas=${replies.length}`);
         for (const reply of replies) {
-          const sent = await sendInstagramMessage(workspace, { id: senderId }, reply);
+          const sent = await sendInstagramMessage(workspace, { id: senderId }, { ...reply, accountId });
           console.log(`[webhook] envio direct workspace=${workspace.slug}: ${sent && sent.message_id ? 'ok' : JSON.stringify(sent).slice(0, 160)}`);
         }
       }
@@ -2429,14 +2471,14 @@ async function handleWebhook(req, res, url) {
         const value = change.value || {};
         const from = value.from || {};
         if (!value.text || !from.id) continue;
-        if (String(from.id) === String(workspace.instagram.accountId)) continue; // próprio comentário
+        if (String(from.id) === String(entry.id)) continue; // próprio comentário
         const { replies } = await handleUserMessage(workspace, {
           userId: 'ig:' + from.id, username: from.username || '',
           channel: 'instagram', triggerType: 'comment', text: value.text,
         });
         for (let i = 0; i < replies.length; i++) {
           const recipient = i === 0 && value.id ? { comment_id: value.id } : { id: from.id };
-          await sendInstagramMessage(workspace, recipient, replies[i]);
+          await sendInstagramMessage(workspace, recipient, { ...replies[i], accountId: entry.id });
         }
       }
     }
@@ -2914,6 +2956,8 @@ function sanitizeSchedule(input, workspaceId, existing) {
       mediaCleanedAt: existing ? (existing.mediaCleanedAt || null) : null,
       mediaBytesFreed: existing ? (existing.mediaBytesFreed || 0) : 0,
       caption: String(input.caption || '').slice(0, 2200),
+      instagramAccountId: String(input.instagramAccountId || (existing ? existing.instagramAccountId : '') || '').slice(0, 64),
+      facebookPageId: String(input.facebookPageId || (existing ? existing.facebookPageId : '') || '').slice(0, 64),
       crossPostFacebook: input.crossPostFacebook !== false,
       scheduledAt: when.toISOString(),
       status: 'agendado',
@@ -2956,13 +3000,25 @@ function publishErrorMessage(data, status) {
 
 /* Publicação cruzada na Página do Facebook vinculada ao Instagram. */
 async function publishToFacebookPage(workspace, schedule) {
-  const ig = normalizeInstagram(workspace.instagram);
+  const ig = instagramAccountFor(workspace, schedule.instagramAccountId) || normalizeInstagram(workspace.instagram);
+  const chosenPage = facebookPagesOf(workspace).find((pg) => !pg.paused &&
+    ((schedule.facebookPageId && String(pg.id) === String(schedule.facebookPageId)) ||
+     (!schedule.facebookPageId && pg.primary)));
+  if (chosenPage && chosenPage.accessToken) {
+    const page = { id: chosenPage.id, name: chosenPage.name, access_token: chosenPage.accessToken };
+    return publishToChosenFacebookPage(workspace, schedule, page);
+  }
   const pages = await graphFetch('/me/accounts?fields=id,name,access_token,instagram_business_account{id,username}', { token: ig.accessToken });
   const list = (pages.data && pages.data.data) || [];
   const page = list.find((pg) => pg.instagram_business_account &&
     String(pg.instagram_business_account.id) === String(ig.accountId)) || list[0];
   if (!page) return { ok: false, error: 'Nenhuma Página do Facebook vinculada encontrada.' };
-  const token = page.access_token || ig.accessToken;
+  addFacebookPages(workspace, [{ id: page.id, name: page.name, accessToken: page.access_token,
+    instagramAccountId: page.instagram_business_account && page.instagram_business_account.id }]);
+  return publishToChosenFacebookPage(workspace, schedule, page, ig.accessToken);
+}
+async function publishToChosenFacebookPage(workspace, schedule, page, fallbackToken) {
+  const token = page.access_token || fallbackToken;
   if (schedule.type === 'reel') {
     const start = await graphFetch(`/${encodeURIComponent(page.id)}/video_reels`, {
       method: 'POST', token, form: { upload_phase: 'start' } });
@@ -3026,10 +3082,13 @@ async function publishSchedule(schedule, actor) {
     return schedule;
   };
   if (!workspace || !workspace.active) return fail('Espaço do cliente desativado ou não encontrado.');
-  const ig = normalizeInstagram(workspace.instagram);
-  if (ig.status !== 'connected' || !ig.accountId || !ig.accessToken) {
-    return fail('Instagram não conectado neste espaço. Conecte a conta antes de publicar.');
+  const ig = instagramAccountFor(workspace, schedule.instagramAccountId);
+  if (!ig || ig.status !== 'connected' || !ig.accountId || !ig.accessToken) {
+    return fail(schedule.instagramAccountId
+      ? 'A conta de Instagram escolhida não está conectada ou está pausada pelo limite do plano. Reconecte ou escolha outra conta.'
+      : 'Instagram não conectado neste espaço. Conecte a conta antes de publicar.');
   }
+  schedule.instagramAccountId = String(ig.accountId);
   schedule.status = 'publicando';
   schedule.error = '';
   schedule.updatedAt = now();
@@ -3139,7 +3198,7 @@ function metricNumber(v) {
   return Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
 }
 async function fetchScheduleMetrics(workspace, schedule) {
-  const ig = normalizeInstagram(workspace.instagram);
+  const ig = instagramAccountFor(workspace, schedule.instagramAccountId) || normalizeInstagram(workspace.instagram);
   if (!schedule.mediaId) return { ok: false, error: 'Publicação sem ID de mídia.' };
   if (!ig.accessToken) return { ok: false, error: 'Instagram não conectado neste espaço.' };
   const metrics = { ...emptyMetrics(), ...(schedule.metrics || {}) };
@@ -3611,6 +3670,7 @@ const DEFAULT_PLAN_CATALOG = [
   { id: 'essencial', name: 'Essencial', value: 149, featured: false,
     description: 'Automação completa para atender e vender, com a sua própria chave de IA.',
     aiIncluded: false, aiPosts: false, monthlyTokens: 0, monthlyImages: 0,
+    maxInstagramAccounts: 1, maxWhatsappAccounts: 1, maxFacebookPages: 1,
     features: ['Instagram e WhatsApp oficiais (API da Meta)',
       'Contatos ilimitados, sem custo por contato',
       'Fluxos automáticos com editor visual arrasta e solta',
@@ -3621,6 +3681,7 @@ const DEFAULT_PLAN_CATALOG = [
   { id: 'ia', name: 'IA', value: 249, featured: true,
     description: 'Tudo do Essencial com a IA já integrada, sem configurar chave.',
     aiIncluded: true, aiPosts: true, monthlyTokens: 1000000, monthlyImages: 30,
+    maxInstagramAccounts: 1, maxWhatsappAccounts: 1, maxFacebookPages: 1,
     features: ['Tudo do plano Essencial',
       'Contatos ilimitados, sem custo por contato',
       'Agente de IA integrada (sem configurar chave)',
@@ -3628,10 +3689,12 @@ const DEFAULT_PLAN_CATALOG = [
       '30 imagens de criativos com IA por mês',
       'Criação de posts e legendas com IA',
       'Acabou o limite? Use sua chave ou faça upgrade'] },
-  { id: 'pro', name: 'Pro', value: 399, featured: false,
-    description: 'Para quem vende muito: limites maiores de IA e suporte prioritário.',
+  { id: 'pro', name: 'Pro', value: 499, featured: false,
+    description: 'Para quem vende muito: até 3 contas de cada canal, limites maiores de IA e suporte prioritário.',
     aiIncluded: true, aiPosts: true, monthlyTokens: 3000000, monthlyImages: 100,
+    maxInstagramAccounts: 3, maxWhatsappAccounts: 3, maxFacebookPages: 3,
     features: ['Tudo do plano IA',
+      'Até 3 contas de Instagram, WhatsApp e Facebook no mesmo espaço',
       'Contatos ilimitados, sem custo por contato',
       '3.000.000 de tokens de IA por mês inclusos',
       '100 imagens de criativos com IA por mês',
@@ -3653,6 +3716,9 @@ function sanitizePlan(p, i) {
     aiPosts: Boolean(p.aiPosts),
     monthlyTokens: Math.max(0, Math.floor(Number(p.monthlyTokens) || 0)),
     monthlyImages: Math.max(0, Math.floor(Number(p.monthlyImages) || 0)),
+    maxInstagramAccounts: Math.min(10, Math.max(1, Math.floor(Number(p.maxInstagramAccounts) || Number(base.maxInstagramAccounts) || 1))),
+    maxWhatsappAccounts: Math.min(10, Math.max(1, Math.floor(Number(p.maxWhatsappAccounts) || Number(base.maxWhatsappAccounts) || 1))),
+    maxFacebookPages: Math.min(10, Math.max(1, Math.floor(Number(p.maxFacebookPages) || Number(base.maxFacebookPages) || 1))),
     features,
   };
 }
@@ -3661,7 +3727,106 @@ function planCatalog() {
   if (!Array.isArray(b.planCatalog) || !b.planCatalog.length) {
     b.planCatalog = DEFAULT_PLAN_CATALOG.map((p, i) => sanitizePlan(p, i));
   }
-  return b.planCatalog.map((p, i) => sanitizePlan(p, i));
+  const catalog = b.planCatalog.map((p, i) => sanitizePlan(p, i));
+  for (const plan of catalog) {
+    if (plan.id === 'pro') {
+      if (Number(plan.value) === 399) plan.value = 499;
+      const feat = 'Até 3 contas de Instagram, WhatsApp e Facebook no mesmo espaço';
+      if (!plan.features.some((f) => /3 contas/i.test(f))) plan.features.splice(1, 0, feat);
+      if (!/3 contas/i.test(plan.description)) plan.description = 'Para quem vende muito: até 3 contas de cada canal, limites maiores de IA e suporte prioritário.';
+    }
+  }
+  b.planCatalog = catalog;
+  return catalog;
+}
+function planAccountLimits(workspace) {
+  const plan = workspace && workspace.id !== TECHNE_WORKSPACE_ID ? workspacePlan(workspace) : null;
+  if (!plan) return { instagram: 3, whatsapp: 3, facebook: 3, plan: null };
+  return { instagram: plan.maxInstagramAccounts || 1, whatsapp: plan.maxWhatsappAccounts || 1,
+    facebook: plan.maxFacebookPages || 1, plan };
+}
+function accountLimitMessage(channel, limit) {
+  const names = { instagram: 'conta(s) de Instagram', whatsapp: 'conta(s) de WhatsApp', facebook: 'Página(s) do Facebook' };
+  return 'Seu plano permite até ' + limit + ' ' + (names[channel] || 'conta(s)') +
+    ' conectada(s). Para conectar mais, faça upgrade para o plano Pro (até 3 de cada canal) em Minha assinatura.';
+}
+function ensureMultiAccounts(workspace) {
+  if (!workspace || typeof workspace !== 'object') return workspace;
+  if (!Array.isArray(workspace.instagramAccounts)) workspace.instagramAccounts = [];
+  const legacy = normalizeInstagram(workspace.instagram);
+  if (legacy.accountId && !workspace.instagramAccounts.some((a) => String(a.accountId) === String(legacy.accountId))) {
+    workspace.instagramAccounts.unshift({ ...legacy, primary: true });
+  }
+  const seen = new Set();
+  workspace.instagramAccounts = workspace.instagramAccounts.filter((a) => {
+    if (!a || !a.accountId || seen.has(String(a.accountId))) return false;
+    seen.add(String(a.accountId)); return true;
+  }).map((a) => ({ ...normalizeInstagram(a), primary: Boolean(a.primary), paused: Boolean(a.paused) }));
+  if (workspace.instagramAccounts.length && !workspace.instagramAccounts.some((a) => a.primary)) {
+    workspace.instagramAccounts[0].primary = true;
+  }
+  const limits = planAccountLimits(workspace);
+  const orderedIg = [...workspace.instagramAccounts].sort((a, b) => Number(b.primary) - Number(a.primary));
+  orderedIg.forEach((a, i) => { a.paused = i >= limits.instagram; });
+  const primaryIg = workspace.instagramAccounts.find((a) => a.primary) || workspace.instagramAccounts[0];
+  workspace.instagram = primaryIg ? { ...primaryIg } : legacy;
+  if (!Array.isArray(workspace.facebookPages)) workspace.facebookPages = [];
+  const seenPages = new Set();
+  workspace.facebookPages = workspace.facebookPages.filter((pg) => {
+    if (!pg || !pg.id || seenPages.has(String(pg.id))) return false;
+    seenPages.add(String(pg.id)); return true;
+  }).map((pg) => ({ id: String(pg.id), name: String(pg.name || '').slice(0, 120),
+    accessToken: pg.accessToken || '', instagramAccountId: String(pg.instagramAccountId || ''),
+    primary: Boolean(pg.primary), paused: Boolean(pg.paused), connectedAt: pg.connectedAt || null }));
+  if (workspace.facebookPages.length && !workspace.facebookPages.some((pg) => pg.primary)) {
+    workspace.facebookPages[0].primary = true;
+  }
+  [...workspace.facebookPages].sort((a, b) => Number(b.primary) - Number(a.primary))
+    .forEach((pg, i) => { pg.paused = i >= limits.facebook; });
+  return workspace;
+}
+function instagramAccountsOf(workspace) { ensureMultiAccounts(workspace); return workspace.instagramAccounts; }
+function facebookPagesOf(workspace) { ensureMultiAccounts(workspace); return workspace.facebookPages; }
+function instagramAccountFor(workspace, accountId) {
+  const list = instagramAccountsOf(workspace);
+  if (accountId) return list.find((a) => String(a.accountId) === String(accountId) && !a.paused) || null;
+  return list.find((a) => a.primary && !a.paused) || list.find((a) => !a.paused) || null;
+}
+function syncPrimaryInstagram(workspace) {
+  const primary = instagramAccountsOf(workspace).find((a) => a.primary) || workspace.instagramAccounts[0];
+  workspace.instagram = primary ? { ...primary } : emptyInstagram();
+  return workspace.instagram;
+}
+function addInstagramAccount(workspace, account, makePrimary) {
+  ensureMultiAccounts(workspace);
+  const existing = workspace.instagramAccounts.find((a) => String(a.accountId) === String(account.accountId));
+  if (!existing && workspace.instagramAccounts.length >= planAccountLimits(workspace).instagram) {
+    const e = new Error(accountLimitMessage('instagram', planAccountLimits(workspace).instagram));
+    e.status = 422; throw e;
+  }
+  const normalized = { ...normalizeInstagram(account), primary: Boolean(makePrimary || !workspace.instagramAccounts.length) };
+  if (existing) Object.assign(existing, normalized, { primary: existing.primary || normalized.primary });
+  else workspace.instagramAccounts.push(normalized);
+  if (normalized.primary) workspace.instagramAccounts.forEach((a) => { a.primary = String(a.accountId) === String(account.accountId); });
+  ensureMultiAccounts(workspace);
+  return workspace.instagramAccounts.find((a) => String(a.accountId) === String(account.accountId));
+}
+function addFacebookPages(workspace, pages) {
+  ensureMultiAccounts(workspace);
+  const limit = planAccountLimits(workspace).facebook;
+  for (const pg of pages || []) {
+    if (!pg || !pg.id) continue;
+    const existing = workspace.facebookPages.find((x) => String(x.id) === String(pg.id));
+    if (existing) { Object.assign(existing, { name: pg.name || existing.name,
+      accessToken: pg.accessToken || existing.accessToken,
+      instagramAccountId: String(pg.instagramAccountId || existing.instagramAccountId || '') }); continue; }
+    if (workspace.facebookPages.length >= limit) break;
+    workspace.facebookPages.push({ id: String(pg.id), name: String(pg.name || '').slice(0, 120),
+      accessToken: pg.accessToken || '', instagramAccountId: String(pg.instagramAccountId || ''),
+      primary: !workspace.facebookPages.length, paused: false, connectedAt: now() });
+  }
+  ensureMultiAccounts(workspace);
+  return workspace.facebookPages;
 }
 function workspaceSubscription(workspace) {
   return (db.subscriptions || []).find((x) => x.workspaceId === workspace.id) || null;
@@ -4436,11 +4601,15 @@ async function handleMessengerWebhook(payload) {
         const text = event.message && event.message.text;
         const senderId = event.sender && event.sender.id;
         if (!text || !senderId || (event.message && event.message.is_echo)) continue;
+        const pageId = entry.id || (event.recipient && event.recipient.id);
         const ws = db.workspaces.find((w) => {
           const ai = getIntegrations(w).ai;
-          return ai.enabled && ai.channels && ai.channels.messenger &&
-            w.instagram && w.instagram.accessToken;
+          if (!ai.enabled || !(ai.channels && ai.channels.messenger)) return false;
+          const pages = facebookPagesOf(w).filter((pg) => !pg.paused);
+          return pageId ? pages.some((pg) => String(pg.id) === String(pageId))
+            : Boolean(w.instagram && w.instagram.accessToken);
         });
+        const messengerPage = ws ? facebookPagesOf(ws).find((pg) => String(pg.id) === String(pageId) && !pg.paused) : null;
         if (!ws) continue;
         const conv = getOrCreateConversation(ws.id, { userId: senderId, username: '', channel: 'messenger' });
         pushMessage(conv, 'user', text);
@@ -4464,7 +4633,7 @@ async function handleMessengerWebhook(payload) {
         const res = await fetch(`https://graph.facebook.com/${GRAPH_API_VERSION}/me/messages`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json',
-            Authorization: 'Bearer ' + ws.instagram.accessToken },
+            Authorization: 'Bearer ' + ((messengerPage && messengerPage.accessToken) || ws.instagram.accessToken) },
           body: JSON.stringify({ recipient: { id: senderId }, message: { text: reply.slice(0, 1000) } }),
           signal: AbortSignal.timeout(15000),
         });
@@ -6932,9 +7101,13 @@ async function handleApi(req, res, url) {
       if (!accountId || !accessToken) {
         return sendJson(res, 400, { ok: false, error: 'Informe o ID da conta do Instagram e o token de acesso.' });
       }
-      const conflict = db.workspaces.find(
-        (w) => w.id !== workspace.id && w.instagram && String(w.instagram.accountId) === accountId);
+      const conflict = db.workspaces.find((w) => w.id !== workspace.id &&
+        instagramAccountsOf(w).some((a) => String(a.accountId) === accountId));
       if (conflict) return sendJson(res, 409, { ok: false, error: 'Essa conta do Instagram já está conectada a outro cliente.' });
+      if (!instagramAccountsOf(workspace).some((a) => String(a.accountId) === accountId) &&
+          workspace.instagramAccounts.length >= planAccountLimits(workspace).instagram) {
+        return sendJson(res, 422, { ok: false, error: accountLimitMessage('instagram', planAccountLimits(workspace).instagram) });
+      }
       // Valida o token na Meta antes de guardar: token malformado ou de outro
       // tipo (ex.: token de verificação do webhook) é recusado aqui, com
       // mensagem clara, em vez de quebrar depois na assinatura do webhook.
@@ -6948,10 +7121,8 @@ async function handleApi(req, res, url) {
       } catch (err) {
         return sendJson(res, 502, { ok: false, error: 'Não consegui validar o token na Meta agora. Tente de novo em instantes.' });
       }
-      workspace.instagram = {
-        ...emptyInstagram(), status: 'connected', accountId, username, accessToken,
-        method: 'manual', connectedAt: now(),
-      };
+      addInstagramAccount(workspace, { ...emptyInstagram(), status: 'connected', accountId, username,
+        accessToken, method: 'manual', connectedAt: now() }, !workspace.instagramAccounts.length);
       await subscribeInstagramWebhooks(workspace);
       audit(user, 'instagram.connected_manual',
         `Instagram @${username || accountId} conectado manualmente em "${workspace.name}".`, workspace.id);
@@ -6976,23 +7147,55 @@ async function handleApi(req, res, url) {
       const ig = normalizeInstagram(workspace.instagram);
       const chosen = (ig.availableAccounts || []).find((a) => String(a.id) === accountId);
       if (!chosen) return sendJson(res, 404, { ok: false, error: 'Conta não está entre as disponíveis neste espaço.' });
-      const conflict = db.workspaces.find(
-        (w) => w.id !== workspace.id && w.instagram && String(w.instagram.accountId) === accountId);
+      const conflict = db.workspaces.find((w) => w.id !== workspace.id &&
+        instagramAccountsOf(w).some((a) => String(a.accountId) === accountId));
       if (conflict) return sendJson(res, 409, { ok: false, error: 'Essa conta do Instagram já está conectada a outro cliente.' });
-      const previous = ig.accountId ? { id: ig.accountId, username: ig.username || '' } : null;
-      ig.availableAccounts = ig.availableAccounts.filter((a) => String(a.id) !== accountId);
-      if (previous) ig.availableAccounts.push(previous);
-      ig.accountId = String(chosen.id);
-      ig.username = chosen.username || '';
-      ig.status = 'connected';
-      workspace.instagram = ig;
+      try {
+        addInstagramAccount(workspace, { ...ig, status: 'connected', accountId: String(chosen.id),
+          username: chosen.username || '', connectedAt: now() }, true);
+      } catch (err) { return sendJson(res, err.status || 422, { ok: false, error: err.message }); }
+      workspace.instagram.availableAccounts = (ig.availableAccounts || [])
+        .filter((a) => String(a.id) !== accountId);
       await subscribeInstagramWebhooks(workspace);
       audit(user, 'instagram.account_selected',
         `Conta @${ig.username || ig.accountId} selecionada em "${workspace.name}".`, workspace.id);
       saveDb();
       return sendJson(res, 200, { ok: true, workspace: publicWorkspace(workspace) });
     }
+    if (req.method === 'POST' && parts[2] === 'primary') {
+      const body = await readBody(req);
+      const account = instagramAccountsOf(workspace).find((a) => String(a.accountId) === String(body.accountId || ''));
+      if (!account) return sendJson(res, 404, { ok: false, error: 'Conta não encontrada neste espaço.' });
+      workspace.instagramAccounts.forEach((a) => { a.primary = a === account; });
+      ensureMultiAccounts(workspace); saveDb();
+      return sendJson(res, 200, { ok: true, workspace: publicWorkspace(workspace) });
+    }
+    if (req.method === 'POST' && parts[2] === 'facebook-primary') {
+      const body = await readBody(req);
+      const page = facebookPagesOf(workspace).find((pg) => String(pg.id) === String(body.pageId || ''));
+      if (!page) return sendJson(res, 404, { ok: false, error: 'Página não encontrada neste espaço.' });
+      workspace.facebookPages.forEach((pg) => { pg.primary = pg === page; });
+      ensureMultiAccounts(workspace); saveDb();
+      return sendJson(res, 200, { ok: true, workspace: publicWorkspace(workspace) });
+    }
+    if (req.method === 'DELETE' && parts[2] === 'facebook' && parts[3]) {
+      workspace.facebookPages = facebookPagesOf(workspace).filter((pg) => String(pg.id) !== String(parts[3]));
+      ensureMultiAccounts(workspace); saveDb();
+      return sendJson(res, 200, { ok: true, workspace: publicWorkspace(workspace) });
+    }
+    if (req.method === 'DELETE' && parts[2]) {
+      workspace.instagramAccounts = instagramAccountsOf(workspace)
+        .filter((a) => String(a.accountId) !== String(parts[2]));
+      if (workspace.instagramAccounts.length && !workspace.instagramAccounts.some((a) => a.primary)) {
+        workspace.instagramAccounts[0].primary = true;
+      }
+      ensureMultiAccounts(workspace);
+      audit(user, 'instagram.disconnected', `Conta de Instagram desconectada de "${workspace.name}".`, workspace.id);
+      saveDb();
+      return sendJson(res, 200, { ok: true, workspace: publicWorkspace(workspace) });
+    }
     if (req.method === 'DELETE' && !parts[2]) {
+      workspace.instagramAccounts = [];
       workspace.instagram = emptyInstagram();
       audit(user, 'instagram.disconnected', `Instagram desconectado de "${workspace.name}".`, workspace.id);
       saveDb();
@@ -7020,11 +7223,20 @@ async function handleApi(req, res, url) {
         schedules: list,
         instagramConnected: ig.status === 'connected' && Boolean(ig.accountId),
         instagramUsername: ig.username || '', instagramProfilePictureUrl: ig.profilePictureUrl || '',
+        instagramAccounts: publicWorkspace(workspace).instagramAccounts,
+        facebookPages: publicWorkspace(workspace).facebookPages,
+        accountLimits: planAccountLimits(workspace),
       });
     }
     if (req.method === 'POST' && !parts[2]) {
       const { schedule, error } = sanitizeSchedule(await readBody(req), workspace.id);
       if (error) return sendJson(res, 400, { ok: false, error });
+      if (schedule.instagramAccountId && !instagramAccountFor(workspace, schedule.instagramAccountId)) {
+        return sendJson(res, 422, { ok: false, error: 'A conta de Instagram escolhida não está conectada ou está pausada pelo limite do plano.' });
+      }
+      if (schedule.facebookPageId && !facebookPagesOf(workspace).some((pg) => String(pg.id) === schedule.facebookPageId && !pg.paused)) {
+        return sendJson(res, 422, { ok: false, error: 'A Página do Facebook escolhida não está conectada ou está pausada pelo limite do plano.' });
+      }
       db.schedules.unshift(schedule);
       audit(user, 'schedule.created',
         `Agendamento (${schedule.type}) criado em "${workspace.name}" para ${schedule.scheduledAt}.`, workspace.id);
@@ -7127,7 +7339,8 @@ async function handleApi(req, res, url) {
       if (!isAdminUser && clientRoleOf(user) !== 'owner') {
         return sendJson(res, 403, { ok: false, error: 'Só o dono da conta desconecta o WhatsApp.' });
       }
-      disconnectWhatsApp(workspace, user);
+      const body = await readBody(req).catch(() => ({}));
+      disconnectWhatsApp(workspace, user, body.numberId || body.phoneNumberId || '');
       return sendJson(res, 200, { ok: true, integrations: publicIntegrations(workspace) });
     }
     if (req.method === 'POST' && parts[2] === 'email' && parts[3] === 'test') {
@@ -7177,14 +7390,20 @@ async function handleApi(req, res, url) {
       }
       if (Array.isArray(body.whatsappNumbers)) {
         const previous = it.whatsappNumbers || [];
+        const principalCount = (body.whatsapp && body.whatsapp.phoneNumberId) || it.whatsapp.phoneNumberId ? 1 : 0;
+        const wanted = body.whatsappNumbers.filter((n) => n && n.phoneNumberId).length;
+        if (principalCount + wanted > planAccountLimits(workspace).whatsapp) {
+          return sendJson(res, 422, { ok: false, error: accountLimitMessage('whatsapp', planAccountLimits(workspace).whatsapp) });
+        }
         it.whatsappNumbers = body.whatsappNumbers.slice(0, 10).map((n, i) => {
           const old = previous.find((p) => p.id === n.id) || {};
           return { id: String(n.id || ('wa-' + (i + 1))).slice(0, 40),
             label: String(n.label || '').trim().slice(0, 60),
             phoneNumberId: String(n.phoneNumberId || '').trim().slice(0, 64),
             wabaId: String(n.wabaId || '').trim().slice(0, 64),
-            token: String(n.token || '').trim() || old.token || '' };
+            token: String(n.token || '').trim() || old.token || '', displayPhone: old.displayPhone || '', verifiedName: old.verifiedName || '', method: old.method || 'manual', connectedAt: old.connectedAt || null };
         }).filter((n) => n.phoneNumberId);
+        changed.push('whatsapp');
       }
       if (body.crmProviders && typeof body.crmProviders === 'object') {
         const cp = body.crmProviders;
@@ -7449,15 +7668,21 @@ async function handleInstagramCallback(req, res, url) {
     const result = await exchangeInstagramCode(code);
     if (!result.accounts.length) return fail('conta-nao-identificada');
     const [first, ...rest] = result.accounts;
-    const conflict = db.workspaces.find(
-      (w) => w.id !== workspace.id && w.instagram && String(w.instagram.accountId) === String(first.id));
+    const conflict = db.workspaces.find((w) => w.id !== workspace.id &&
+      instagramAccountsOf(w).some((a) => String(a.accountId) === String(first.id)));
     if (conflict) return fail('conta-ja-conectada-a-outro-cliente');
-    workspace.instagram = {
-      ...emptyInstagram(), status: 'connected',
-      accountId: String(first.id), username: first.username || '',
-      accessToken: result.accessToken, method: 'oauth', connectedAt: now(),
-      availableAccounts: rest.map((a) => ({ id: String(a.id), username: a.username || '' })),
-    };
+    const hadAccounts = instagramAccountsOf(workspace).length > 0;
+    let added = 0;
+    for (const acc of result.accounts) {
+      try {
+        addInstagramAccount(workspace, { ...emptyInstagram(), status: 'connected',
+          accountId: String(acc.id), username: acc.username || '',
+          accessToken: result.accessToken, method: 'oauth', connectedAt: now() }, !hadAccounts && added === 0);
+        added++;
+      } catch (err) { if (!added) return fail('limite-de-contas-do-plano'); break; }
+    }
+    workspace.instagram.availableAccounts = rest.slice(Math.max(0, added - 1))
+      .map((a) => ({ id: String(a.id), username: a.username || '' }));
     await subscribeInstagramWebhooks(workspace);
     audit(user, 'instagram.connected_oauth',
       `Instagram @${first.username || first.id} conectado via login unificado em "${workspace.name}"` +
@@ -7672,7 +7897,7 @@ const PAGE = `<!doctype html>
 <meta name="twitter:description" content="Conheça a Techne Automações: seu Instagram e WhatsApp atendendo e vendendo sozinhos, com agente de IA, Pix no chat, agendamento de posts e leads organizados. Automação oficial via API da Meta, em português e em real.">
 <meta name="twitter:image" content="https://automacoes.technedigital.com.br/og-image.png">
 <meta name="twitter:image:alt" content="Techne Automações — automação de Instagram e WhatsApp com IA">
-<script type="application/ld+json">{"@context": "https://schema.org", "@graph": [{"@type": "Organization", "@id": "https://automacoes.technedigital.com.br/#org", "name": "Techne Digital", "url": "https://automacoes.technedigital.com.br/", "logo": "https://automacoes.technedigital.com.br/favicon-512.png", "slogan": "Seja Notado. Seja Lembrado."}, {"@type": "WebSite", "@id": "https://automacoes.technedigital.com.br/#site", "url": "https://automacoes.technedigital.com.br/", "name": "Techne Automações", "inLanguage": "pt-BR", "publisher": {"@id": "https://automacoes.technedigital.com.br/#org"}}, {"@type": "SoftwareApplication", "name": "Techne Automações", "applicationCategory": "BusinessApplication", "operatingSystem": "Web", "url": "https://automacoes.technedigital.com.br/", "inLanguage": "pt-BR", "description": "Automação de Instagram e WhatsApp para empresas: agente de IA que atende no direct e no WhatsApp, vendas com Pix no chat, agendamento de posts e Reels e leads organizados. Alternativa brasileira ao ManyChat, em português e em real, com contatos ilimitados e planos a partir de R$ 149/mês.", "featureList": ["Automação de Instagram (direct e comentários)", "WhatsApp oficial via API da Meta", "Agente de IA com base de conhecimento", "Vendas com Pix no chat", "Agendamento de posts e Reels", "Leads em Kanban e caixa de entrada unificada", "Editor visual de fluxos", "Integrações com CRM e Google Sheets"], "offers": [{"@type": "Offer", "name": "Essencial", "price": "149", "priceCurrency": "BRL", "url": "https://automacoes.technedigital.com.br/cadastro?plano=essencial", "availability": "https://schema.org/InStock", "description": "Automação completa com contatos ilimitados, sem custo por contato; IA com a chave do próprio cliente."}, {"@type": "Offer", "name": "IA", "price": "249", "priceCurrency": "BRL", "url": "https://automacoes.technedigital.com.br/cadastro?plano=ia", "availability": "https://schema.org/InStock", "description": "Tudo do Essencial com IA integrada: 1.000.000 de tokens e 30 imagens de IA por mês, contatos ilimitados."}, {"@type": "Offer", "name": "Pro", "price": "399", "priceCurrency": "BRL", "url": "https://automacoes.technedigital.com.br/cadastro?plano=pro", "availability": "https://schema.org/InStock", "description": "Limites maiores de IA integrada (3.000.000 de tokens e 100 imagens por mês), suporte prioritário e contatos ilimitados."}], "provider": {"@id": "https://automacoes.technedigital.com.br/#org"}}, {"@type": "FAQPage", "mainEntity": [{"@type": "Question", "name": "Isso pode bloquear minha conta do Instagram?", "acceptedAnswer": {"@type": "Answer", "text": "Não. A Techne Automações usa a API oficial da Meta, a mesma via das ferramentas aprovadas. Nada de robô paralelo ou senha compartilhada com terceiros."}}, {"@type": "Question", "name": "Preciso saber programar?", "acceptedAnswer": {"@type": "Answer", "text": "Não. Você monta o fluxo clicando: palavra-chave, mensagem, botões e coleta de dados."}}, {"@type": "Question", "name": "Quanto custa a Techne Automações?", "acceptedAnswer": {"@type": "Answer", "text": "São três planos por empresa, sem fidelidade: Essencial R$ 149/mês (IA com a sua chave), IA R$ 249/mês (IA integrada com 1.000.000 de tokens e 30 imagens por mês) e Pro R$ 399/mês (limites maiores e suporte prioritário). Todos com contatos ilimitados, sem custo por contato. Pagamento por cartão de crédito, Pix ou boleto."}}, {"@type": "Question", "name": "Posso cancelar quando quiser?", "acceptedAnswer": {"@type": "Answer", "text": "Pode. A assinatura é mensal, sem fidelidade, e o cancelamento é feito dentro da plataforma."}}, {"@type": "Question", "name": "Funciona para o meu tipo de negócio?", "acceptedAnswer": {"@type": "Answer", "text": "Loja, clínica, prestador de serviço, infoproduto e restaurante: se o cliente chama no direct, comenta nos posts ou chama no WhatsApp, a automação trabalha por você."}}, {"@type": "Question", "name": "E se eu atendo vários clientes?", "acceptedAnswer": {"@type": "Answer", "text": "Cada cliente tem o espaço dele, isolado: campanhas, leads e agendamentos separados, sem mistura de dados."}}]}]}</script>
+<script type="application/ld+json">{"@context": "https://schema.org", "@graph": [{"@type": "Organization", "@id": "https://automacoes.technedigital.com.br/#org", "name": "Techne Digital", "url": "https://automacoes.technedigital.com.br/", "logo": "https://automacoes.technedigital.com.br/favicon-512.png", "slogan": "Seja Notado. Seja Lembrado."}, {"@type": "WebSite", "@id": "https://automacoes.technedigital.com.br/#site", "url": "https://automacoes.technedigital.com.br/", "name": "Techne Automações", "inLanguage": "pt-BR", "publisher": {"@id": "https://automacoes.technedigital.com.br/#org"}}, {"@type": "SoftwareApplication", "name": "Techne Automações", "applicationCategory": "BusinessApplication", "operatingSystem": "Web", "url": "https://automacoes.technedigital.com.br/", "inLanguage": "pt-BR", "description": "Automação de Instagram e WhatsApp para empresas: agente de IA que atende no direct e no WhatsApp, vendas com Pix no chat, agendamento de posts e Reels e leads organizados. Alternativa brasileira ao ManyChat, em português e em real, com contatos ilimitados e planos a partir de R$ 149/mês.", "featureList": ["Automação de Instagram (direct e comentários)", "WhatsApp oficial via API da Meta", "Agente de IA com base de conhecimento", "Vendas com Pix no chat", "Agendamento de posts e Reels", "Leads em Kanban e caixa de entrada unificada", "Editor visual de fluxos", "Integrações com CRM e Google Sheets"], "offers": [{"@type": "Offer", "name": "Essencial", "price": "149", "priceCurrency": "BRL", "url": "https://automacoes.technedigital.com.br/cadastro?plano=essencial", "availability": "https://schema.org/InStock", "description": "Automação completa com contatos ilimitados, sem custo por contato; IA com a chave do próprio cliente."}, {"@type": "Offer", "name": "IA", "price": "249", "priceCurrency": "BRL", "url": "https://automacoes.technedigital.com.br/cadastro?plano=ia", "availability": "https://schema.org/InStock", "description": "Tudo do Essencial com IA integrada: 1.000.000 de tokens e 30 imagens de IA por mês, contatos ilimitados."}, {"@type": "Offer", "name": "Pro", "price": "499", "priceCurrency": "BRL", "url": "https://automacoes.technedigital.com.br/cadastro?plano=pro", "availability": "https://schema.org/InStock", "description": "Até 3 contas de Instagram, WhatsApp e Facebook, limites maiores de IA integrada (3.000.000 de tokens e 100 imagens por mês), suporte prioritário e contatos ilimitados."}], "provider": {"@id": "https://automacoes.technedigital.com.br/#org"}}, {"@type": "FAQPage", "mainEntity": [{"@type": "Question", "name": "Isso pode bloquear minha conta do Instagram?", "acceptedAnswer": {"@type": "Answer", "text": "Não. A Techne Automações usa a API oficial da Meta, a mesma via das ferramentas aprovadas. Nada de robô paralelo ou senha compartilhada com terceiros."}}, {"@type": "Question", "name": "Preciso saber programar?", "acceptedAnswer": {"@type": "Answer", "text": "Não. Você monta o fluxo clicando: palavra-chave, mensagem, botões e coleta de dados."}}, {"@type": "Question", "name": "Quanto custa a Techne Automações?", "acceptedAnswer": {"@type": "Answer", "text": "São três planos por empresa, sem fidelidade: Essencial R$ 149/mês (IA com a sua chave), IA R$ 249/mês (IA integrada com 1.000.000 de tokens e 30 imagens por mês) e Pro R$ 499/mês (até 3 contas de Instagram, WhatsApp e Facebook, limites maiores e suporte prioritário). Todos com contatos ilimitados, sem custo por contato. Pagamento por cartão de crédito, Pix ou boleto."}}, {"@type": "Question", "name": "Posso cancelar quando quiser?", "acceptedAnswer": {"@type": "Answer", "text": "Pode. A assinatura é mensal, sem fidelidade, e o cancelamento é feito dentro da plataforma."}}, {"@type": "Question", "name": "Funciona para o meu tipo de negócio?", "acceptedAnswer": {"@type": "Answer", "text": "Loja, clínica, prestador de serviço, infoproduto e restaurante: se o cliente chama no direct, comenta nos posts ou chama no WhatsApp, a automação trabalha por você."}}, {"@type": "Question", "name": "E se eu atendo vários clientes?", "acceptedAnswer": {"@type": "Answer", "text": "Cada cliente tem o espaço dele, isolado: campanhas, leads e agendamentos separados, sem mistura de dados."}}]}]}</script>
 <style>
   :root{
     --bg:#f6f7f9;--panel:#ffffff;--ink:#14213d;--text:#1c2733;--muted:#66788c;
@@ -8505,7 +8730,7 @@ const PAGE = `<!doctype html>
     <div class="landing-section">
       <h2>O que é a Techne Automações?</h2>
       <p>A <strong>Techne Automações</strong> é uma plataforma brasileira de <strong>automação de Instagram e WhatsApp para empresas</strong>, com <strong>agente de IA</strong> que atende no direct, nos comentários e no WhatsApp oficial (API da Meta), <strong>vendas com Pix no chat</strong>, <strong>agendamento de posts e Reels</strong> e leads organizados em Kanban. É uma alternativa brasileira ao ManyChat: em português, cobrada em real e com suporte local.</p>
-      <p><strong>Preço:</strong> Essencial R$ 149/mês, IA R$ 249/mês com IA integrada e Pro R$ 399/mês, por empresa, sem fidelidade, com <strong>contatos ilimitados e sem custo por contato</strong> em todos os planos, no cartão de crédito, Pix ou boleto. <strong>Para quem:</strong> lojas, clínicas, prestadores de serviço, restaurantes, infoprodutos e agências que atendem vários clientes, cada um em espaço isolado.</p>
+      <p><strong>Preço:</strong> Essencial R$ 149/mês, IA R$ 249/mês com IA integrada e Pro R$ 499/mês, por empresa, sem fidelidade, com <strong>contatos ilimitados e sem custo por contato</strong> em todos os planos, no cartão de crédito, Pix ou boleto. <strong>Para quem:</strong> lojas, clínicas, prestadores de serviço, restaurantes, infoprodutos e agências que atendem vários clientes, cada um em espaço isolado.</p>
       <p>Na prática: o cliente comenta “EU QUERO”, recebe resposta em segundos no direct, deixa nome e WhatsApp, tira dúvidas com a IA treinada nas informações da sua empresa e pode pagar por Pix sem sair da conversa — enquanto seus posts saem sozinhos no horário programado.</p>
     </div>
 
@@ -8555,7 +8780,7 @@ const PAGE = `<!doctype html>
           <span class="plan-tag">Alto volume</span>
           <h2>Pro</h2>
           <p class="plan-sub">Para quem vende muito: limites maiores de IA e suporte prioritário.</p>
-          <div class="plan-price"><span class="cur">R$</span><span class="val" data-plan-price>399</span><span class="per">/mês</span></div>
+          <div class="plan-price"><span class="cur">R$</span><span class="val" data-plan-price>499</span><span class="per">/mês</span></div>
           <p class="plan-note">por empresa · sem fidelidade · cancele quando quiser</p>
           <ul class="plan-list">
             <li>Tudo do plano IA</li>
@@ -8582,7 +8807,7 @@ const PAGE = `<!doctype html>
         <details><summary>Funciona para o meu tipo de negócio?</summary>
           <p>Loja, clínica, prestador de serviço, infoproduto, restaurante: se o seu cliente chama no direct ou comenta nos posts, a automação trabalha por você.</p></details>
         <details><summary>Quanto custa?</summary>
-          <p>São três planos por empresa, sem fidelidade: <strong>Essencial R$ 149/mês</strong> (automação completa, IA com a sua chave), <strong>IA R$ 249/mês</strong> (IA integrada com 1.000.000 de tokens e 30 imagens por mês) e <strong>Pro R$ 399/mês</strong> (limites maiores e suporte prioritário). Todos com contatos ilimitados, sem custo por contato. Pagamento por cartão de crédito, Pix ou boleto.</p></details>
+          <p>São três planos por empresa, sem fidelidade: <strong>Essencial R$ 149/mês</strong> (automação completa, IA com a sua chave), <strong>IA R$ 249/mês</strong> (IA integrada com 1.000.000 de tokens e 30 imagens por mês) e <strong>Pro R$ 499/mês</strong> (até 3 contas de Instagram, WhatsApp e Facebook, limites maiores e suporte prioritário). Todos com contatos ilimitados, sem custo por contato. Pagamento por cartão de crédito, Pix ou boleto.</p></details>
         <details><summary>Posso cancelar quando quiser?</summary>
           <p>Pode. A assinatura é mensal, sem fidelidade, e o cancelamento é feito por você mesmo dentro da plataforma.</p></details>
         <details><summary>E se eu atendo vários clientes?</summary>
@@ -10114,7 +10339,7 @@ async function viewInstagram(el){
     +'</div></div>'
     +'<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:18px">'
     +(s.oauthConfigured
-      ? '<a class="btn" href="'+connectHref+'">⬢ '+(ig.status==='connected'?'Reconectar Instagram':'Conectar Instagram')+'</a>'
+      ? '<a class="btn" href="'+connectHref+'">⬢ '+(ig.status==='connected'?'Conectar outra conta / reconectar':'Conectar Instagram')+'</a>'
       : '<span class="badge neutral">'+(isAdmin()?'Conexão automática aguardando configuração do app Meta no servidor':'Conexão sendo preparada pela Techne — fale com a gente')+'</span>')
     +(ig.status==='connected'&&isAdmin()?'<button class="btn ghost" onclick="resubscribeInstagram()">Reassinar webhook</button>':'')
     +(ig.status==='connected'?'<button class="btn danger" onclick="disconnectInstagram()">Desconectar</button>':'')
@@ -10134,6 +10359,13 @@ async function viewInstagram(el){
             +esc((ig.webhookSubscription&&ig.webhookSubscription.detail)||'Use “Reassinar webhook”.'))
         +'</p>'
       : '')
+    +'<div style="margin-top:16px"><strong>Contas conectadas: '+((s.workspace.instagramAccounts||[]).length)+' de '+((s.workspace.accountLimits&&s.workspace.accountLimits.instagram)||1)+'</strong>'
+    +((s.workspace.accountLimits&&s.workspace.accountLimits.instagram<3)?'<p class="muted">No plano Pro são até 3 contas de Instagram, WhatsApp e Facebook no mesmo espaço, usando a mesma IA.</p>':'')
+    +((s.workspace.instagramAccounts||[]).map(function(a){return '<div style="display:flex;gap:9px;align-items:center;flex-wrap:wrap;margin-top:8px"><span>@'+esc(a.username||a.accountId)+'</span>'+(a.primary?'<span class="badge on">principal</span>':'<button class="btn ghost small" data-account-id="'+esc(a.accountId)+'" onclick="primaryInstagram(this.dataset.accountId)">Tornar principal</button>')+(a.paused?'<span class="badge off">pausada pelo plano</span>':'')+'<button class="btn danger small" data-account-id="'+esc(a.accountId)+'" onclick="disconnectInstagramAccount(this.dataset.accountId)">Desconectar</button></div>'}).join(''))
+    +'</div>'
+    +'<div style="margin-top:16px"><strong>Páginas do Facebook: '+((s.workspace.facebookPages||[]).length)+' de '+((s.workspace.accountLimits&&s.workspace.accountLimits.facebook)||1)+'</strong>'
+    +((s.workspace.facebookPages||[]).map(function(pg){return '<div style="display:flex;gap:9px;align-items:center;flex-wrap:wrap;margin-top:8px"><span>'+esc(pg.name||pg.id)+'</span>'+(pg.primary?'<span class="badge on">principal</span>':'<button class="btn ghost small" data-page-id="'+esc(pg.id)+'" onclick="primaryFacebook(this.dataset.pageId)">Tornar principal</button>')+(pg.paused?'<span class="badge off">pausada pelo plano</span>':'')+'<button class="btn danger small" data-page-id="'+esc(pg.id)+'" onclick="disconnectFacebook(this.dataset.pageId)">Desconectar</button></div>'}).join(''))
+    +'</div>'
     +((ig.availableAccounts&&ig.availableAccounts.length)
       ? '<p class="muted" style="line-height:1.6;margin:14px 0 0">Outras contas autorizadas:</p>'
         +ig.availableAccounts.map(function(a){
@@ -10176,6 +10408,10 @@ async function selectInstagramAccount(accountId){
     toast('Conta selecionada. Agora é ela que responde e publica.');render();
   }catch(e){toast(e.message)}
 }
+async function primaryInstagram(accountId){try{await api(scoped('/api/instagram/primary'),{method:'POST',body:JSON.stringify({accountId:accountId})});toast('Conta principal atualizada.');render()}catch(e){toast(e.message)}}
+async function disconnectInstagramAccount(accountId){if(!confirm('Desconectar esta conta do Instagram?'))return;try{await api(scoped('/api/instagram/'+encodeURIComponent(accountId)),{method:'DELETE'});toast('Conta desconectada.');render()}catch(e){toast(e.message)}}
+async function primaryFacebook(pageId){try{await api(scoped('/api/instagram/facebook-primary'),{method:'POST',body:JSON.stringify({pageId:pageId})});toast('Página principal atualizada.');render()}catch(e){toast(e.message)}}
+async function disconnectFacebook(pageId){if(!confirm('Desconectar esta Página do Facebook?'))return;try{await api(scoped('/api/instagram/facebook/'+encodeURIComponent(pageId)),{method:'DELETE'});toast('Página desconectada.');render()}catch(e){toast(e.message)}}
 async function disconnectInstagram(){
   if(confirm('Desconectar o Instagram? As respostas automáticas e os posts agendados param de sair.')){
     await api(scoped('/api/instagram'),{method:'DELETE'});toast('Instagram desconectado.');render();
@@ -10491,7 +10727,7 @@ async function refreshScheduleMetrics(force){
 }
 function sortSchedules(mode){state.scheduleSort=mode;render()}
 async function viewSchedules(el){
-  var d=await api(scoped('/api/schedules'));state.schedules=d.schedules;state.igUsername=d.instagramUsername||'';state.igProfilePictureUrl=d.instagramProfilePictureUrl||'';
+  var d=await api(scoped('/api/schedules'));state.schedules=d.schedules;state.igUsername=d.instagramUsername||'';state.igProfilePictureUrl=d.instagramProfilePictureUrl||'';state.igAccounts=d.instagramAccounts||[];state.fbPages=d.facebookPages||[];
   if(state.editingSchedule!==null)return viewScheduleEditor(el);
   var stale=d.schedules.some(function(sch){
     return sch.status==='publicado'&&sch.mediaId&&
@@ -10638,6 +10874,12 @@ function viewScheduleEditor(el){
     +Object.keys(SCHEDULE_LABELS).map(function(t){
       return '<option value="'+t+'"'+(sch.type===t?' selected':'')+'>'+SCHEDULE_LABELS[t]+'</option>'}).join('')
     +'</select>'
+    +'<label>Conta do Instagram</label><select id="schIgAccount">'
+    +((state.igAccounts&&state.igAccounts.length)?state.igAccounts.map(function(a){return '<option value="'+esc(a.accountId)+'"'+((sch.instagramAccountId?String(sch.instagramAccountId)===String(a.accountId):a.primary)?' selected':'')+(a.paused?' disabled':'')+'>@'+esc(a.username||a.accountId)+(a.primary?' (principal)':'')+(a.paused?' — pausada pelo plano':'')+'</option>'}).join(''):'<option value="">Conta principal conectada</option>')
+    +'</select>'
+    +'<label>Página do Facebook (publicação cruzada)</label><select id="schFbPage"><option value="">Página principal/vinculada</option>'
+    +((state.fbPages||[]).map(function(pg){return '<option value="'+esc(pg.id)+'"'+(String(sch.facebookPageId||'')===String(pg.id)?' selected':'')+(pg.paused?' disabled':'')+'>'+esc(pg.name||pg.id)+(pg.primary?' (principal)':'')+(pg.paused?' — pausada pelo plano':'')+'</option>'}).join(''))
+    +'</select>'
     +'<div id="schSingleBox"'+(sch.type==='carrossel'?' style="display:none"':'')+'>'
     +'<label>Enviar arquivo</label>'
     +'<div class="upload-box">'
@@ -10709,6 +10951,7 @@ async function saveSchedule(){
     caption:document.getElementById('schCaption').value,
     thumbUrl:sch.thumbUrl||'',
     crossPostFacebook:document.getElementById('schCrossFb').checked,
+    instagramAccountId:document.getElementById('schIgAccount').value,facebookPageId:document.getElementById('schFbPage').value,
     scheduledAt:when?new Date(when).toISOString():''};
   try{
     if(sch.id)await api(scoped('/api/schedules/'+sch.id),{method:'PUT',body:JSON.stringify(body)});
@@ -10783,7 +11026,7 @@ async function testAsaas(){
 }
 
 function whatsappCard(it,showNumbers){
-  var wa=it.whatsapp||{};var emb=wa.embedded||{};
+  var wa=it.whatsapp||{};var emb=wa.embedded||{};var waLimit=(it.accountLimits&&it.accountLimits.whatsapp)||1;var waCount=(wa.configured?1:0)+((it.whatsappNumbers||[]).filter(function(n){return n.configured}).length);
   var status=wa.configured
     ? '<p class="muted" style="line-height:1.6;margin:8px 0">Conectado'+(wa.method==='embedded_signup'?' via Embedded Signup':' manualmente')
       +(wa.displayPhone?' · <strong>'+esc(wa.displayPhone)+'</strong>':'')
@@ -10798,6 +11041,8 @@ function whatsappCard(it,showNumbers){
     +(wa.configured?'Reconectar WhatsApp':'Conectar WhatsApp')+'</button>'
     +(wa.configured?'<button class="btn ghost" onclick="disconnectWhatsApp()">Desconectar</button>':'')
     +'<button class="btn ghost" onclick="testIntegration(\\'whatsapp\\')">Testar conexão</button></div>'
+    +'<p class="muted">Números conectados: <strong>'+waCount+' de '+waLimit+'</strong> do seu plano.'+(waLimit<3?' No plano Pro são até 3 números de WhatsApp, 3 contas de Instagram e 3 Páginas do Facebook.':'')+'</p>'
+    +((it.whatsappNumbers||[]).length?'<div>'+it.whatsappNumbers.map(function(n){return '<p class="muted" style="margin:4px 0">• '+esc(n.label||n.displayPhone||n.phoneNumberId)+(n.paused?' <span class="badge off">pausado pelo plano</span>':'')+'</p>'}).join('')+'</div>':'')
     +'<details style="margin-top:12px"><summary style="cursor:pointer;font-weight:700">Configuração manual (alternativa)</summary>'
     +'<label>Phone number ID</label><input id="waPhoneId" value="'+esc(wa.phoneNumberId||'')+'" placeholder="ex.: 123456789012345">'
     +'<label>ID da conta WhatsApp Business (WABA)</label><input id="waWabaId" value="'+esc(wa.wabaId||'')+'" placeholder="Necessário para listar/criar templates aprovados">'
@@ -11329,6 +11574,9 @@ async function viewBilling(el){
           +'<div><label>Preço/mês (R$)</label><input data-cat-value="'+i+'" type="number" step="0.01" min="1" value="'+esc(p.value)+'"></div>'
           +'<div><label>Tokens IA integrada/mês</label><input data-cat-tokens="'+i+'" type="number" min="0" step="1000" value="'+esc(p.monthlyTokens||0)+'"></div>'
           +'<div><label>Imagens IA/mês</label><input data-cat-images="'+i+'" type="number" min="0" value="'+esc(p.monthlyImages||0)+'"></div></div>'
+          +'<div class="row"><div><label>Contas Instagram</label><input data-cat-ig="'+i+'" type="number" min="1" max="10" value="'+esc(p.maxInstagramAccounts||1)+'"></div>'
+          +'<div><label>Contas WhatsApp</label><input data-cat-wa="'+i+'" type="number" min="1" max="10" value="'+esc(p.maxWhatsappAccounts||1)+'"></div>'
+          +'<div><label>Páginas Facebook</label><input data-cat-fb="'+i+'" type="number" min="1" max="10" value="'+esc(p.maxFacebookPages||1)+'"></div></div>'
           +'<label>Descrição</label><input data-cat-desc="'+i+'" value="'+esc(p.description||'')+'">'
           +'<div style="display:flex;gap:16px;flex-wrap:wrap;margin-top:10px">'
           +'<label style="display:flex;gap:7px;align-items:center;cursor:pointer"><input type="checkbox" data-cat-included="'+i+'" style="width:auto;margin:0"'+(p.aiIncluded?' checked':'')+'> IA integrada</label>'
@@ -11431,6 +11679,7 @@ function collectPlanCatalog(){
       description:q('[data-cat-desc]').value.trim(),
       monthlyTokens:Number(q('[data-cat-tokens]').value)||0,
       monthlyImages:Number(q('[data-cat-images]').value)||0,
+      maxInstagramAccounts:Number(q('[data-cat-ig]').value)||1,maxWhatsappAccounts:Number(q('[data-cat-wa]').value)||1,maxFacebookPages:Number(q('[data-cat-fb]').value)||1,
       aiIncluded:q('[data-cat-included]').checked,aiPosts:q('[data-cat-posts]').checked,
       featured:q('[data-cat-featured]').checked});
   });
