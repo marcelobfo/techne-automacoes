@@ -1519,12 +1519,47 @@ function fmtMeetingWhen(iso){
   const d=new Date(iso); if(Number.isNaN(d.getTime())) return '';
   return d.toLocaleString('pt-BR',{timeZone:'America/Sao_Paulo',day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'});
 }
+function isVideoRoomUrl(url){
+  try{
+    const u=new URL(String(url||'').trim());
+    if(u.protocol!=='https:'&&u.protocol!=='http:') return false;
+    const h=u.hostname.toLowerCase(), path=u.pathname;
+    if(h==='meet.google.com') return /^\/[a-z]{3}-[a-z]{4}-[a-z]{3}(\/|$)/i.test(path);
+    if(h==='meet.jit.si'||h.endsWith('.jitsi.net')) return path.length>2;
+    if(h.endsWith('zoom.us')||h.endsWith('zoomgov.com')) return /^\/(j|my|w)\//.test(path);
+    if(h==='teams.microsoft.com'||h==='teams.live.com') return /meetup-join|\/meet\//.test(path);
+    if(h.endsWith('webex.com')) return /\/meet\/|\/join\//.test(path);
+    if(h==='whereby.com') return path.length>2;
+    return false;
+  }catch{return false;}
+}
+function meetingRoomSlug(m){
+  const crypto=require('crypto');
+  return 'techne-'+crypto.createHash('sha256').update(String(m.workspaceId||'')+':'+String(m.id||'')).digest('hex').slice(0,20);
+}
+function ensureMeetingRoom(m){
+  if(!m) return false;
+  let changed=false;
+  const link=String(m.meetingLink||'').trim();
+  if(m.roomUrl&&isVideoRoomUrl(m.roomUrl)){
+    if(link&&link!==m.roomUrl&&!m.bookingLink){m.bookingLink=link;changed=true;}
+  }else if(isVideoRoomUrl(link)){
+    m.roomUrl=link;changed=true;
+  }else{
+    if(link&&!m.bookingLink){m.bookingLink=link;changed=true;}
+    m.roomUrl='https://meet.jit.si/'+meetingRoomSlug(m);changed=true;
+  }
+  if(m.meetingLink!==m.roomUrl){m.meetingLink=m.roomUrl;changed=true;}
+  if(changed){m.updatedAt=now();try{saveDb();}catch{}}
+  return changed;
+}
 function publicMeeting(m){
+  ensureMeetingRoom(m);
   const start=new Date(m.startsAt), end=new Date(m.endsAt||new Date(start.getTime()+30*60000));
   const fmt=(d)=>d.toISOString().replace(/[-:]/g,'').replace(/\.\d{3}/,'');
   const title=m.title||('Reunião com '+(m.name||'lead'));
   const details=['Lead: '+(m.name||''),m.phone?'WhatsApp: '+m.phone:'',m.email?'E-mail: '+m.email:'',
-    m.meetingLink?'Link da reunião: '+m.meetingLink:'','Agendado pela Techne Automações'].filter(Boolean).join('\n');
+    m.roomUrl?'Link da sala: '+m.roomUrl:'',m.bookingLink&&m.bookingLink!==m.roomUrl?'Link de agendamento: '+m.bookingLink:'','Agendado pela Techne Automações'].filter(Boolean).join('\n');
   const google='https://calendar.google.com/calendar/render?action=TEMPLATE&text='+encodeURIComponent(title)+
     '&dates='+fmt(start)+'/'+fmt(end)+'&details='+encodeURIComponent(details)+
     (m.meetingLink?'&location='+encodeURIComponent(m.meetingLink):'')+'&ctz=America%2FSao_Paulo';
@@ -1537,7 +1572,7 @@ function meetingIcs(m){
     'UID:'+m.id+'@automacoes.technedigital.com.br','DTSTAMP:'+fmt(new Date()),'DTSTART:'+fmt(m.startsAt),
     'DTEND:'+fmt(m.endsAt||new Date(new Date(m.startsAt).getTime()+30*60000)),
     'SUMMARY:'+esc(m.title||('Reunião com '+(m.name||'lead'))),
-    'DESCRIPTION:'+esc(['Lead: '+(m.name||''),m.phone?'WhatsApp: '+m.phone:'',m.meetingLink||''].filter(Boolean).join('\n')),
+    'DESCRIPTION:'+esc(['Lead: '+(m.name||''),m.phone?'WhatsApp: '+m.phone:'',m.roomUrl?'Sala: '+m.roomUrl:'',m.bookingLink&&m.bookingLink!==m.roomUrl?'Agendamento: '+m.bookingLink:''].filter(Boolean).join('\n')),
     m.meetingLink?'LOCATION:'+esc(m.meetingLink):'','STATUS:'+(m.status==='cancelada'?'CANCELLED':'CONFIRMED'),
     'END:VEVENT','END:VCALENDAR'].filter(Boolean).join('\r\n');
 }
@@ -1562,24 +1597,26 @@ function upsertMeeting(workspace,input,actor){
     Math.abs(new Date(m.startsAt)-start)<60000&&
     ((lead&&m.leadId===lead.id)||(phone&&String(m.phone||'').replace(/\D/g,'').endsWith(phone.slice(-10)))||
      (input.conversationId&&m.conversationId===input.conversationId)));
-  if(dup&&!input.forceNew) return {meeting:dup,duplicated:true};
+  if(dup&&!input.forceNew){ensureMeetingRoom(dup);return {meeting:dup,duplicated:true};}
   const cal=getIntegrations(workspace).calendar||{};
   const m={id:uid('meet'),workspaceId:workspace.id,leadId:lead?lead.id:(input.leadId||''),
     contactId:input.contactId||'',name:String(input.name||(lead&&(lead.nome||lead.username))||'').slice(0,120),
     phone:phone||(lead?String(lead.whatsapp||'').replace(/\D/g,''):''),email:email||(lead?lead.email||'':''),
     channel:input.channel||(lead?lead.channel:'')||'',startsAt:start.toISOString(),endsAt:end.toISOString(),
     timezone:'America/Sao_Paulo',title:String(input.title||'').slice(0,160)||('Reunião com '+String(input.name||(lead&&(lead.nome||lead.username))||'lead')),
-    meetingLink:String(input.meetingLink||input.link||cal.link||'').slice(0,500),
+    meetingLink:String(input.meetingLink||input.link||'').slice(0,500),
+    roomUrl:'',bookingLink:String((input.meetingLink&&!isVideoRoomUrl(input.meetingLink)?input.meetingLink:(input.bookingLink||cal.link))||'').slice(0,500),
     status:MEETING_STATUSES.includes(input.status)?input.status:'agendada',
     origin:input.origin==='manual'?'manual':'ia',conversationId:input.conversationId||(lead?lead.conversationId||'':''),
     notes:String(input.notes||'').slice(0,1000),reminder1hSentAt:null,reminderAtSentAt:null,
     createdAt:now(),updatedAt:now()};
+  ensureMeetingRoom(m);
   const conflict=meetingConflict(workspace.id,start,end,null);
   if(conflict) m.conflictWith=conflict.id;
   db.meetings.unshift(m);
   if(lead){lead.stage='agendado';lead.updatedAt=now();}
   recordEvent(workspace.id,'meeting','📅 Reunião agendada',
-    (m.name||'Lead')+' · '+fmtMeetingWhen(m.startsAt)+(m.meetingLink?' · link na ficha':''),
+    (m.name||'Lead')+' · '+fmtMeetingWhen(m.startsAt)+(m.meetingLink?' · sala na ficha':''),
     m.channel||'sistema',{conversationId:m.conversationId,leadId:m.leadId,section:'meetings'});
   audit(actor||null,'meeting.created','Reunião '+(m.origin==='ia'?'agendada pela IA':'criada manualmente')+
     ' em "'+workspace.name+'" para '+fmtMeetingWhen(m.startsAt)+' ('+(m.name||'lead')+').',workspace.id);
@@ -1652,8 +1689,8 @@ async function processAiMeeting(workspace,conv,replyText,userText){
       const r=upsertMeeting(workspace,{...base,...data,name:data.name||base.name,
         phone:data.phone||data.whatsapp||base.phone,email:data.email||base.email,
         meetingLink:data.meetingLink||data.link||''},null);
-      if(r.meeting&&!r.duplicated){
-        const link=r.meeting.meetingLink;
+      if(r.meeting&&(!r.duplicated||marker)){
+        const link=r.meeting.roomUrl||r.meeting.meetingLink;
         if(link&&!text.includes(link)) text+='\n\n📅 Reunião registrada para '+fmtMeetingWhen(r.meeting.startsAt)+
           '.\nLink para participar: '+link;
         else if(!/registrad|agendad/i.test(text)) text+='\n\n📅 Reunião registrada para '+fmtMeetingWhen(r.meeting.startsAt)+'.';
@@ -1680,7 +1717,7 @@ function runMeetingReminders(){
     if(!m.reminderAtSentAt&&start<=t&&t-start<15*60000){
       m.reminderAtSentAt=now();changed=true;
       recordEvent(m.workspaceId,'meeting','📅 Reunião agora',(m.name||'Lead')+' · '+fmtMeetingWhen(m.startsAt)+
-        (m.meetingLink?' · link no menu Reuniões':''),m.channel||'sistema',
+        (m.meetingLink?' · sala no menu Reuniões':''),m.channel||'sistema',
         {conversationId:m.conversationId,leadId:m.leadId,section:'meetings'});
     }
   }
@@ -7222,9 +7259,16 @@ async function handleApi(req, res, url) {
         m.reminder1hSentAt = null; m.reminderAtSentAt = null;
         if (m.status === 'cancelada') m.status = 'agendada';
       }
-      for (const k of ['name','title','meetingLink','notes','phone','email']) {
+      for (const k of ['name','title','notes','phone','email']) {
         if (body[k] != null) m[k] = String(body[k]).slice(0, k==='notes'?1000:500);
       }
+      if (body.meetingLink != null) {
+        const nl=String(body.meetingLink).trim().slice(0,500);
+        if(isVideoRoomUrl(nl)){m.roomUrl=nl;m.meetingLink=nl;}
+        else if(nl){m.bookingLink=nl;}
+      }
+      if (body.bookingLink != null) m.bookingLink=String(body.bookingLink).trim().slice(0,500);
+      ensureMeetingRoom(m);
       const conflict = meetingConflict(workspace.id, new Date(m.startsAt), new Date(m.endsAt), m.id);
       m.conflictWith = conflict ? conflict.id : '';
       m.updatedAt = now();
@@ -9392,7 +9436,7 @@ var HELP_TEXTS={
 'campanhas':{t:'Campanhas e fluxos',h:'<p>Cada campanha espera uma palavra-chave no direct ou num comentário e conduz a conversa passo a passo até virar lead.</p><ul><li><strong>Editor visual:</strong> arraste os cards e ligue as setinhas.</li><li><strong>Editar fluxo:</strong> o mesmo fluxo em lista.</li><li>Pausar não apaga nada: a campanha só para de responder.</li></ul><p>Teste antes no Simulador para ver a conversa como o seguidor vê.</p>'},
 'editor-fluxo':{t:'Editor visual de fluxos',h:'<p>Arraste os cards para organizar. Para ligar um passo ao próximo, clique no círculo de saída do card e depois no card de destino.</p><p>Clique num card para editar o conteúdo dele ao lado. Use <strong>Expandir editor</strong> para trabalhar em tela cheia e <strong>Esc</strong> para sair.</p><p>Passos úteis: mensagem com botões, coletar nome/WhatsApp/e-mail, tag, link, WhatsApp, webhook, planilha, CRM, agente de IA e agendamento.</p>'},
 'inbox':{t:'Caixa de entrada',h:'<p>Escolha a conta no seletor para ver só a caixa daquele número de WhatsApp, @ do Instagram ou Página do Facebook, ou veja todas juntas.</p><p>Ao <strong>assumir uma conversa</strong>, a IA e os fluxos automáticos pausam nela e você responde manualmente pelo mesmo canal. Devolva para a automação quando terminar.</p>'},
-'reunioes':{t:'Reuniões agendadas',h:'<p>Reuniões marcadas pelo agente de IA nas conversas e as criadas manualmente ficam aqui, com calendário, link para participar e o lead.</p><p><strong>Google Agenda:</strong> use <strong>Adicionar ao Google Agenda</strong> ou baixe o arquivo <strong>.ics</strong> em cada reunião. Ainda não há sincronização automática de ida e volta sem conectar sua conta Google; o link do Calendly/Google configurado em Integrações → Calendário é enviado ao lead e usado para consultar ocupados.</p><p>Você recebe alerta 1 hora antes e no horário. Mensagem automática ao lead não sai sozinha fora da janela de 24h.</p>'},
+'reunioes':{t:'Reuniões agendadas',h:'<p>Reuniões marcadas pelo agente de IA nas conversas e as criadas manualmente ficam aqui, com calendário, link para participar e o lead.</p><p><strong>Google Agenda:</strong> use <strong>Adicionar ao Google Agenda</strong> ou baixe o arquivo <strong>.ics</strong> em cada reunião. Ainda não há sincronização automática de ida e volta sem conectar sua conta Google; cada reunião ganha uma sala de vídeo própria e estável criada automaticamente (quem tem o link entra, sem conta); o link de agendamento configurado em Integrações → Calendário fica separado e serve para consultar ocupados. Para sala Google Meet com gravação na conta Google, será preciso conectar o Google no futuro.</p><p>Você recebe alerta 1 hora antes e no horário. Mensagem automática ao lead não sai sozinha fora da janela de 24h.</p>'},
 'leads':{t:'Leads capturados',h:'<p>Quem deixou nome, WhatsApp ou e-mail nas conversas aparece aqui, com a rede de origem.</p><p>Arraste os cards entre as colunas conforme o atendimento avança. Clique num card para ver a ficha completa, o histórico da conversa e suas anotações.</p>'},
 'vendas':{t:'Vendas pelo chat',h:'<p>Cadastre os produtos aqui. Na conversa, o agente apresenta o catálogo e, ao fechar o pedido, gera o Pix usando a <strong>sua chave do Asaas</strong> (Integrações → Asaas) e o dinheiro cai direto na sua conta.</p><p>Quando o cliente paga, o pedido é marcado como pago, o lead vai para <strong>Ganho</strong> e você recebe um alerta.</p><p>Sem a chave do Asaas configurada, o agente apresenta o catálogo mas não gera o Pix.</p>'},
 'instagram':{t:'Conectar o Instagram',h:'<p>Clique em <strong>Conectar Instagram</strong> e entre com a conta do Facebook que administra a Página vinculada ao Instagram profissional da empresa.</p><p>Autorize as permissões pedidas: são elas que permitem responder directs e comentários e publicar os posts agendados, tudo pela API oficial da Meta.</p><p>Se aparecer mais de uma conta, escolha a da empresa. Para trocar de conta depois, use <strong>Reconectar</strong>.</p>'},
@@ -10748,6 +10792,17 @@ function openMeetingDay(key){
 }
 function closeMeeting(){var box=document.getElementById('meetingModal');if(box)box.innerHTML=''}
 
+function copyMeetingRoom(url){
+  function done(){toast('Link da sala copiado.')}
+  if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(url).then(done).catch(function(){prompt('Copie o link da sala:',url)});}
+  else prompt('Copie o link da sala:',url);
+}
+function meetingRoomHtml(m){
+  var room=m.roomUrl||m.meetingLink||'';
+  if(!room)return '';
+  return '<div class="muted" style="margin-top:6px;word-break:break-all">🎥 Sala: <a target="_blank" rel="noopener noreferrer" href="'+esc(room)+'">'+esc(room)+'</a></div>'
+    +(m.bookingLink&&m.bookingLink!==room?'<div class="muted" style="word-break:break-all">🗓 Link de agendamento: <a target="_blank" rel="noopener noreferrer" href="'+esc(m.bookingLink)+'">'+esc(m.bookingLink)+'</a></div>':'');
+}
 function meetingCard(m,color,inModal){
   var wa=String(m.phone||'').replace(/\D/g,'');
   return '<div class="card" style="margin-bottom:12px;'+(color?'border-top:6px solid '+color+';':'')+(inModal?'box-shadow:none;':'')+'">'+'<div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap">'
@@ -10756,9 +10811,11 @@ function meetingCard(m,color,inModal){
     +(m.channel?' · '+esc(channelLabel(m.channel)):'')+' · '+(m.origin==='ia'?'agendada pela IA':'manual')+'</div>'
     +(m.phone?'<div class="muted">📱 '+esc(m.phone)+'</div>':'')+(m.email?'<div class="muted">✉ '+esc(m.email)+'</div>':'')
     +(m.conflictWith?'<div style="color:#b45309;font-weight:700;margin-top:4px">⚠ Conflita com outra reunião neste horário.</div>':'')
+    +meetingRoomHtml(m)
     +'</div><div>'+meetingBadge(m.status)+'</div></div>'
     +'<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">'
-    +(m.meetingLink?'<a class="btn small" style="text-decoration:none" target="_blank" rel="noopener" href="'+esc(m.meetingLink)+'">▶ Participar</a>':'')
+    +((m.roomUrl||m.meetingLink)?'<a class="btn small" style="text-decoration:none" target="_blank" rel="noopener noreferrer" href="'+esc(m.roomUrl||m.meetingLink)+'">▶ Participar</a>'
+      +'<button class="btn ghost small" data-room="'+esc(m.roomUrl||m.meetingLink)+'" onclick="copyMeetingRoom(this.dataset.room)">Copiar link da sala</button>':'')
     +'<a class="btn ghost small" style="text-decoration:none" target="_blank" rel="noopener" href="'+esc(m.googleCalendarUrl||'#')+'">Adicionar ao Google Agenda</a>'
     +'<a class="btn ghost small" style="text-decoration:none" href="'+esc(scoped('/api/meetings/'+m.id+'/ics'))+'">Baixar .ics</a>'
     +(wa?'<a class="btn ghost small" style="text-decoration:none" target="_blank" rel="noopener" href="https://wa.me/'+(wa.length<=11?'55'+wa:wa)+'">WhatsApp do lead</a>':'')
@@ -10803,7 +10860,7 @@ async function viewMeetings(el){
   el.innerHTML='<h1>Reuniões <span class="grad">agendadas</span> '+infoBtn('reunioes')+'</h1>'
     +'<p class="subtitle">Reuniões marcadas pelo agente de IA e manualmente, com link para participar. '
     +(d.calendarConfigured?'Calendário externo configurado para consulta/link.':'Configure o link em Integrações → Calendário para o agente enviar ao lead.')
-    +' Para cair no seu Google Agenda, use o botão em cada reunião ou baixe o .ics.</p>'
+    +' Cada reunião tem sala própria: clique em Participar e envie o mesmo link ao lead. Para cair no seu Google Agenda, use o botão em cada reunião ou baixe o .ics.</p>'
     +'<div class="card" style="margin-bottom:16px"><h2>Nova reunião manual</h2>'
     +'<div class="row"><div><label>Lead (opcional)</label><select id="meetLead" onchange="fillMeetingLead(this.value)"><option value="">— sem lead —</option>'
     +state.meetingLeads.map(function(l){return '<option value="'+l.id+'">'+esc(l.nome||l.whatsapp||l.email||'Lead')+'</option>'}).join('')+'</select></div>'
@@ -10812,7 +10869,7 @@ async function viewMeetings(el){
     +'<div><label>E-mail</label><input id="meetEmail" type="email"></div></div>'
     +'<div class="row"><div><label>Data e hora</label><input id="meetWhen" type="datetime-local"></div>'
     +'<div><label>Duração (min)</label><input id="meetDuration" type="number" value="30" min="5" max="480"></div>'
-    +'<div><label>Link da reunião</label><input id="meetLink" placeholder="Meet, Zoom ou Calendly" value="'+esc(d.calendarLink||'')+'"></div></div>'
+    +'<div><label>Link da sala (opcional)</label><input id="meetLink" placeholder="Meet/Zoom próprio ou vazio = sala automática"></div></div>'
     +'<button class="btn" onclick="createMeeting()">Agendar reunião</button></div>'
     +'<div class="card" style="margin-bottom:16px"><div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">'
     +'<h2 style="margin:0;text-transform:capitalize">'+esc(monthName)+'</h2><div style="display:flex;gap:8px">'
@@ -10879,8 +10936,10 @@ function leadMeetingsHtml(meetings){
     return '<div style="border:1px solid var(--border,#e2e8f0);border-radius:12px;padding:12px;margin-bottom:10px">'
       +'<strong>'+esc(m.title||('Reunião com '+(m.name||'lead')))+'</strong> '+meetingBadge(m.status)
       +'<div class="muted" style="margin:4px 0">📅 '+esc(m.whenLabel||fmtDate(m.startsAt))+' · '+(m.origin==='ia'?'agendada pela IA':'manual')+'</div>'
+      +meetingRoomHtml(m)
       +'<div style="display:flex;gap:8px;flex-wrap:wrap">'
-      +(m.meetingLink?'<a class="btn small" style="text-decoration:none" target="_blank" rel="noopener" href="'+esc(m.meetingLink)+'">▶ Participar</a>':'')
+      +((m.roomUrl||m.meetingLink)?'<a class="btn small" style="text-decoration:none" target="_blank" rel="noopener noreferrer" href="'+esc(m.roomUrl||m.meetingLink)+'">▶ Participar</a>'
+        +'<button class="btn ghost small" data-room="'+esc(m.roomUrl||m.meetingLink)+'" onclick="copyMeetingRoom(this.dataset.room)">Copiar link da sala</button>':'')
       +'<a class="btn ghost small" style="text-decoration:none" target="_blank" rel="noopener" href="'+esc(m.googleCalendarUrl||'#')+'">Google Agenda</a>'
       +'<a class="btn ghost small" style="text-decoration:none" href="'+esc(scoped('/api/meetings/'+m.id+'/ics'))+'">Baixar .ics</a>'
       +'</div></div>';}).join('');
@@ -13022,7 +13081,7 @@ async function viewContacts(el){
         return '<tr><td><strong>'+esc(c.name||'—')+'</strong></td><td>'+esc(c.phone||'—')+'</td><td>'+esc(c.email||'—')+'</td>'
           +'<td>'+(c.tags||[]).map(function(t){return '<span class="badge neutral">'+esc(t)+'</span>'}).join(' ')+'</td>'
           +'<td>'+esc(c.source||'—')+'</td>'
-          +'<td>'+((c.meetings&&c.meetings.length)?c.meetings.filter(function(m){return m.status==='agendada'||m.status==='confirmada'}).slice(0,2).map(function(m){return '📅 '+esc(m.whenLabel||fmtDate(m.startsAt))+(m.meetingLink?' <a target="_blank" rel="noopener" href="'+esc(m.meetingLink)+'">participar</a>':'')}).join('<br>')||'—':'—')+'</td>'
+          +'<td>'+((c.meetings&&c.meetings.length)?c.meetings.filter(function(m){return m.status==='agendada'||m.status==='confirmada'}).slice(0,2).map(function(m){return '📅 '+esc(m.whenLabel||fmtDate(m.startsAt))+((m.roomUrl||m.meetingLink)?' <a target="_blank" rel="noopener noreferrer" href="'+esc(m.roomUrl||m.meetingLink)+'">participar</a>':'')}).join('<br>')||'—':'—')+'</td>'
           +'<td>'+(c.optIn===false||c.consentStatus==='opt-out'
               ?'<span class="badge off">Opt-out'+(c.optOutAt?' · '+fmtDate(c.optOutAt):'')+'</span>'
               :'<span class="badge on">Autorizado</span>'
