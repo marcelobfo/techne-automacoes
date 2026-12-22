@@ -131,6 +131,11 @@ function emptyIntegrations() {
     ai: { enabled: false, provider: 'openai', apiKey: '', model: '', instructions: '', goal: '', knowledge: '', knowledgeFiles: [],
       channels: { instagram: true, comments: false, whatsapp: false, messenger: false }, accountKeys: [] },
     calendar: { link: '', icalUrl: '', calendlyToken: '', calendlyEventType: '' },
+    meetingReminders: { enabled: true, minutesBefore: [60, 15],
+      message: 'Olá, {nome}! Lembrete da nossa reunião em {data} às {hora}. Para participar, entre por este link: {link}',
+      emailSubject: 'Lembrete: reunião em {data} às {hora}',
+      emailBody: 'Olá, {nome}!\n\nLembrete da nossa reunião em {data} às {hora}.\n\nPara participar, clique no botão abaixo ou abra este link:\n{link}\n\nAté já!',
+      templateName: '', templateLanguage: 'pt_BR' },
     sheets: { url: '' },
     zapier: { url: '' },
     crm: { url: '', provider: '' },
@@ -165,6 +170,24 @@ function normalizeAiModel(provider, model) {
 function effectiveAiModel(provider, model) {
   return normalizeAiModel(provider, model) || AI_DEFAULT_MODEL[provider] || AI_DEFAULT_MODEL.openai;
 }
+function normalizeMeetingReminderSettings(raw) {
+  const base = { enabled: true, minutesBefore: [60, 15],
+    message: 'Olá, {nome}! Lembrete da nossa reunião em {data} às {hora}. Para participar, entre por este link: {link}',
+    emailSubject: 'Lembrete: reunião em {data} às {hora}',
+    emailBody: 'Olá, {nome}!\n\nLembrete da nossa reunião em {data} às {hora}.\n\nPara participar, clique no botão abaixo ou abra este link:\n{link}\n\nAté já!',
+    templateName: '', templateLanguage: 'pt_BR' };
+  if (!raw || typeof raw !== 'object') return base;
+  let mins = Array.isArray(raw.minutesBefore) ? raw.minutesBefore : base.minutesBefore;
+  mins = [...new Set(mins.map((x) => Math.round(Number(x))).filter((x) => x >= 1 && x <= 10080))]
+    .sort((a, b) => b - a).slice(0, 4);
+  return { enabled: raw.enabled !== false,
+    minutesBefore: mins.length ? mins : base.minutesBefore,
+    message: String(raw.message || base.message).slice(0, 1000),
+    emailSubject: String(raw.emailSubject || base.emailSubject).slice(0, 200),
+    emailBody: String(raw.emailBody || base.emailBody).slice(0, 4000),
+    templateName: String(raw.templateName || '').trim().slice(0, 120),
+    templateLanguage: String(raw.templateLanguage || 'pt_BR').trim().slice(0, 20) || 'pt_BR' };
+}
 function normalizeIntegrations(raw) {
   const base = emptyIntegrations();
   if (!raw || typeof raw !== 'object') return base;
@@ -177,6 +200,7 @@ function normalizeIntegrations(raw) {
       channels: { ...base.ai.channels, ...((raw.ai && raw.ai.channels) || {}) },
       accountKeys: Array.isArray(raw.ai && raw.ai.accountKeys) ? raw.ai.accountKeys.map(String).slice(0, 9) : [] },
     calendar: { ...base.calendar, ...(raw.calendar || {}) },
+    meetingReminders: normalizeMeetingReminderSettings(raw.meetingReminders),
     asaas: { ...base.asaas, ...(raw.asaas || {}) },
     googlePlaces: { ...base.googlePlaces, ...(raw.googlePlaces || {}) },
     emailSmtp: { ...base.emailSmtp, ...(raw.emailSmtp || {}) },
@@ -240,6 +264,7 @@ function publicIntegrations(workspace) {
       configured: Boolean(it.emailSmtp.host && it.emailSmtp.from) },
     googlePlaces: { hasApiKey: Boolean(it.googlePlaces.apiKey), configured: Boolean(it.googlePlaces.apiKey) },
     channelAccounts: channelAccounts(workspace),
+    meetingReminders: normalizeMeetingReminderSettings(it.meetingReminders),
     calendar: { link: it.calendar.link, icalUrl: it.calendar.icalUrl || '', hasCalendlyToken: Boolean(it.calendar.calendlyToken), calendlyEventType: it.calendar.calendlyEventType || '', configured: Boolean(it.calendar.link || it.calendar.icalUrl || it.calendar.calendlyToken) },
     sheets: { url: it.sheets.url, configured: Boolean(it.sheets.url) },
     zapier: { url: it.zapier.url, configured: Boolean(it.zapier.url) },
@@ -1553,8 +1578,48 @@ function ensureMeetingRoom(m){
   if(changed){m.updatedAt=now();try{saveDb();}catch{}}
   return changed;
 }
+function meetingReminderSettings(workspace){
+  return normalizeMeetingReminderSettings(getIntegrations(workspace).meetingReminders);
+}
+function ensureParticipantReminders(m,workspace){
+  if(!m) return [];
+  const ws=workspace||(db.workspaces||[]).find((w)=>w.id===m.workspaceId);
+  if(!Array.isArray(m.participantReminders)) m.participantReminders=[];
+  if(!ws) return m.participantReminders;
+  const cfg=meetingReminderSettings(ws);
+  const active=['agendada','confirmada'].includes(m.status);
+  // remove pendentes de antecedências que saíram da configuração
+  m.participantReminders=m.participantReminders.filter((r)=>
+    r.status!=='agendado'||cfg.minutesBefore.includes(Number(r.minutesBefore)));
+  for(const mins of cfg.minutesBefore){
+    if(!m.participantReminders.some((r)=>Number(r.minutesBefore)===mins)){
+      m.participantReminders.push({minutesBefore:mins,
+        scheduledAt:new Date(new Date(m.startsAt).getTime()-mins*60000).toISOString(),
+        status:active&&cfg.enabled?'agendado':'cancelado',channels:{},updatedAt:now()});
+    }
+  }
+  for(const r of m.participantReminders){
+    if(r.status==='agendado'){
+      r.scheduledAt=new Date(new Date(m.startsAt).getTime()-Number(r.minutesBefore)*60000).toISOString();
+      if(!active||!cfg.enabled) r.status='cancelado';
+    }
+    if(!r.channels||typeof r.channels!=='object') r.channels={};
+  }
+  m.participantReminders.sort((a,b)=>Number(b.minutesBefore)-Number(a.minutesBefore));
+  return m.participantReminders;
+}
+function resetParticipantReminders(m,workspace){
+  if(!m) return;
+  m.participantReminders=[];
+  ensureParticipantReminders(m,workspace);
+}
+function cancelParticipantReminders(m){
+  if(!m||!Array.isArray(m.participantReminders)) return;
+  for(const r of m.participantReminders) if(r.status==='agendado') r.status='cancelado';
+}
 function publicMeeting(m){
   ensureMeetingRoom(m);
+  ensureParticipantReminders(m);
   const start=new Date(m.startsAt), end=new Date(m.endsAt||new Date(start.getTime()+30*60000));
   const fmt=(d)=>d.toISOString().replace(/[-:]/g,'').replace(/\.\d{3}/,'');
   const title=m.title||('Reunião com '+(m.name||'lead'));
@@ -1608,9 +1673,9 @@ function upsertMeeting(workspace,input,actor){
     roomUrl:'',bookingLink:String((input.meetingLink&&!isVideoRoomUrl(input.meetingLink)?input.meetingLink:(input.bookingLink||cal.link))||'').slice(0,500),
     status:MEETING_STATUSES.includes(input.status)?input.status:'agendada',
     origin:input.origin==='manual'?'manual':'ia',conversationId:input.conversationId||(lead?lead.conversationId||'':''),
-    notes:String(input.notes||'').slice(0,1000),reminder1hSentAt:null,reminderAtSentAt:null,
+    notes:String(input.notes||'').slice(0,1000),reminder1hSentAt:null,reminderAtSentAt:null,participantReminders:[],
     createdAt:now(),updatedAt:now()};
-  ensureMeetingRoom(m);
+  ensureMeetingRoom(m);ensureParticipantReminders(m,workspace);
   const conflict=meetingConflict(workspace.id,start,end,null);
   if(conflict) m.conflictWith=conflict.id;
   db.meetings.unshift(m);
@@ -1654,7 +1719,7 @@ async function processAiMeeting(workspace,conv,replyText,userText){
     .sort((a,b)=>String(a.startsAt).localeCompare(String(b.startsAt)))[0];
   try{
     if(cancel&&future){
-      future.status='cancelada';future.updatedAt=now();
+      future.status='cancelada';cancelParticipantReminders(future);future.updatedAt=now();
       recordEvent(workspace.id,'meeting','📅 Reunião cancelada',(future.name||'Lead')+' · '+fmtMeetingWhen(future.startsAt),
         conv.channel,{conversationId:conv.id,leadId:future.leadId,section:'meetings'});
       audit(null,'meeting.cancelled','Reunião cancelada pela IA em "'+workspace.name+'".',workspace.id);saveDb();
@@ -1665,7 +1730,7 @@ async function processAiMeeting(workspace,conv,replyText,userText){
       const start=meetingWhen(data.startsAt||data.dataHora||parseMeetingDateHeuristic(resched[1]));
       if(start){const dur=new Date(future.endsAt)-new Date(future.startsAt);
         future.startsAt=start.toISOString();future.endsAt=new Date(start.getTime()+dur).toISOString();
-        future.status='agendada';future.reminder1hSentAt=null;future.reminderAtSentAt=null;future.updatedAt=now();
+        future.status='agendada';future.reminder1hSentAt=null;future.reminderAtSentAt=null;resetParticipantReminders(future,workspace);future.updatedAt=now();
         recordEvent(workspace.id,'meeting','📅 Reunião remarcada',(future.name||'Lead')+' · '+fmtMeetingWhen(future.startsAt),
           conv.channel,{conversationId:conv.id,leadId:future.leadId,section:'meetings'});
         audit(null,'meeting.rescheduled','Reunião remarcada pela IA em "'+workspace.name+'" para '+fmtMeetingWhen(future.startsAt)+'.',workspace.id);
@@ -1703,25 +1768,184 @@ async function processAiActions(workspace,conv,replyText,userText){
   const afterSale=await processAiSale(workspace,conv,replyText);
   return processAiMeeting(workspace,conv,afterSale,userText);
 }
-function runMeetingReminders(){
-  if(!Array.isArray(db.meetings)) return;
-  let changed=false;const t=Date.now();
-  for(const m of db.meetings){
-    if(!['agendada','confirmada'].includes(m.status)) continue;
-    const start=new Date(m.startsAt).getTime();
-    if(!m.reminder1hSentAt&&start-t<=3600e3&&start-t>0){
-      m.reminder1hSentAt=now();changed=true;
-      recordEvent(m.workspaceId,'meeting','⏰ Reunião em 1 hora',(m.name||'Lead')+' · '+fmtMeetingWhen(m.startsAt),
-        m.channel||'sistema',{conversationId:m.conversationId,leadId:m.leadId,section:'meetings'});
-    }
-    if(!m.reminderAtSentAt&&start<=t&&t-start<15*60000){
-      m.reminderAtSentAt=now();changed=true;
-      recordEvent(m.workspaceId,'meeting','📅 Reunião agora',(m.name||'Lead')+' · '+fmtMeetingWhen(m.startsAt)+
-        (m.meetingLink?' · sala no menu Reuniões':''),m.channel||'sistema',
-        {conversationId:m.conversationId,leadId:m.leadId,section:'meetings'});
+function meetingReminderVars(m){
+  const d=new Date(m.startsAt);
+  return {nome:(m.name||'').split(' ')[0]||m.name||'',
+    data:d.toLocaleDateString('pt-BR',{timeZone:'America/Sao_Paulo',day:'2-digit',month:'2-digit',year:'numeric'}),
+    hora:d.toLocaleTimeString('pt-BR',{timeZone:'America/Sao_Paulo',hour:'2-digit',minute:'2-digit'}),
+    link:m.roomUrl||m.meetingLink||''};
+}
+function renderMeetingReminder(text,m){
+  const v=meetingReminderVars(m);
+  return String(text||'').replace(/\{(nome|data|hora|link)\}/g,(_,k)=>v[k]||'');
+}
+function meetingConversation(m){
+  if(m.conversationId){
+    const c=(db.conversations||[]).find((x)=>x.id===m.conversationId&&x.workspaceId===m.workspaceId);
+    if(c) return c;
+  }
+  const lead=m.leadId?(db.leads||[]).find((l)=>l.id===m.leadId&&l.workspaceId===m.workspaceId):null;
+  if(lead&&lead.conversationId){
+    const c=(db.conversations||[]).find((x)=>x.id===lead.conversationId&&x.workspaceId===m.workspaceId);
+    if(c) return c;
+  }
+  const phone=phoneKey(m.phone||'');
+  if(phone) return (db.conversations||[]).find((c)=>c.workspaceId===m.workspaceId&&c.channel==='whatsapp'&&
+    phoneKey(c.userId)===phone)||null;
+  return null;
+}
+function lastInboundAt(conv){
+  if(!conv||!Array.isArray(conv.messages)) return 0;
+  for(let i=conv.messages.length-1;i>=0;i--){
+    if(conv.messages[i].from==='user'){
+      const t=new Date(conv.messages[i].at).getTime();
+      if(Number.isFinite(t)) return t;
     }
   }
-  if(changed) saveDb();
+  return 0;
+}
+async function sendWhatsAppTemplateReminder(workspace,conv,m,cfg){
+  const number=conv?allWhatsAppNumbers(workspace).find((n)=>
+    accountKeyOf('whatsapp',n.phoneNumberId)===conversationAccountKey(conv,workspace)):allWhatsAppNumbers(workspace)[0];
+  const to=String(m.phone||(conv&&conv.userId)||'').replace(/\D/g,'');
+  if(!number) return {ok:false,status:'falhou',error:'Nenhum número de WhatsApp configurado.'};
+  if(!to) return {ok:false,status:'falhou',error:'Participante sem telefone de WhatsApp.'};
+  const v=meetingReminderVars(m);
+  try{
+    const res=await fetch(`${META_GRAPH_BASE}/${GRAPH_API_VERSION}/${encodeURIComponent(number.phoneNumberId)}/messages`,{
+      method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+number.token},
+      body:JSON.stringify({messaging_product:'whatsapp',to:to.length<=11?'55'+to:to,type:'template',
+        template:{name:cfg.templateName,language:{code:cfg.templateLanguage||'pt_BR'},
+          components:[{type:'body',parameters:[v.nome||'cliente',v.data,v.hora,v.link]
+            .map((text)=>({type:'text',text:String(text||'')}))}]}}),
+      signal:AbortSignal.timeout(15000)});
+    const data=await res.json().catch(()=>({}));
+    if(res.ok){recordUsage(workspace,'whatsapp_sent',{provider:'whatsapp'});return {ok:true,status:'enviado',via:'template'};}
+    return {ok:false,status:'falhou',error:friendlyMetaError('whatsapp',data,res.status)};
+  }catch(err){return {ok:false,status:'falhou',error:'Falha de rede ao enviar template: '+err.message};}
+}
+async function sendParticipantChannelReminder(workspace,m,cfg,text){
+  const conv=meetingConversation(m);
+  let channel=String(m.channel||(conv&&conv.channel)||'').toLowerCase();
+  if(channel==='direct'||channel==='comment') channel='instagram';
+  if(!['whatsapp','instagram','messenger'].includes(channel)) channel=m.phone?'whatsapp':'';
+  if(!channel) return {channel:'mensagem',ok:false,status:'nao_enviado',error:'Participante sem canal de mensagem.'};
+  if(channel==='whatsapp'&&!conv&&m.phone){
+    // Sem conversa registrada não há janela de 24h conhecida: só template.
+    if(cfg.templateName) return {channel,...await sendWhatsAppTemplateReminder(workspace,null,m,cfg)};
+    return {channel,ok:false,status:'nao_enviado',error:'Não enviado: fora da janela de 24h e sem template aprovado configurado.'};
+  }
+  if(!conv) return {channel,ok:false,status:'nao_enviado',error:'Conversa do participante não encontrada.'};
+  const within24h=Date.now()-lastInboundAt(conv)<24*3600e3&&lastInboundAt(conv)>0;
+  if(!within24h){
+    if(channel==='whatsapp'&&cfg.templateName)
+      return {channel,...await sendWhatsAppTemplateReminder(workspace,conv,m,cfg)};
+    return {channel,ok:false,status:'nao_enviado',
+      error:'Não enviado: fora da janela de 24h'+(channel==='whatsapp'?' e sem template aprovado configurado.':'.')};
+  }
+  const r=await sendChannelMessage(workspace,conv,text);
+  if(r.ok){pushMessage(conv,'bot',text);return {channel,ok:true,status:'enviado'};}
+  return {channel,ok:false,status:'falhou',error:r.error||'Falha ao enviar lembrete.'};
+}
+async function sendParticipantEmailReminder(workspace,m,cfg){
+  const to=cleanEmail(m.email||'');
+  if(!to||!isEmail(to)) return {ok:false,status:'nao_enviado',error:'Participante sem e-mail.'};
+  // Regra do Marcelo: SOMENTE o SMTP individual deste workspace
+  // (Integrações > E-mail SMTP). Nunca o SMTP da plataforma nem de outro cliente.
+  const smtp=getIntegrations(workspace).emailSmtp||{};
+  if(!smtp.host||!smtp.from)
+    return {ok:false,status:'nao_enviado',
+      error:'SMTP individual não configurado. Configure em Integrações → E-mail (SMTP) deste cliente.'};
+  const subject=renderMeetingReminder(cfg.emailSubject,m);
+  const body=renderMeetingReminder(cfg.emailBody,m);
+  const link=m.roomUrl||m.meetingLink||'';
+  const html=emailHtmlFromText(body).replace('</div><p style="color:#66788c',
+    (link?'<p style="margin:0 0 16px"><a href="'+escapeHtmlServer(link)+
+      '" style="display:inline-block;background:#0e7490;color:#fff;text-decoration:none;font-weight:700;padding:12px 20px;border-radius:10px">▶ Participar da reunião</a></p>':'')+
+    '</div><p style="color:#66788c');
+  try{
+    const nodemailer=require('nodemailer');
+    const transport=nodemailer.createTransport({host:smtp.host,port:Number(smtp.port)||587,
+      secure:Boolean(smtp.secure),auth:smtp.user?{user:smtp.user,pass:smtp.pass}:undefined});
+    await transport.sendMail({from:smtp.from,to,subject,text:stripRichMarkup(body),html});
+    return {ok:true,status:'enviado'};
+  }catch(err){return {ok:false,status:'falhou',error:'Falha no SMTP individual: '+err.message};}
+}
+let meetingRemindersRunning=false;
+async function runMeetingReminders(){
+  if(!Array.isArray(db.meetings)||meetingRemindersRunning) return;
+  meetingRemindersRunning=true;
+  let changed=false;const t=Date.now();
+  try{
+    for(const m of db.meetings){
+      if(!['agendada','confirmada'].includes(m.status)) continue;
+      const workspace=(db.workspaces||[]).find((w)=>w.id===m.workspaceId);
+      if(!workspace) continue;
+      const start=new Date(m.startsAt).getTime();
+      // alertas ao dono (painel), como antes
+      if(!m.reminder1hSentAt&&start-t<=3600e3&&start-t>0){
+        m.reminder1hSentAt=now();changed=true;
+        recordEvent(m.workspaceId,'meeting','⏰ Reunião em 1 hora',(m.name||'Lead')+' · '+fmtMeetingWhen(m.startsAt),
+          m.channel||'sistema',{conversationId:m.conversationId,leadId:m.leadId,section:'meetings'});
+      }
+      if(!m.reminderAtSentAt&&start<=t&&t-start<15*60000){
+        m.reminderAtSentAt=now();changed=true;
+        recordEvent(m.workspaceId,'meeting','📅 Reunião agora',(m.name||'Lead')+' · '+fmtMeetingWhen(m.startsAt)+
+          (m.meetingLink?' · sala no menu Reuniões':''),m.channel||'sistema',
+          {conversationId:m.conversationId,leadId:m.leadId,section:'meetings'});
+      }
+      // lembretes ao participante
+      const cfg=meetingReminderSettings(workspace);
+      ensureParticipantReminders(m,workspace);
+      if(!cfg.enabled) continue;
+      const due=m.participantReminders.filter((r)=>r.status==='agendado'&&
+        new Date(r.scheduledAt).getTime()<=t);
+      if(!due.length) continue;
+      if(t>=start){
+        for(const r of due){r.status='nao_enviado';r.updatedAt=now();
+          r.channels={mensagem:{status:'nao_enviado',error:'Horário da reunião já passou.'}};}
+        changed=true;continue;
+      }
+      // Se várias antecedências venceram juntas (ex.: reunião criada em cima
+      // da hora), envia só a mais próxima e marca as outras como ignoradas.
+      due.sort((a,b)=>Number(a.minutesBefore)-Number(b.minutesBefore));
+      const entry=due[0];
+      for(const r of due.slice(1)){r.status='ignorado';r.updatedAt=now();
+        r.channels={mensagem:{status:'ignorado',error:'Substituído pelo lembrete mais próximo.'}};}
+      entry.status='enviando';entry.updatedAt=now();changed=true;saveDb();
+      const conv=meetingConversation(m);
+      const opted=(conv&&optedOutForConversation(conv))||
+        isOptedOut(workspace.id,{phone:m.phone,email:m.email});
+      if(automationsBlocked(workspace)){
+        entry.status='nao_enviado';
+        entry.channels={mensagem:{status:'nao_enviado',error:'Assinatura inadimplente: automações pausadas.'},
+          email:{status:'nao_enviado',error:'Assinatura inadimplente: automações pausadas.'}};
+      }else if(opted){
+        entry.status='nao_enviado';
+        entry.channels={mensagem:{status:'nao_enviado',error:'Participante pediu para parar (opt-out PARE/SAIR).'},
+          email:{status:'nao_enviado',error:'Participante pediu para parar (opt-out PARE/SAIR).'}};
+      }else{
+        ensureMeetingRoom(m);
+        const text=renderMeetingReminder(cfg.message,m);
+        const ch=await sendParticipantChannelReminder(workspace,m,cfg,text);
+        const em=await sendParticipantEmailReminder(workspace,m,cfg);
+        entry.channels={};
+        entry.channels[ch.channel||'mensagem']={status:ch.status,at:now(),
+          ...(ch.via?{via:ch.via}:{}),...(ch.error?{error:ch.error}:{})};
+        entry.channels.email={status:em.status,at:now(),...(em.error?{error:em.error}:{})};
+        entry.status=(ch.ok||em.ok)?'enviado':'nao_enviado';
+        if(ch.ok||em.ok){
+          recordEvent(workspace.id,'meeting','⏰ Lembrete enviado ao participante',
+            (m.name||'Lead')+' · reunião '+fmtMeetingWhen(m.startsAt)+' · '+
+            [ch.ok?(ch.channel==='whatsapp'?'WhatsApp':'mensagem'):'',em.ok?'e-mail':''].filter(Boolean).join(' + '),
+            ch.channel||m.channel||'sistema',
+            {conversationId:m.conversationId,leadId:m.leadId,section:'meetings'});
+        }
+      }
+      entry.updatedAt=now();m.updatedAt=now();changed=true;saveDb();
+    }
+  }catch(err){console.error('[reunioes] lembretes:',err.message);}
+  finally{meetingRemindersRunning=false;if(changed)saveDb();}
 }
 
 
@@ -7231,11 +7455,28 @@ async function handleApi(req, res, url) {
       return sendJson(res, 200, {
         meetings: db.meetings.filter((m) => m.workspaceId === workspace.id)
           .sort((a,b)=>String(a.startsAt).localeCompare(String(b.startsAt))).map(publicMeeting),
+        reminderSettings: meetingReminderSettings(workspace),
         calendarConfigured: Boolean(cal.link || cal.icalUrl || cal.calendlyToken),
         calendarLink: cal.link || '',
         leads: db.leads.filter((l)=>l.workspaceId===workspace.id).slice(0,200)
           .map((l)=>({id:l.id,nome:l.nome||l.username||'',whatsapp:l.whatsapp||'',email:l.email||''})),
       });
+    }
+    if ((req.method === 'PUT' || req.method === 'POST') && parts[2] === 'reminder-settings') {
+      if (user.role !== 'admin' && clientRoleOf(user) !== 'owner') {
+        return sendJson(res, 403, { ok: false, error: 'Só o dono da conta configura os lembretes das reuniões.' });
+      }
+      const body = await readBody(req);
+      const it = getIntegrations(workspace);
+      it.meetingReminders = normalizeMeetingReminderSettings(body);
+      for (const mm of db.meetings.filter((x) => x.workspaceId === workspace.id)) {
+        if (['agendada','confirmada'].includes(mm.status)) ensureParticipantReminders(mm, workspace);
+      }
+      audit(user, 'meeting.reminders_updated',
+        'Lembretes ao participante ' + (it.meetingReminders.enabled ? 'ligados' : 'desligados') +
+        ' em "' + workspace.name + '" (' + it.meetingReminders.minutesBefore.join('/') + ' min).', workspace.id);
+      saveDb();
+      return sendJson(res, 200, { ok: true, reminderSettings: it.meetingReminders });
     }
     if (req.method === 'POST' && !parts[2]) {
       const body = await readBody(req);
@@ -7258,6 +7499,7 @@ async function handleApi(req, res, url) {
           : new Date(start.getTime() + (Number(body.durationMinutes) ? Number(body.durationMinutes)*60000 : dur)).toISOString();
         m.reminder1hSentAt = null; m.reminderAtSentAt = null;
         if (m.status === 'cancelada') m.status = 'agendada';
+        resetParticipantReminders(m, workspace);
       }
       for (const k of ['name','title','notes','phone','email']) {
         if (body[k] != null) m[k] = String(body[k]).slice(0, k==='notes'?1000:500);
@@ -7269,6 +7511,8 @@ async function handleApi(req, res, url) {
       }
       if (body.bookingLink != null) m.bookingLink=String(body.bookingLink).trim().slice(0,500);
       ensureMeetingRoom(m);
+      if (['cancelada','realizada','faltou'].includes(m.status)) cancelParticipantReminders(m);
+      else ensureParticipantReminders(m, workspace);
       const conflict = meetingConflict(workspace.id, new Date(m.startsAt), new Date(m.endsAt), m.id);
       m.conflictWith = conflict ? conflict.id : '';
       m.updatedAt = now();
@@ -9436,7 +9680,7 @@ var HELP_TEXTS={
 'campanhas':{t:'Campanhas e fluxos',h:'<p>Cada campanha espera uma palavra-chave no direct ou num comentário e conduz a conversa passo a passo até virar lead.</p><ul><li><strong>Editor visual:</strong> arraste os cards e ligue as setinhas.</li><li><strong>Editar fluxo:</strong> o mesmo fluxo em lista.</li><li>Pausar não apaga nada: a campanha só para de responder.</li></ul><p>Teste antes no Simulador para ver a conversa como o seguidor vê.</p>'},
 'editor-fluxo':{t:'Editor visual de fluxos',h:'<p>Arraste os cards para organizar. Para ligar um passo ao próximo, clique no círculo de saída do card e depois no card de destino.</p><p>Clique num card para editar o conteúdo dele ao lado. Use <strong>Expandir editor</strong> para trabalhar em tela cheia e <strong>Esc</strong> para sair.</p><p>Passos úteis: mensagem com botões, coletar nome/WhatsApp/e-mail, tag, link, WhatsApp, webhook, planilha, CRM, agente de IA e agendamento.</p>'},
 'inbox':{t:'Caixa de entrada',h:'<p>Escolha a conta no seletor para ver só a caixa daquele número de WhatsApp, @ do Instagram ou Página do Facebook, ou veja todas juntas.</p><p>Ao <strong>assumir uma conversa</strong>, a IA e os fluxos automáticos pausam nela e você responde manualmente pelo mesmo canal. Devolva para a automação quando terminar.</p>'},
-'reunioes':{t:'Reuniões agendadas',h:'<p>Reuniões marcadas pelo agente de IA nas conversas e as criadas manualmente ficam aqui, com calendário, link para participar e o lead.</p><p><strong>Google Agenda:</strong> use <strong>Adicionar ao Google Agenda</strong> ou baixe o arquivo <strong>.ics</strong> em cada reunião. Ainda não há sincronização automática de ida e volta sem conectar sua conta Google; cada reunião ganha uma sala de vídeo própria e estável criada automaticamente (quem tem o link entra, sem conta); o link de agendamento configurado em Integrações → Calendário fica separado e serve para consultar ocupados. Para sala Google Meet com gravação na conta Google, será preciso conectar o Google no futuro.</p><p>Você recebe alerta 1 hora antes e no horário. Mensagem automática ao lead não sai sozinha fora da janela de 24h.</p>'},
+'reunioes':{t:'Reuniões agendadas',h:'<p>Reuniões marcadas pelo agente de IA nas conversas e as criadas manualmente ficam aqui, com calendário, link para participar e o lead.</p><p><strong>Google Agenda:</strong> use <strong>Adicionar ao Google Agenda</strong> ou baixe o arquivo <strong>.ics</strong> em cada reunião. Ainda não há sincronização automática de ida e volta sem conectar sua conta Google; cada reunião ganha uma sala de vídeo própria e estável criada automaticamente (quem tem o link entra, sem conta); o link de agendamento configurado em Integrações → Calendário fica separado e serve para consultar ocupados. Para sala Google Meet com gravação na conta Google, será preciso conectar o Google no futuro.</p><p>Você recebe alerta 1 hora antes e no horário. O participante recebe lembrete automático por WhatsApp/mensagem e e-mail (configurável na tela Reuniões, padrão 1h e 15min antes, com o link da sala). WhatsApp fora da janela de 24h só sai com template aprovado configurado; e-mail só sai pelo SMTP individual deste cliente (Integrações → E-mail SMTP) — sem ele, fica registrado no card e o WhatsApp segue normal.</p>'},
 'leads':{t:'Leads capturados',h:'<p>Quem deixou nome, WhatsApp ou e-mail nas conversas aparece aqui, com a rede de origem.</p><p>Arraste os cards entre as colunas conforme o atendimento avança. Clique num card para ver a ficha completa, o histórico da conversa e suas anotações.</p>'},
 'vendas':{t:'Vendas pelo chat',h:'<p>Cadastre os produtos aqui. Na conversa, o agente apresenta o catálogo e, ao fechar o pedido, gera o Pix usando a <strong>sua chave do Asaas</strong> (Integrações → Asaas) e o dinheiro cai direto na sua conta.</p><p>Quando o cliente paga, o pedido é marcado como pago, o lead vai para <strong>Ganho</strong> e você recebe um alerta.</p><p>Sem a chave do Asaas configurada, o agente apresenta o catálogo mas não gera o Pix.</p>'},
 'instagram':{t:'Conectar o Instagram',h:'<p>Clique em <strong>Conectar Instagram</strong> e entre com a conta do Facebook que administra a Página vinculada ao Instagram profissional da empresa.</p><p>Autorize as permissões pedidas: são elas que permitem responder directs e comentários e publicar os posts agendados, tudo pela API oficial da Meta.</p><p>Se aparecer mais de uma conta, escolha a da empresa. Para trocar de conta depois, use <strong>Reconectar</strong>.</p>'},
@@ -10803,6 +11047,23 @@ function meetingRoomHtml(m){
   return '<div class="muted" style="margin-top:6px;word-break:break-all">🎥 Sala: <a target="_blank" rel="noopener noreferrer" href="'+esc(room)+'">'+esc(room)+'</a></div>'
     +(m.bookingLink&&m.bookingLink!==room?'<div class="muted" style="word-break:break-all">🗓 Link de agendamento: <a target="_blank" rel="noopener noreferrer" href="'+esc(m.bookingLink)+'">'+esc(m.bookingLink)+'</a></div>':'');
 }
+function meetingReminderHtml(m){
+  var rs=m.participantReminders||[];
+  if(!rs.length)return '';
+  var labels={agendado:'agendado',enviado:'enviado ✓',nao_enviado:'não enviado',falhou:'falhou',cancelado:'cancelado',ignorado:'ignorado',enviando:'enviando…'};
+  var chLabels={whatsapp:'WhatsApp',instagram:'Instagram',messenger:'Messenger',mensagem:'Mensagem',email:'E-mail'};
+  return '<div class="muted" style="margin-top:8px"><strong>⏰ Lembrete ao participante:</strong> '
+    +rs.map(function(r){
+      var when=Number(r.minutesBefore)>=60?(Number(r.minutesBefore)/60)+'h antes':r.minutesBefore+'min antes';
+      var parts=[when+': '+(labels[r.status]||r.status)];
+      var chs=r.channels||{};
+      Object.keys(chs).forEach(function(k){
+        var c=chs[k]||{};
+        parts.push((chLabels[k]||k)+' '+(labels[c.status]||c.status)+(c.error?' ('+c.error+')':''));
+      });
+      return esc(parts.join(' · '));
+    }).join('<br>')+'</div>';
+}
 function meetingCard(m,color,inModal){
   var wa=String(m.phone||'').replace(/\D/g,'');
   return '<div class="card" style="margin-bottom:12px;'+(color?'border-top:6px solid '+color+';':'')+(inModal?'box-shadow:none;':'')+'">'+'<div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap">'
@@ -10811,7 +11072,7 @@ function meetingCard(m,color,inModal){
     +(m.channel?' · '+esc(channelLabel(m.channel)):'')+' · '+(m.origin==='ia'?'agendada pela IA':'manual')+'</div>'
     +(m.phone?'<div class="muted">📱 '+esc(m.phone)+'</div>':'')+(m.email?'<div class="muted">✉ '+esc(m.email)+'</div>':'')
     +(m.conflictWith?'<div style="color:#b45309;font-weight:700;margin-top:4px">⚠ Conflita com outra reunião neste horário.</div>':'')
-    +meetingRoomHtml(m)
+    +meetingRoomHtml(m)+meetingReminderHtml(m)
     +'</div><div>'+meetingBadge(m.status)+'</div></div>'
     +'<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">'
     +((m.roomUrl||m.meetingLink)?'<a class="btn small" style="text-decoration:none" target="_blank" rel="noopener noreferrer" href="'+esc(m.roomUrl||m.meetingLink)+'">▶ Participar</a>'
@@ -10826,9 +11087,40 @@ function meetingCard(m,color,inModal){
        +'<button class="btn danger small" onclick="meetingAction(\\''+m.id+'\\',\\\'cancelada\\')">Cancelar</button>':'')
     +'</div></div>';
 }
+function meetingReminderSettingsHtml(){
+  var cfg=state.meetingReminderSettings||{};
+  var mins=(cfg.minutesBefore||[60,15]).join(', ');
+  return '<div class="card" style="margin-bottom:16px"><h2>⏰ Lembrete automático ao participante</h2>'
+    +'<p class="muted">Envia por WhatsApp/mensagem do canal de origem e por e-mail, com o link da sala. '
+    +'WhatsApp fora da janela de 24h só com template aprovado. E-mail só pelo seu SMTP individual '
+    +'(Integrações → E-mail SMTP); sem ele, o e-mail não sai e fica registrado no card.</p>'
+    +'<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="mrEnabled" '+(cfg.enabled===false?'':'checked')+'> Lembrete ligado</label>'
+    +'<div class="row"><div><label>Antecedências em minutos (separadas por vírgula)</label>'
+    +'<input id="mrMinutes" value="'+esc(mins)+'" placeholder="60, 15"></div>'
+    +'<div><label>Template WhatsApp aprovado (opcional, p/ fora da janela)</label>'
+    +'<input id="mrTemplate" value="'+esc(cfg.templateName||'')+'" placeholder="nome_do_template"></div></div>'
+    +'<label>Mensagem WhatsApp/mensagem — variáveis {nome} {data} {hora} {link}</label>'
+    +'<textarea id="mrMessage" rows="3">'+esc(cfg.message||'')+'</textarea>'
+    +'<label>Assunto do e-mail</label><input id="mrEmailSubject" value="'+esc(cfg.emailSubject||'')+'">'
+    +'<label>Corpo do e-mail — variáveis {nome} {data} {hora} {link}</label>'
+    +'<textarea id="mrEmailBody" rows="5">'+esc(cfg.emailBody||'')+'</textarea>'
+    +'<button class="btn" style="margin-top:10px" onclick="saveMeetingReminders()">Salvar lembretes</button></div>';
+}
+async function saveMeetingReminders(){
+  try{
+    var mins=document.getElementById('mrMinutes').value.split(',').map(function(x){return Number(x.trim())}).filter(Boolean);
+    await api(scoped('/api/meetings/reminder-settings'),{method:'PUT',body:JSON.stringify({
+      enabled:document.getElementById('mrEnabled').checked,minutesBefore:mins,
+      message:document.getElementById('mrMessage').value,
+      emailSubject:document.getElementById('mrEmailSubject').value,
+      emailBody:document.getElementById('mrEmailBody').value,
+      templateName:document.getElementById('mrTemplate').value,templateLanguage:'pt_BR'})});
+    toast('Lembretes ao participante salvos.');render();
+  }catch(e){toast(e.message)}
+}
 async function viewMeetings(el){
   var d=await api(scoped('/api/meetings'));
-  state.meetings=d.meetings;state.meetingLeads=d.leads||[];
+  state.meetings=d.meetings;state.meetingLeads=d.leads||[];state.meetingReminderSettings=d.reminderSettings||{};
   var nowMs=Date.now();
   var list=d.meetings.filter(function(m){
     if(meetingState.filter==='proximas')return ['agendada','confirmada'].indexOf(m.status)>=0&&new Date(m.endsAt||m.startsAt).getTime()>=nowMs-3600e3;
@@ -10861,6 +11153,7 @@ async function viewMeetings(el){
     +'<p class="subtitle">Reuniões marcadas pelo agente de IA e manualmente, com link para participar. '
     +(d.calendarConfigured?'Calendário externo configurado para consulta/link.':'Configure o link em Integrações → Calendário para o agente enviar ao lead.')
     +' Cada reunião tem sala própria: clique em Participar e envie o mesmo link ao lead. Para cair no seu Google Agenda, use o botão em cada reunião ou baixe o .ics.</p>'
+    +meetingReminderSettingsHtml()
     +'<div class="card" style="margin-bottom:16px"><h2>Nova reunião manual</h2>'
     +'<div class="row"><div><label>Lead (opcional)</label><select id="meetLead" onchange="fillMeetingLead(this.value)"><option value="">— sem lead —</option>'
     +state.meetingLeads.map(function(l){return '<option value="'+l.id+'">'+esc(l.nome||l.whatsapp||l.email||'Lead')+'</option>'}).join('')+'</select></div>'
@@ -10936,8 +11229,8 @@ function leadMeetingsHtml(meetings){
     return '<div style="border:1px solid var(--border,#e2e8f0);border-radius:12px;padding:12px;margin-bottom:10px">'
       +'<strong>'+esc(m.title||('Reunião com '+(m.name||'lead')))+'</strong> '+meetingBadge(m.status)
       +'<div class="muted" style="margin:4px 0">📅 '+esc(m.whenLabel||fmtDate(m.startsAt))+' · '+(m.origin==='ia'?'agendada pela IA':'manual')+'</div>'
-      +meetingRoomHtml(m)
-      +'<div style="display:flex;gap:8px;flex-wrap:wrap">'
+      +meetingRoomHtml(m)+meetingReminderHtml(m)
+      +'<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">'
       +((m.roomUrl||m.meetingLink)?'<a class="btn small" style="text-decoration:none" target="_blank" rel="noopener noreferrer" href="'+esc(m.roomUrl||m.meetingLink)+'">▶ Participar</a>'
         +'<button class="btn ghost small" data-room="'+esc(m.roomUrl||m.meetingLink)+'" onclick="copyMeetingRoom(this.dataset.room)">Copiar link da sala</button>':'')
       +'<a class="btn ghost small" style="text-decoration:none" target="_blank" rel="noopener" href="'+esc(m.googleCalendarUrl||'#')+'">Google Agenda</a>'
@@ -14283,8 +14576,8 @@ dbReady.then(() => server.listen(PORT, () => {
   setInterval(runScheduler, 60 * 1000).unref();
   setInterval(pruneConversations, 3600 * 1000).unref();
   setInterval(() => { void runFollowUps(); }, 5 * 60 * 1000).unref();
-  runMeetingReminders();
-  setInterval(runMeetingReminders, 5 * 60 * 1000).unref();
+  void runMeetingReminders();
+  setInterval(() => { void runMeetingReminders(); }, 60 * 1000).unref();
   setInterval(() => { void runBroadcastScheduler(); }, 60 * 1000).unref();
   setInterval(() => { void runMetricsRefresh(); }, 6 * 3600 * 1000).unref();
   setTimeout(() => { void runMetricsRefresh(); }, 90 * 1000).unref();
