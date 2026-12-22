@@ -6426,6 +6426,7 @@ async function handleApi(req, res, url) {
       whatsappConfigured: Boolean(it.whatsapp.phoneNumberId && it.whatsapp.token),
       calendarConfigured: Boolean(it.calendar.link),
       aiConfigured: Boolean(it.ai.enabled && resolveAi(workspace).apiKey),
+      emailSmtpConfigured: Boolean(it.emailSmtp.host && it.emailSmtp.from),
     } });
   }
 
@@ -7337,7 +7338,8 @@ async function handleApi(req, res, url) {
   if (resource === 'campaigns') {
     if (req.method === 'GET' && !parts[2]) {
       return sendJson(res, 200, { campaigns: db.campaigns.filter((c) => c.workspaceId === workspace.id),
-        channelAccounts: channelAccounts(workspace) });
+        channelAccounts: channelAccounts(workspace),
+        smtpConfigured: Boolean((getIntegrations(workspace).emailSmtp||{}).host && (getIntegrations(workspace).emailSmtp||{}).from) });
     }
     if (req.method === 'POST' && !parts[2]) {
       const body = await readBody(req);
@@ -7456,6 +7458,7 @@ async function handleApi(req, res, url) {
         meetings: db.meetings.filter((m) => m.workspaceId === workspace.id)
           .sort((a,b)=>String(a.startsAt).localeCompare(String(b.startsAt))).map(publicMeeting),
         reminderSettings: meetingReminderSettings(workspace),
+        smtpConfigured: Boolean((getIntegrations(workspace).emailSmtp||{}).host && (getIntegrations(workspace).emailSmtp||{}).from),
         calendarConfigured: Boolean(cal.link || cal.icalUrl || cal.calendlyToken),
         calendarLink: cal.link || '',
         leads: db.leads.filter((l)=>l.workspaceId===workspace.id).slice(0,200)
@@ -9719,7 +9722,7 @@ var HELP_TEXTS={
 'favicon':{t:'Favicon do site',h:'<p>Ícone que aparece na aba do navegador, nos favoritos e ao compartilhar o link.</p><p>Envie uma imagem quadrada (PNG, JPG, WEBP, SVG ou ICO, até 2 MB), de preferência 512×512. Para voltar ao ícone padrão da Techne, use o botão de restaurar.</p>'},
 'lgpd':{t:'Privacidade e seus dados',h:'<p>Você pode exportar os dados deste espaço e solicitar a exclusão definitiva da conta.</p><p>A exportação baixa um arquivo com campanhas, leads, contatos e conversas, sem senhas nem chaves. A exclusão apaga o espaço e todos os dados dele, após confirmação.</p>'},
 'modelos-email':{t:'Modelos de e-mail',h:'<p>Textos dos e-mails automáticos: recuperação de senha, boas-vindas e avisos de pagamento.</p><p>Use as variáveis indicadas em cada modelo, como nome e link, que são trocadas pelos dados reais no envio.</p>'},
-'email-smtp':{t:'E-mail da sua empresa (SMTP)',h:'<p>Caixa de e-mail da sua empresa para o passo <strong>Enviar e-mail</strong> dos fluxos. Cada empresa usa a sua, isolada das demais.</p><ol><li>Preencha servidor, porta, usuário e senha da sua caixa (ex.: Hostinger, Google Workspace, Outlook).</li><li>Informe o remetente que o cliente vai ver.</li><li>Salve e clique em <strong>Enviar e-mail de teste</strong>.</li></ol><p>A senha fica guardada criptografada e nunca aparece na tela. Porta 587 sem SSL ou 465 com SSL são os padrões mais comuns.</p>'},
+'email-smtp':{t:'E-mail da sua empresa (SMTP)',h:'<p>Caixa de e-mail da sua empresa para <strong>todas as ações de e-mail do seu espaço</strong>: lembretes de reunião ao participante e o passo <strong>Enviar e-mail</strong> dos fluxos. O e-mail sai pela conta do próprio usuário/empresa, isolada das demais — nunca pela caixa da plataforma nem de outro cliente. Sem configurar aqui, o e-mail não sai (fica registrado no card) e o WhatsApp segue normal.</p><ol><li>Preencha servidor, porta, usuário e senha da sua caixa (ex.: Hostinger, Google Workspace, Outlook).</li><li>Informe o remetente que o cliente vai ver.</li><li>Salve e clique em <strong>Enviar e-mail de teste</strong>.</li></ol><p>A senha fica guardada criptografada e nunca aparece na tela. Porta 587 sem SSL ou 465 com SSL são os padrões mais comuns.</p>'},
 'smtp':{t:'E-mail da plataforma (SMTP)',h:'<p>Servidor que envia os e-mails da plataforma: recuperação de senha, boas-vindas e avisos de pagamento.</p><ol><li>Preencha servidor, porta, usuário e senha da caixa de e-mail.</li><li>Salve e envie um e-mail de teste para conferir.</li></ol><p>Sem SMTP configurado, os e-mails não saem e a recuperação de senha não funciona para o cliente.</p>'},
 '2fa':{t:'Segurança da conta',h:'<p>A verificação em duas etapas (2FA) pede um código do app autenticador além da senha, protegendo a conta mesmo se a senha vazar.</p><p>Guarde os códigos de recuperação em lugar seguro: são eles que destravam o acesso se você perder o celular. Aqui você também vê e revoga as sessões ativas.</p>'},
 'backup':{t:'Banco de dados e backup',h:'<p>Backup automático diário no servidor, com a retenção configurada nesta tela. Você também pode baixar um backup agora e guardar fora do servidor.</p><p>Restaurar substitui todos os dados atuais. Antes, o sistema guarda automaticamente um backup do estado atual, por segurança.</p><p>Os campos de encarregado, razão social e CNPJ alimentam as páginas de Privacidade, Termos e Compartilhamento de dados.</p>'}
@@ -10547,7 +10550,7 @@ function toggleCampaignAccount(key,on){
 }
 
 async function viewCampaigns(el){
-  var d=await api(scoped('/api/campaigns'));state.campaigns=d.campaigns;state.channelAccounts=d.channelAccounts||[];
+  var d=await api(scoped('/api/campaigns'));state.campaigns=d.campaigns;state.channelAccounts=d.channelAccounts||[];state.smtpConfigured=Boolean(d.smtpConfigured);
   if(state.editing!==null&&state.visualEditor){viewFlowEditor(el);return}
   if(state.editing!==null){viewCampaignEditor(el);return}
   el.innerHTML='<h1>Campanhas e <span class="grad">fluxos</span> '+infoBtn('campanhas')+'</h1>'
@@ -10601,6 +10604,21 @@ async function toggleCampaign(id){try{await api(scoped('/api/campaigns/'+id+'/to
 async function publishCampaign(id){try{await api(scoped('/api/campaigns/'+id+'/publish'),{method:'POST',body:'{}'});state.editing=null;state.visualEditor=false;toast('Fluxo publicado e ativo.');render()}catch(e){toast(e.message)}}
 async function discardDraft(id){if(!confirm('Descartar o rascunho? A versão publicada, se existir, continua como está.'))return;try{await api(scoped('/api/campaigns/'+id+'/discard-draft'),{method:'POST',body:'{}'});state.editing=null;state.visualEditor=false;toast('Rascunho descartado.');render()}catch(e){toast(e.message)}}
 async function deleteCampaign(id){if(confirm('Excluir esta campanha?')){await api(scoped('/api/campaigns/'+id),{method:'DELETE'});toast('Campanha excluída.');render()}}
+function smtpWarningHtml(contexto){
+  if(state.smtpConfigured)return '';
+  return '<div class="banner err" style="margin:10px 0">✉ <strong>SMTP individual não configurado.</strong> '
+    +'Para '+(contexto||'enviar e-mail')+', configure o e-mail da sua empresa em Integrações → E-mail (SMTP) '+infoBtn('email-smtp')
+    +' — o e-mail sai pela sua própria conta, não pela da plataforma. Sem isso, o e-mail não sai; o WhatsApp segue normal. '
+    +'<button class="btn small" type="button" onclick="goIntegrationsSmtp()">Configurar SMTP</button></div>';
+}
+function goIntegrationsSmtp(){
+  state.focusSmtp=true;state.section='integrations';state.editing=null;state.visualEditor=false;render();
+  var tries=0;var iv=setInterval(function(){tries++;var inp=document.getElementById('emHost');
+    if(inp){clearInterval(iv);var card=document.getElementById('emailSmtpCard');
+      if(card){card.scrollIntoView({behavior:'smooth',block:'center'});card.style.outline='3px solid #b45309';}
+      setTimeout(function(){inp.focus()},350);}
+    else if(tries>20)clearInterval(iv);},200);
+}
 function stepFields(step,i){
   var type='<label>Tipo do passo</label><select onchange="setStepType('+i+',this.value)">'
     +[['message','💬 Mensagem'],['collect','✎ Coletar dado'],['tag','🏷 Aplicar tag'],['link','↗ Mensagem final com link'],
@@ -10624,7 +10642,8 @@ function stepFields(step,i){
     body='<p class="muted" style="line-height:1.6">Envia pelo WhatsApp oficial da empresa para o número coletado no fluxo (use um passo Coletar dado → WhatsApp antes). Texto livre só dentro da janela de 24h.</p>'
       +'<label>Mensagem do WhatsApp (use {nome} se quiser)</label><textarea rows="3" data-rich data-vars="nome,empresa,email,link" data-max="1000" oninput="state.editing.steps['+i+'].text=this.value">'+esc(step.text||'')+'</textarea>';
   }else if(step.type==='email'){
-    body='<p class="muted" style="line-height:1.6">Envia e-mail pela caixa da sua empresa. Configure antes em Integrações → E-mail (SMTP). Sem SMTP, o passo é pulado e registrado, sem travar a conversa.</p>'
+    body=smtpWarningHtml('este passo enviar e-mail')
+      +'<p class="muted" style="line-height:1.6">Envia e-mail pela caixa da sua empresa (SMTP individual em Integrações). Sem SMTP, o passo é pulado e registrado, sem travar a conversa nem o WhatsApp.</p>'
       +'<label>Destinatário</label><select onchange="state.editing.steps['+i+'].toMode=this.value;render()">'
       +[['lead','E-mail do lead/contato coletado no fluxo'],['fixed','E-mail fixo']].map(function(o){return '<option value="'+o[0]+'"'+((step.toMode||'lead')===o[0]?' selected':'')+'>'+o[1]+'</option>'}).join('')+'</select>'
       +((step.toMode==='fixed')?'<label>E-mail fixo</label><input value="'+esc(step.to||'')+'" oninput="state.editing.steps['+i+'].to=this.value" placeholder="contato@suaempresa.com.br">':'')
@@ -11091,6 +11110,7 @@ function meetingReminderSettingsHtml(){
   var cfg=state.meetingReminderSettings||{};
   var mins=(cfg.minutesBefore||[60,15]).join(', ');
   return '<div class="card" style="margin-bottom:16px"><h2>⏰ Lembrete automático ao participante</h2>'
+    +smtpWarningHtml('o lembrete por e-mail sair')
     +'<p class="muted">Envia por WhatsApp/mensagem do canal de origem e por e-mail, com o link da sala. '
     +'WhatsApp fora da janela de 24h só com template aprovado. E-mail só pelo seu SMTP individual '
     +'(Integrações → E-mail SMTP); sem ele, o e-mail não sai e fica registrado no card.</p>'
@@ -11120,7 +11140,7 @@ async function saveMeetingReminders(){
 }
 async function viewMeetings(el){
   var d=await api(scoped('/api/meetings'));
-  state.meetings=d.meetings;state.meetingLeads=d.leads||[];state.meetingReminderSettings=d.reminderSettings||{};
+  state.meetings=d.meetings;state.meetingLeads=d.leads||[];state.meetingReminderSettings=d.reminderSettings||{};state.smtpConfigured=Boolean(d.smtpConfigured);
   var nowMs=Date.now();
   var list=d.meetings.filter(function(m){
     if(meetingState.filter==='proximas')return ['agendada','confirmada'].indexOf(m.status)>=0&&new Date(m.endsAt||m.startsAt).getTime()>=nowMs-3600e3;
@@ -12077,8 +12097,9 @@ function asaasCard(it){
 }
 function emailSmtpCard(it){
   var m=it.emailSmtp||{};
-  return '<div class="card"><div class="row"><div><h2>E-mail (SMTP) '+infoBtn('email-smtp')+'</h2></div>'
+  return '<div class="card" id="emailSmtpCard"><div class="row"><div><h2>E-mail (SMTP) '+infoBtn('email-smtp')+'</h2></div>'
     +'<div style="flex:0 0 auto">'+intStatus(m.configured)+'</div></div>'
+    +(m.configured?'':'<div class="banner err" style="margin:10px 0">✉ <strong>Configure seu SMTP para enviar e-mails.</strong> Lembretes de reunião e o passo Enviar e-mail dos fluxos saem pela sua própria caixa — sem configurar aqui, o e-mail não sai (o WhatsApp segue normal).</div>')
     +'<label>Servidor SMTP</label><input id="emHost" value="'+esc(m.host||'')+'" placeholder="ex.: smtp.hostinger.com">'
     +'<div class="row"><div><label>Porta</label><input id="emPort" type="number" value="'+esc(m.port||587)+'"></div>'
     +'<div><label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin-top:34px"><input type="checkbox" id="emSecure" style="width:auto;margin:0"'+(m.secure?' checked':'')+'> SSL (porta 465)</label></div></div>'
@@ -12208,7 +12229,7 @@ async function disconnectWhatsApp(){
   }catch(e){toast(e.message)}
 }
 async function viewIntegrations(el){
-  var d=await api(scoped('/api/integrations'));var it=d.integrations;state.channelAccounts=it.channelAccounts||state.channelAccounts||[];aiAccountSelection=(it.ai.accountKeys||[]).slice();
+  var d=await api(scoped('/api/integrations'));var it=d.integrations;state.smtpConfigured=Boolean(it.emailSmtp&&it.emailSmtp.configured);state.channelAccounts=it.channelAccounts||state.channelAccounts||[];aiAccountSelection=(it.ai.accountKeys||[]).slice();
   if(!isAdmin()){
     el.innerHTML='<h1>Integrações</h1><p class="subtitle">Conecte seu WhatsApp e configure o recebimento das suas vendas pelo chat.</p>'
       +'<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr))">'+whatsappCard(it,false)+asaasCard(it)+emailSmtpCard(it)+placesCard(it)+'</div>';
@@ -13626,7 +13647,7 @@ async function loadEmailTemplatesCard(){
       +'<p class="muted" style="line-height:1.65">Textos dos e-mails automáticos. Variáveis disponíveis: '
       +'<code>{nome}</code> <code>{empresa}</code> <code>{link}</code> <code>{valor}</code> '
       +'<code>{vencimento}</code>. O envio vai em HTML e texto puro. Sem SMTP configurado, '
-      +'o envio é pulado com registro no log e nada quebra.</p>';
+      +'o envio é pulado com registro no log e nada quebra. <strong>Atenção:</strong> estes modelos usam o SMTP da plataforma (recuperação de senha, boas-vindas e pagamento). Lembretes de reunião e e-mails dos fluxos de cada cliente usam o SMTP individual dele, em Integrações → E-mail (SMTP) do espaço dele.</p>';
     Object.keys(EMAIL_TEMPLATE_LABELS).forEach(function(key){
       var tpl=d.templates[key]||{subject:'',body:''};
       html+='<details class="email-template" data-template-key="'+key+'" style="margin-top:14px">'
