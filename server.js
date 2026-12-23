@@ -928,7 +928,8 @@ function publicWorkspace(ws) {
     },
     instagramAccounts: ws.instagramAccounts.map((a) => ({ accountId: a.accountId, username: a.username || '',
       profilePictureUrl: a.profilePictureUrl || '', status: a.status, primary: Boolean(a.primary),
-      paused: Boolean(a.paused), connectedAt: a.connectedAt || null, hasToken: Boolean(a.accessToken) })),
+      paused: Boolean(a.paused), connectedAt: a.connectedAt || null, hasToken: Boolean(a.accessToken),
+      webhookSubscription: a.webhookSubscription || { status: 'unknown', fields: '', checkedAt: null, detail: '' } })),
     facebookPages: ws.facebookPages.map((pg) => ({ id: pg.id, name: pg.name || '',
       instagramAccountId: pg.instagramAccountId || '', primary: Boolean(pg.primary),
       paused: Boolean(pg.paused), connectedAt: pg.connectedAt || null, hasToken: Boolean(pg.accessToken) })),
@@ -2827,60 +2828,137 @@ function disconnectWhatsApp(workspace, user, numberId) {
 }
 
 /*
- * Assina a conta conectada nos webhooks do app. Sem isso o webhook pode
- * estar verificado no painel e mesmo assim não receber eventos da conta.
+ * Assina a conta conectada nos webhooks do app e CONFIRMA na Meta.
+ * Sem isso o webhook pode estar verificado no painel e mesmo assim não
+ * receber eventos da conta. O status só vira 'ok' depois do GET
+ * /{ig-id}/subscribed_apps mostrar este app com os campos pedidos;
+ * POST aceito sem confirmação vira erro visível, nunca falso sucesso.
+ *
+ * Fonte da verdade multi-contas: a entrada em workspace.instagramAccounts.
+ * Versões antigas gravavam só na cópia legada workspace.instagram e o
+ * ensureMultiAccounts() sobrescrevia com o 'unknown' da lista a cada
+ * leitura — o selo voltava para "Não confirmada" após reassinar.
  */
-async function subscribeInstagramWebhooks(workspace) {
-  const ig = normalizeInstagram(workspace.instagram);
-  workspace.instagram = ig;
+async function subscribeInstagramWebhooks(workspace, accountId) {
+  ensureMultiAccounts(workspace);
+  const entry = (accountId
+    ? workspace.instagramAccounts.find((a) => String(a.accountId) === String(accountId))
+    : workspace.instagramAccounts.find((a) => a.primary) || workspace.instagramAccounts[0]) || null;
+  const ig = entry ? normalizeInstagram(entry) : normalizeInstagram(workspace.instagram);
+  let subscription;
   if (!ig.accessToken || !ig.accountId) {
-    ig.webhookSubscription = {
+    subscription = {
       status: 'error', fields: WEBHOOK_FIELDS, checkedAt: now(),
       detail: 'Sem conta/token conectado para assinar.',
     };
-    return ig.webhookSubscription;
-  }
-  try {
-    const { ok, status, data } = await graphFetch(`/${encodeURIComponent(ig.accountId)}/subscribed_apps`, {
-      method: 'POST', token: ig.accessToken, form: { subscribed_fields: WEBHOOK_FIELDS },
-    });
-    ig.webhookSubscription = ok && data.success !== false
-      ? { status: 'ok', fields: WEBHOOK_FIELDS, checkedAt: now(), detail: 'Conta assinada nos campos do webhook.' }
-      : { status: 'error', fields: WEBHOOK_FIELDS, checkedAt: now(), detail: graphErrorDetail(data, status) };
-  } catch (err) {
-    ig.webhookSubscription = {
-      status: 'error', fields: WEBHOOK_FIELDS, checkedAt: now(),
-      detail: `Falha de rede ao assinar: ${err.message}`.slice(0, 220),
-    };
-  }
-  console.log(`[instagram] assinatura de webhook workspace=${workspace.slug}: ${ig.webhookSubscription.status}`);
-  try {
-    const prof = await graphFetch(`/${encodeURIComponent(ig.accountId)}?fields=username,profile_picture_url`, { token: ig.accessToken });
-    if (prof.ok && prof.data.profile_picture_url) ig.profilePictureUrl = prof.data.profile_picture_url;
-    if (prof.ok && prof.data.username) ig.username = prof.data.username;
-  } catch (err) { /* foto e opcional */ }
-  // No login via Facebook, a Meta também pode exigir a assinatura da Página
-  // vinculada ao Instagram. Tentamos assinar a Página (campos de Página,
-  // incluindo standby/handover) e registramos o resultado no log.
-  try {
-    const pages = await graphFetch('/me/accounts?fields=id,name,access_token,instagram_business_account{id,username}', { token: ig.accessToken });
-    const list = (pages.data && pages.data.data) || [];
-    addFacebookPages(workspace, list.map((pg) => ({ id: pg.id, name: pg.name, accessToken: pg.access_token,
-      instagramAccountId: pg.instagram_business_account && pg.instagram_business_account.id })));
-    console.log(`[instagram] paginas vinculadas encontradas: ${list.length} (HTTP ${pages.status})`);
-    for (const page of list) {
-      const linkedId = page.instagram_business_account && String(page.instagram_business_account.id);
-      if (linkedId && linkedId !== String(ig.accountId)) continue;
-      const sub = await graphFetch(`/${encodeURIComponent(page.id)}/subscribed_apps`, {
-        method: 'POST', token: page.access_token || ig.accessToken,
-        form: { subscribed_fields: 'messages,messaging_postbacks,standby' },
+  } else {
+    try {
+      const post = await graphFetch(`/${encodeURIComponent(ig.accountId)}/subscribed_apps`, {
+        method: 'POST', token: ig.accessToken, form: { subscribed_fields: WEBHOOK_FIELDS },
       });
-      console.log(`[instagram] assinatura da pagina ${page.id}: HTTP ${sub.status} ${sub.ok ? 'ok' : graphErrorDetail(sub.data, sub.status)}`);
+      if (!post.ok || post.data.success === false) {
+        subscription = { status: 'error', fields: WEBHOOK_FIELDS, checkedAt: now(),
+          detail: 'A Meta recusou a assinatura: ' + graphErrorDetail(post.data, post.status) };
+      } else {
+        // Confirmação real: relê as assinaturas da conta na Meta.
+        const check = await graphFetch(`/${encodeURIComponent(ig.accountId)}/subscribed_apps`,
+          { token: ig.accessToken });
+        if (!check.ok) {
+          subscription = { status: 'error', fields: WEBHOOK_FIELDS, checkedAt: now(),
+            detail: 'Assinatura enviada, mas não consegui confirmar na Meta (' +
+              graphErrorDetail(check.data, check.status) + '). Clique em “Reassinar webhook” de novo.' };
+        } else {
+          const apps = Array.isArray(check.data && check.data.data) ? check.data.data : [];
+          const mine = apps.find((a) => META_APP_ID && String(a.id) === String(META_APP_ID)) ||
+            (!META_APP_ID ? apps.find((a) => a.subscribed_fields) : null);
+          const fields = mine
+            ? (Array.isArray(mine.subscribed_fields)
+              ? mine.subscribed_fields.map(String)
+              : String(mine.subscribed_fields || '').split(',').map((f) => f.trim()).filter(Boolean))
+            : [];
+          const missing = WEBHOOK_FIELDS.split(',').filter((f) => !fields.includes(f));
+          subscription = mine && !missing.length
+            ? { status: 'ok', fields: fields.join(','), checkedAt: now(),
+              detail: 'Confirmada na Meta: conta assinada nos campos do webhook.' }
+            : { status: 'error', fields: fields.join(','), checkedAt: now(),
+              detail: mine
+                ? 'A Meta confirmou a assinatura sem os campos: ' + missing.join(', ') +
+                  '. Clique em “Reassinar webhook” de novo.'
+                : 'A Meta não listou este app nas assinaturas da conta. Clique em “Reassinar webhook” de novo.' };
+        }
+      }
+    } catch (err) {
+      subscription = {
+        status: 'error', fields: WEBHOOK_FIELDS, checkedAt: now(),
+        detail: `Falha de rede ao assinar/confirmar: ${err.message}`.slice(0, 220),
+      };
     }
-  } catch (err) {
-    console.log(`[instagram] assinatura da pagina: falha (${err.message})`);
   }
-  return ig.webhookSubscription;
+  console.log(`[instagram] assinatura de webhook workspace=${workspace.slug}: ${subscription.status}`);
+  let username = ig.username || '';
+  let profilePictureUrl = ig.profilePictureUrl || '';
+  if (ig.accessToken && ig.accountId) {
+    try {
+      const prof = await graphFetch(`/${encodeURIComponent(ig.accountId)}?fields=username,profile_picture_url`, { token: ig.accessToken });
+      if (prof.ok && prof.data.profile_picture_url) profilePictureUrl = prof.data.profile_picture_url;
+      if (prof.ok && prof.data.username) username = prof.data.username;
+    } catch (err) { /* foto e opcional */ }
+    // No login via Facebook, a Meta também pode exigir a assinatura da
+    // Página vinculada ao Instagram (campos de Página, com standby).
+    try {
+      const pages = await graphFetch('/me/accounts?fields=id,name,access_token,instagram_business_account{id,username}', { token: ig.accessToken });
+      const list = (pages.data && pages.data.data) || [];
+      addFacebookPages(workspace, list.map((pg) => ({ id: pg.id, name: pg.name, accessToken: pg.access_token,
+        instagramAccountId: pg.instagram_business_account && pg.instagram_business_account.id })));
+      console.log(`[instagram] paginas vinculadas encontradas: ${list.length} (HTTP ${pages.status})`);
+      for (const page of list) {
+        const linkedId = page.instagram_business_account && String(page.instagram_business_account.id);
+        if (linkedId && linkedId !== String(ig.accountId)) continue;
+        const sub = await graphFetch(`/${encodeURIComponent(page.id)}/subscribed_apps`, {
+          method: 'POST', token: page.access_token || ig.accessToken,
+          form: { subscribed_fields: 'messages,messaging_postbacks,standby' },
+        });
+        console.log(`[instagram] assinatura da pagina ${page.id}: HTTP ${sub.status} ${sub.ok ? 'ok' : graphErrorDetail(sub.data, sub.status)}`);
+      }
+    } catch (err) {
+      console.log(`[instagram] assinatura da pagina: falha (${err.message})`);
+    }
+  }
+  // Grava na entrada da lista multi-contas (re-busca: addFacebookPages /
+  // ensureMultiAccounts recriam os objetos) e sincroniza a cópia legada.
+  ensureMultiAccounts(workspace);
+  const target = workspace.instagramAccounts.find((a) => String(a.accountId) === String(ig.accountId));
+  if (target) {
+    target.webhookSubscription = subscription;
+    if (username) target.username = username;
+    if (profilePictureUrl) target.profilePictureUrl = profilePictureUrl;
+  }
+  syncPrimaryInstagram(workspace);
+  if (!target) workspace.instagram.webhookSubscription = subscription;
+  return subscription;
+}
+
+/*
+ * Autocura na subida: contas conectadas cujo selo não está 'ok' (ex.:
+ * status perdido pela sobrescrita antiga) reassina+confirma sozinho,
+ * sem Marcelo precisar clicar. Conta já 'ok' não gera chamada à Meta.
+ */
+async function refreshInstagramWebhookSubscriptions() {
+  let changed = false;
+  for (const workspace of db.workspaces) {
+    if (!workspace.active) continue;
+    for (const account of instagramAccountsOf(workspace)) {
+      if (account.status !== 'connected' || !account.accessToken || account.paused) continue;
+      if (account.webhookSubscription && account.webhookSubscription.status === 'ok') continue;
+      try {
+        await subscribeInstagramWebhooks(workspace, account.accountId);
+        changed = true;
+      } catch (err) {
+        console.log(`[instagram] autocura webhook workspace=${workspace.slug}: ${err.message}`);
+      }
+    }
+  }
+  if (changed) saveDb();
 }
 
 /*
@@ -4300,6 +4378,21 @@ function ensureMultiAccounts(workspace) {
   const limits = planAccountLimits(workspace);
   const orderedIg = [...workspace.instagramAccounts].sort((a, b) => Number(b.primary) - Number(a.primary));
   orderedIg.forEach((a, i) => { a.paused = i >= limits.instagram; });
+  // Reconciliação: a cópia legada workspace.instagram pode ter uma
+  // confirmação de webhook mais nova que a entrada da lista (gravada por
+  // versões antigas de subscribeInstagramWebhooks). Sem isto, esta função
+  // sobrescrevia o status 'ok' com o 'unknown' da lista a cada leitura e
+  // o selo voltava para "Não confirmada" mesmo após reassinar com sucesso.
+  if (legacy.accountId) {
+    const same = workspace.instagramAccounts.find((a) => String(a.accountId) === String(legacy.accountId));
+    const legacyAt = Date.parse((legacy.webhookSubscription || {}).checkedAt || '') || 0;
+    const listAt = same ? (Date.parse((same.webhookSubscription || {}).checkedAt || '') || 0) : 0;
+    if (same && legacyAt > listAt) same.webhookSubscription = { ...legacy.webhookSubscription };
+    if (same && !same.profilePictureUrl && legacy.profilePictureUrl) {
+      same.profilePictureUrl = legacy.profilePictureUrl;
+    }
+    if (same && !same.username && legacy.username) same.username = legacy.username;
+  }
   const primaryIg = workspace.instagramAccounts.find((a) => a.primary) || workspace.instagramAccounts[0];
   workspace.instagram = primaryIg ? { ...primaryIg } : legacy;
   if (!Array.isArray(workspace.facebookPages)) workspace.facebookPages = [];
@@ -4337,7 +4430,23 @@ function addInstagramAccount(workspace, account, makePrimary) {
     e.status = 422; throw e;
   }
   const normalized = { ...normalizeInstagram(account), primary: Boolean(makePrimary || !workspace.instagramAccounts.length) };
-  if (existing) Object.assign(existing, normalized, { primary: existing.primary || normalized.primary });
+  if (existing) {
+    // Reconectar a mesma conta chega com emptyInstagram(): não apagar a
+    // confirmação de webhook/foto já conhecidas (o subscribe logo em
+    // seguida atualiza com a confirmação real da Meta).
+    if ((!normalized.webhookSubscription || normalized.webhookSubscription.status === 'unknown') &&
+        existing.webhookSubscription && existing.webhookSubscription.status !== 'unknown') {
+      normalized.webhookSubscription = existing.webhookSubscription;
+    }
+    if (!normalized.profilePictureUrl && existing.profilePictureUrl) {
+      normalized.profilePictureUrl = existing.profilePictureUrl;
+    }
+    if (!normalized.username && existing.username) normalized.username = existing.username;
+    if (!normalized.availableAccounts.length && (existing.availableAccounts || []).length) {
+      normalized.availableAccounts = existing.availableAccounts;
+    }
+    Object.assign(existing, normalized, { primary: existing.primary || normalized.primary });
+  }
   else workspace.instagramAccounts.push(normalized);
   if (normalized.primary) workspace.instagramAccounts.forEach((a) => { a.primary = String(a.accountId) === String(account.accountId); });
   ensureMultiAccounts(workspace);
@@ -7806,7 +7915,7 @@ async function handleApi(req, res, url) {
       }
       addInstagramAccount(workspace, { ...emptyInstagram(), status: 'connected', accountId, username,
         accessToken, method: 'manual', connectedAt: now() }, !workspace.instagramAccounts.length);
-      await subscribeInstagramWebhooks(workspace);
+      await subscribeInstagramWebhooks(workspace, accountId);
       audit(user, 'instagram.connected_manual',
         `Instagram @${username || accountId} conectado manualmente em "${workspace.name}".`, workspace.id);
       saveDb();
@@ -7822,7 +7931,8 @@ async function handleApi(req, res, url) {
       audit(user, 'instagram.webhook_resubscribe',
         `Assinatura de webhook refeita em "${workspace.name}": ${subscription.status}.`, workspace.id);
       saveDb();
-      return sendJson(res, 200, { ok: subscription.status === 'ok', workspace: publicWorkspace(workspace) });
+      return sendJson(res, 200, { ok: subscription.status === 'ok', subscription,
+        workspace: publicWorkspace(workspace) });
     }
     if (req.method === 'POST' && parts[2] === 'select') {
       const body = await readBody(req);
@@ -7835,11 +7945,12 @@ async function handleApi(req, res, url) {
       if (conflict) return sendJson(res, 409, { ok: false, error: 'Essa conta do Instagram já está conectada a outro cliente.' });
       try {
         addInstagramAccount(workspace, { ...ig, status: 'connected', accountId: String(chosen.id),
-          username: chosen.username || '', connectedAt: now() }, true);
+          username: chosen.username || '', connectedAt: now(), profilePictureUrl: '',
+          webhookSubscription: { status: 'unknown', fields: '', checkedAt: null, detail: '' } }, true);
       } catch (err) { return sendJson(res, err.status || 422, { ok: false, error: err.message }); }
       workspace.instagram.availableAccounts = (ig.availableAccounts || [])
         .filter((a) => String(a.id) !== accountId);
-      await subscribeInstagramWebhooks(workspace);
+      await subscribeInstagramWebhooks(workspace, accountId);
       audit(user, 'instagram.account_selected',
         `Conta @${ig.username || ig.accountId} selecionada em "${workspace.name}".`, workspace.id);
       saveDb();
@@ -8367,7 +8478,17 @@ async function handleInstagramCallback(req, res, url) {
     }
     workspace.instagram.availableAccounts = rest.slice(Math.max(0, added - 1))
       .map((a) => ({ id: String(a.id), username: a.username || '' }));
-    await subscribeInstagramWebhooks(workspace);
+    for (const acc of result.accounts.slice(0, added)) {
+      await subscribeInstagramWebhooks(workspace, String(acc.id));
+    }
+    // availableAccounts mora na conta principal da lista; a cópia legada
+    // é sobrescrita pelo ensureMultiAccounts a cada leitura.
+    const primaryAcc = workspace.instagramAccounts.find((a) => a.primary) || workspace.instagramAccounts[0];
+    if (primaryAcc) {
+      primaryAcc.availableAccounts = rest.slice(Math.max(0, added - 1))
+        .map((a) => ({ id: String(a.id), username: a.username || '' }));
+      syncPrimaryInstagram(workspace);
+    }
     audit(user, 'instagram.connected_oauth',
       `Instagram @${first.username || first.id} conectado via login unificado em "${workspace.name}"` +
       (rest.length ? ` (+${rest.length} conta(s) disponível(is) para seleção)` : '') +
@@ -11458,6 +11579,7 @@ async function viewInstagram(el){
       ? '<p class="muted" style="line-height:1.6;margin:14px 0 0">Assinatura de webhook da conta: '
         +((ig.webhookSubscription&&ig.webhookSubscription.status)==='ok'
           ? '<span class="badge on">● Ativa</span> campos '+esc(ig.webhookSubscription.fields||'')
+            +(ig.webhookSubscription.checkedAt?' · confirmada em '+fmtDate(ig.webhookSubscription.checkedAt):'')
           : '<span class="badge off">● '+(ig.webhookSubscription&&ig.webhookSubscription.status==='error'?'Com erro':'Não confirmada')+'</span> '
             +esc((ig.webhookSubscription&&ig.webhookSubscription.detail)||'Use “Reassinar webhook”.'))
         +'</p>'
@@ -11501,7 +11623,8 @@ async function connectManual(){
 async function resubscribeInstagram(){
   try{
     var d=await api(scoped('/api/instagram/resubscribe'),{method:'POST',body:'{}'});
-    toast(d.ok?'Webhook assinado para esta conta.':'A Meta recusou a assinatura; veja o status na tela.');
+    toast(d.ok?'Webhook assinado e confirmado na Meta para esta conta.'
+      :((d.subscription&&d.subscription.detail)||'A Meta não confirmou a assinatura; veja o status na tela.'));
     render();
   }catch(e){toast(e.message)}
 }
@@ -14606,6 +14729,7 @@ dbReady.then(() => server.listen(PORT, () => {
   maybeDailyBackup();
   setInterval(maybeDailyBackup, 6 * 3600 * 1000).unref();
   setTimeout(() => { void syncBillingSubscriptions('startup', true); }, 20 * 1000).unref();
+  setTimeout(() => { void refreshInstagramWebhookSubscriptions(); }, 15 * 1000).unref();
   setInterval(() => { void syncBillingSubscriptions('auto'); }, 3 * 60 * 1000).unref();
   console.log(`Techne Automações ouvindo na porta ${PORT} (dados em ${DATA_DIR}, banco: ${databaseKind()})`);
   if (!ADMIN_EMAIL || !ADMIN_PASSWORD) {
