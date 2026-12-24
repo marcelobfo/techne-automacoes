@@ -1168,8 +1168,17 @@ function usagePrices() {
     openaiInputPer1M: 0.15, openaiOutputPer1M: 0.60,
     claudeInputPer1M: 1.00, claudeOutputPer1M: 5.00,
     imageEach: 0.039, whatsappPerMessage: 0.035, usdBrl: 5.40,
+    waMarketingBrl: 0.3217, waUtilityBrl: 0.035, waAuthBrl: 0.035,
+    waServiceBrl: 0.035, waServiceFreePerNumber: 1000,
   };
-  return db.settings.usagePrices;
+  const pr = db.settings.usagePrices;
+  // Tabela WhatsApp Brasil (Meta, por mensagem entregue) — editável no painel.
+  if (pr.waMarketingBrl == null) pr.waMarketingBrl = 0.3217;
+  if (pr.waUtilityBrl == null) pr.waUtilityBrl = 0.035;
+  if (pr.waAuthBrl == null) pr.waAuthBrl = 0.035;
+  if (pr.waServiceBrl == null) pr.waServiceBrl = 0.035;
+  if (pr.waServiceFreePerNumber == null) pr.waServiceFreePerNumber = 1000;
+  return pr;
 }
 function recordUsage(workspace, kind, extra = {}) {
   if (!Array.isArray(db.usage)) db.usage = [];
@@ -1177,7 +1186,10 @@ function recordUsage(workspace, kind, extra = {}) {
     kind, provider: extra.provider || '', model: extra.model || '',
     inputTokens: Number(extra.inputTokens) || 0, outputTokens: Number(extra.outputTokens) || 0,
     totalTokens: Number(extra.totalTokens) || ((Number(extra.inputTokens) || 0) + (Number(extra.outputTokens) || 0)),
-    count: Number(extra.count) || 1, source: extra.source || '', at: now() });
+    count: Number(extra.count) || 1, source: extra.source || '', at: now(),
+    category: extra.category || '', phoneNumberId: extra.phoneNumberId || '',
+    wamid: extra.wamid || '', billable: extra.billable == null ? null : Boolean(extra.billable),
+    pricingModel: extra.pricingModel || '', pricingSource: extra.pricingSource || '' });
   db.usage = db.usage.slice(0, 20000);
   saveDb();
 }
@@ -1187,8 +1199,59 @@ function usageSummary(workspaceId, month) {
   const rows = (db.usage || []).filter((u) => u.workspaceId === workspaceId && monthKey(u.at) === m);
   const sum = { month: m, aiCalls: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0,
     images: 0, captions: 0, whatsappSent: 0, whatsappReceived: 0, costUsd: 0,
+    aiCostUsd: 0, whatsappCostBrl: 0,
+    whatsappByCategory: { marketing: {count:0,billable:0,free:0,costBrl:0},
+      utility: {count:0,billable:0,free:0,costBrl:0},
+      authentication: {count:0,billable:0,free:0,costBrl:0},
+      service: {count:0,billable:0,free:0,costBrl:0} },
+    whatsappServiceFree: { quotaPerNumber: 0, used: 0, remaining: 0, numbers: {} },
     platformTokens: 0, platformImages: 0, ownTokens: 0, ownImages: 0 };
   const prices = usagePrices();
+  const waPrice = { marketing: prices.waMarketingBrl ?? 0.3217, utility: prices.waUtilityBrl ?? 0.035,
+    authentication: prices.waAuthBrl ?? 0.035, service: prices.waServiceBrl ?? 0.035 };
+  const freeQuota = Math.max(0, Number(prices.waServiceFreePerNumber) || 0);
+  sum.whatsappServiceFree.quotaPerNumber = freeQuota;
+  // Service grátis: primeiras N por número/mês (ordem cronológica), salvo
+  // quando o webhook da Meta já disse billable true/false — aí manda a Meta.
+  const serviceFreeUsedByNumber = {};
+  const waRows = rows.filter((u) => u.kind === 'whatsapp_sent')
+    .slice().sort((a,b) => String(a.at).localeCompare(String(b.at)));
+  for (const u of waRows) {
+    const cat = ['marketing','utility','authentication','service'].includes(u.category) ? u.category : 'service';
+    const bucket = sum.whatsappByCategory[cat];
+    bucket.count += u.count; sum.whatsappSent += u.count;
+    let billableCount = u.count;
+    if (u.billable === false) billableCount = 0;
+    else if (u.billable === true) billableCount = u.count;
+    else if (cat === 'service') {
+      const key = u.phoneNumberId || 'principal';
+      const used = serviceFreeUsedByNumber[key] || 0;
+      const freeHere = Math.max(0, Math.min(u.count, freeQuota - used));
+      serviceFreeUsedByNumber[key] = used + freeHere;
+      billableCount = u.count - freeHere;
+    }
+    if (cat === 'service') {
+      const key = u.phoneNumberId || 'principal';
+      if (!sum.whatsappServiceFree.numbers[key]) sum.whatsappServiceFree.numbers[key] = { used: 0, quota: freeQuota, remaining: freeQuota };
+      const freeHere = u.count - billableCount;
+      sum.whatsappServiceFree.numbers[key].used += freeHere;
+      sum.whatsappServiceFree.used += freeHere;
+    }
+    bucket.billable += billableCount;
+    bucket.free += u.count - billableCount;
+    bucket.costBrl += billableCount * (waPrice[cat] || 0);
+    sum.whatsappCostBrl += billableCount * (waPrice[cat] || 0);
+  }
+  for (const key of Object.keys(sum.whatsappServiceFree.numbers)) {
+    const n = sum.whatsappServiceFree.numbers[key];
+    n.remaining = Math.max(0, n.quota - n.used);
+    sum.whatsappServiceFree.remaining += n.remaining;
+  }
+  for (const cat of Object.keys(sum.whatsappByCategory)) {
+    const b = sum.whatsappByCategory[cat];
+    b.costBrl = Math.round(b.costBrl * 10000) / 10000;
+  }
+  sum.whatsappCostBrl = Math.round(sum.whatsappCostBrl * 10000) / 10000;
   for (const u of rows) {
     if (u.kind === 'ai_text' || u.kind === 'ai_caption') {
       sum.aiCalls += 1; sum.inputTokens += u.inputTokens; sum.outputTokens += u.outputTokens;
@@ -1203,11 +1266,12 @@ function usageSummary(workspaceId, month) {
       if (u.source === 'platform') sum.platformImages += u.count;
       else if (u.source === 'own') sum.ownImages += u.count;
       sum.costUsd += u.count * (prices.imageEach || 0); }
-    else if (u.kind === 'whatsapp_sent') { sum.whatsappSent += u.count; sum.costUsd += u.count * (prices.whatsappPerMessage || 0); }
+    else if (u.kind === 'whatsapp_sent') { /* contado por categoria acima, em R$ */ }
     else if (u.kind === 'whatsapp_received') { sum.whatsappReceived += u.count; }
   }
-  sum.costUsd = Math.round(sum.costUsd * 10000) / 10000;
-  sum.costBrl = Math.round(sum.costUsd * (prices.usdBrl || 5.4) * 100) / 100;
+  sum.aiCostUsd = Math.round(sum.costUsd * 10000) / 10000;
+  sum.costUsd = sum.aiCostUsd;
+  sum.costBrl = Math.round((sum.costUsd * (prices.usdBrl || 5.4) + sum.whatsappCostBrl) * 100) / 100;
   return sum;
 }
 /* Limites de tokens/imagens valem só para a IA integrada (token da
@@ -1821,7 +1885,9 @@ async function sendWhatsAppTemplateReminder(workspace,conv,m,cfg){
             .map((text)=>({type:'text',text:String(text||'')}))}]}}),
       signal:AbortSignal.timeout(15000)});
     const data=await res.json().catch(()=>({}));
-    if(res.ok){recordUsage(workspace,'whatsapp_sent',{provider:'whatsapp'});return {ok:true,status:'enviado',via:'template'};}
+    if(res.ok){recordUsage(workspace,'whatsapp_sent',{provider:'whatsapp',category:'utility',
+      phoneNumberId:number.phoneNumberId,wamid:(data.messages&&data.messages[0]&&data.messages[0].id)||''});
+      return {ok:true,status:'enviado',via:'template'};}
     return {ok:false,status:'falhou',error:friendlyMetaError('whatsapp',data,res.status)};
   }catch(err){return {ok:false,status:'falhou',error:'Falha de rede ao enviar template: '+err.message};}
 }
@@ -2070,7 +2136,7 @@ async function aiReply(workspace, userText, extraInstructions = '', conv = null)
 }
 
 /* Envia texto pelo WhatsApp Cloud API do workspace. Retorna {ok} sem lançar. */
-async function sendWhatsAppDetailed(number, to, message, workspace) {
+async function sendWhatsAppDetailed(number, to, message, workspace, category) {
   const res = await fetch(`${META_GRAPH_BASE}/${GRAPH_API_VERSION}/${encodeURIComponent(number.phoneNumberId)}/messages`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + number.token },
@@ -2079,12 +2145,14 @@ async function sendWhatsAppDetailed(number, to, message, workspace) {
     signal: AbortSignal.timeout(15000),
   });
   const data = await res.json().catch(() => ({}));
-  if (res.ok && workspace) recordUsage(workspace, 'whatsapp_sent', { provider: 'whatsapp' });
+  if (res.ok && workspace) recordUsage(workspace, 'whatsapp_sent', { provider: 'whatsapp',
+    category: category || 'service', phoneNumberId: number.phoneNumberId,
+    wamid: (data.messages && data.messages[0] && data.messages[0].id) || '' });
   if (!res.ok) console.error('[whatsapp] envio recusado workspace=' + (workspace ? workspace.slug : '?') + ': ' + graphErrorDetail(data, res.status));
   return { ok: res.ok, status: res.status, data };
 }
-async function sendWhatsAppFromNumber(number, to, message, workspace) {
-  const r = await sendWhatsAppDetailed(number, to, message, workspace);
+async function sendWhatsAppFromNumber(number, to, message, workspace, category) {
+  const r = await sendWhatsAppDetailed(number, to, message, workspace, category);
   return r.ok;
 }
 function allWhatsAppNumbers(workspace, includePaused) {
@@ -2160,12 +2228,13 @@ async function sendWhatsAppText(workspace, toDigits, message) {
   if (usageLimitHit(workspace, 'whatsapp')) return { ok: false, skipped: true, limit: true };
   const to = digits.length <= 11 ? '55' + digits : digits;
   try {
-    const { ok, status } = await graphFetch(`/${encodeURIComponent(wa.phoneNumberId)}/messages`, {
+    const { ok, status, data } = await graphFetch(`/${encodeURIComponent(wa.phoneNumberId)}/messages`, {
       method: 'POST', token: wa.token,
       body: { messaging_product: 'whatsapp', to, type: 'text', text: { body: String(message).slice(0, 1000) } },
     });
     console.log(`[integracoes] whatsapp workspace=${workspace.slug}: ${ok ? 'ok' : 'HTTP ' + status}`);
-    if (ok) recordUsage(workspace, 'whatsapp_sent', { provider: 'whatsapp' });
+    if (ok) recordUsage(workspace, 'whatsapp_sent', { provider: 'whatsapp', category: 'service',
+      phoneNumberId: wa.phoneNumberId, wamid: (data && data.messages && data.messages[0] && data.messages[0].id) || '' });
     return { ok };
   } catch (err) {
     console.log(`[integracoes] whatsapp workspace=${workspace.slug}: falha (${err.message})`);
@@ -5195,6 +5264,33 @@ async function handleWhatsAppWebhook(payload) {
       for (const change of entry.changes || []) {
         const value = change.value || {};
         const phoneNumberId = value.metadata && value.metadata.phone_number_id;
+        // Status de entrega com pricing real da Meta: billable/category/modelo.
+        for (const st of value.statuses || []) {
+          if (!st || !st.id || !st.pricing) continue;
+          let foundWs = null;
+          for (const ws of db.workspaces) {
+            if (allWhatsAppNumbers(ws, true).some((n) => n.phoneNumberId === phoneNumberId)) { foundWs = ws; break; }
+          }
+          if (!foundWs) continue;
+          const catRaw = String(st.pricing.category || (st.conversation && st.conversation.origin && st.conversation.origin.type) || 'service').toLowerCase();
+          const category = catRaw.includes('market') ? 'marketing'
+            : catRaw.includes('util') ? 'utility'
+            : catRaw.includes('auth') ? 'authentication' : 'service';
+          const existing = (db.usage || []).find((u) => u.workspaceId === foundWs.id && u.wamid && u.wamid === st.id);
+          if (existing) {
+            existing.category = category;
+            existing.billable = Boolean(st.pricing.billable);
+            existing.pricingModel = String(st.pricing.pricing_model || '');
+            existing.pricingSource = 'meta-webhook';
+            if (!existing.phoneNumberId) existing.phoneNumberId = phoneNumberId || '';
+            saveDb();
+          } else if (st.status === 'delivered' || st.status === 'read') {
+            recordUsage(foundWs, 'whatsapp_sent', { provider: 'whatsapp', category,
+              phoneNumberId: phoneNumberId || '', wamid: st.id,
+              billable: Boolean(st.pricing.billable),
+              pricingModel: String(st.pricing.pricing_model || ''), pricingSource: 'meta-webhook' });
+          }
+        }
         for (const msg of value.messages || []) {
           if (msg.type !== 'text' || !msg.text || !msg.text.body) continue;
           let found = null;
@@ -5635,9 +5731,13 @@ async function sendBroadcast(bc) {
                 components: [{ type: 'body', parameters: [{ type: 'text', text: (contact.name || '').split(' ')[0] || 'cliente' }] }] } }),
             signal: AbortSignal.timeout(15000) });
           ok = res.ok;
-          if (ok) recordUsage(workspace, 'whatsapp_sent', { provider: 'whatsapp' });
+          if (ok) { const d2 = await res.clone().json().catch(() => ({}));
+            recordUsage(workspace, 'whatsapp_sent', { provider: 'whatsapp',
+              category: String(bc.templateCategory || 'marketing').toLowerCase(),
+              phoneNumberId: number.phoneNumberId,
+              wamid: (d2.messages && d2.messages[0] && d2.messages[0].id) || '' }); }
         } else {
-          ok = await sendWhatsAppFromNumber(number, to, text, workspace);
+          ok = await sendWhatsAppFromNumber(number, to, text, workspace, 'marketing');
         }
       } else if (bc.channel === 'instagram') {
         if (!contact.instagramId || !workspace.instagram || !workspace.instagram.accessToken) {
@@ -13307,17 +13407,30 @@ function fmtBrl(n){return 'R$ '+Number(n||0).toFixed(2).replace('.',',')}
 async function viewUsage(el){
   var month=new URLSearchParams(location.search).get('month')||'';
   var d=await api('/api/usage'+(month?'?month='+month:''));
-  var tot={totalTokens:0,images:0,whatsappSent:0,whatsappReceived:0,costUsd:0,costBrl:0,aiCalls:0};
+  var tot={totalTokens:0,images:0,whatsappSent:0,whatsappReceived:0,costUsd:0,costBrl:0,aiCalls:0,whatsappCostBrl:0,
+    waCat:{marketing:{count:0,billable:0,free:0,costBrl:0},utility:{count:0,billable:0,free:0,costBrl:0},
+      authentication:{count:0,billable:0,free:0,costBrl:0},service:{count:0,billable:0,free:0,costBrl:0}},
+    waFreeUsed:0,waFreeRemaining:0};
   d.workspaces.forEach(function(w){var s=w.summary;tot.totalTokens+=s.totalTokens;tot.images+=s.images;
     tot.whatsappSent+=s.whatsappSent;tot.whatsappReceived+=s.whatsappReceived;tot.costUsd+=s.costUsd;
-    tot.costBrl+=s.costBrl;tot.aiCalls+=s.aiCalls});
+    tot.costBrl+=s.costBrl;tot.aiCalls+=s.aiCalls;tot.whatsappCostBrl+=s.whatsappCostBrl||0;
+    if(s.whatsappByCategory)Object.keys(tot.waCat).forEach(function(c){var b=s.whatsappByCategory[c]||{};
+      tot.waCat[c].count+=b.count||0;tot.waCat[c].billable+=b.billable||0;tot.waCat[c].free+=b.free||0;tot.waCat[c].costBrl+=b.costBrl||0});
+    if(s.whatsappServiceFree){tot.waFreeUsed+=s.whatsappServiceFree.used||0;tot.waFreeRemaining+=s.whatsappServiceFree.remaining||0}});
   var html='<h1 style="margin-bottom:8px">Uso e custos '+infoBtn('uso-custos')+'</h1><p class="muted" style="line-height:1.65;margin:0 0 6px;max-width:860px">Consumo do mês '+esc(d.month)+' medido pela plataforma: tokens reais que o Gemini/OpenAI/Claude reportam a cada resposta, imagens geradas e mensagens de WhatsApp. Custo é estimativa pelos preços configurados abaixo (a fatura oficial é a do provedor/Meta).</p>'
     +'<div class="grid" style="margin:18px 0 22px">'
     +metric(fmtNum(tot.totalTokens),'Tokens de IA no mês',fmtNum(tot.aiCalls)+' respostas do agente/legendas')
     +metric(fmtNum(tot.images),'Imagens geradas com IA','')
     +metric(fmtNum(tot.whatsappSent),'WhatsApp enviadas',fmtNum(tot.whatsappReceived)+' recebidas')
-    +metric(fmtBrl(tot.costBrl),'Custo estimado no mês',fmtUsd(tot.costUsd))
-    +'</div>';
+    +metric(fmtBrl(tot.costBrl),'Custo estimado no mês','IA '+fmtUsd(tot.costUsd)+' + WhatsApp '+fmtBrl(tot.whatsappCostBrl))
+    +'</div>'
+    +'<div class="card" style="margin:0 0 22px;padding:22px"><h2 style="margin:0 0 6px">WhatsApp por categoria (Meta)</h2>'
+    +'<p class="muted" style="line-height:1.65;margin:0 0 14px">Custo real estimado por mensagem entregue: marketing R$ 0,3217 · utility/autenticação R$ 0,035 · service 1.000 grátis por número/mês, depois R$ 0,035. Recebidas são grátis. Quando a Meta informa no webhook se a mensagem foi cobrável e a categoria, esse dado manda; sem ele, vale a tabela editável abaixo.</p>'
+    +'<div class="table-wrap"><table><thead><tr><th>Categoria</th><th>Enviadas</th><th>Cobráveis</th><th>Grátis</th><th>Custo est.</th></tr></thead><tbody>'
+    +[['marketing','Marketing'],['utility','Utility (lembrete/confirmação)'],['authentication','Autenticação (código)'],['service','Service (resposta em 24h)']].map(function(r){
+      var b=tot.waCat[r[0]];return '<tr><td><strong>'+r[1]+'</strong></td><td>'+fmtNum(b.count)+'</td><td>'+fmtNum(b.billable)+'</td><td>'+fmtNum(b.free)+'</td><td>'+fmtBrl(b.costBrl)+'</td></tr>'}).join('')
+    +'</tbody></table></div>'
+    +'<p class="muted">Cota service grátis do mês: <strong>'+fmtNum(tot.waFreeUsed)+'</strong> usadas · <strong>'+fmtNum(tot.waFreeRemaining)+'</strong> restantes (1.000 por número). Estourou, service passa a custar R$ 0,035 por entregue, sem parar o atendimento.</p></div>';
   html+='<div class="card" style="margin-top:6px;padding:22px"><h2 style="margin:0 0 16px">Por cliente</h2><div class="table-wrap"><table><thead><tr>'
     +'<th>Cliente</th><th>Plano / IA integrada</th><th>Tokens (entrada/saída)</th><th>Imagens</th><th>WhatsApp env./rec.</th><th>Custo est.</th>'
     +(isAdmin()?'<th>Limite tokens/mês</th><th>Limite imagens/mês</th><th>Limite WhatsApp/mês</th>':'')
@@ -13329,7 +13442,8 @@ async function viewUsage(el){
         +'<br>'+fmtNum(u.usedImages)+' / '+fmtNum(u.monthlyImages)+' imagens ('+(u.imagesPct||0)+'%)');
     html+='<tr><td><strong>'+esc(w.name)+'</strong></td><td>'+planCell+'</td>'
       +'<td>'+fmtNum(s.totalTokens)+' <span class="muted">('+fmtNum(s.inputTokens)+' / '+fmtNum(s.outputTokens)+')</span></td>'
-      +'<td>'+fmtNum(s.images)+'</td><td>'+fmtNum(s.whatsappSent)+' / '+fmtNum(s.whatsappReceived)+'</td>'
+      +'<td>'+fmtNum(s.images)+'</td><td>'+fmtNum(s.whatsappSent)+' / '+fmtNum(s.whatsappReceived)
+      +(s.whatsappByCategory?'<br><span class="muted">mkt '+fmtNum(s.whatsappByCategory.marketing.count)+' · util '+fmtNum(s.whatsappByCategory.utility.count)+' · auth '+fmtNum(s.whatsappByCategory.authentication.count)+' · service '+fmtNum(s.whatsappByCategory.service.count)+'<br>WhatsApp '+fmtBrl(s.whatsappCostBrl||0)+' · grátis service '+(s.whatsappServiceFree?fmtNum(s.whatsappServiceFree.used)+' usadas, '+fmtNum(s.whatsappServiceFree.remaining)+' restam':'—')+'</span>':'')+'</td>'
       +'<td>'+fmtBrl(s.costBrl)+'<br><span class="muted">'+fmtUsd(s.costUsd)+'</span></td>';
     if(isAdmin()){
       html+='<td><input data-limit="'+esc(w.id)+':monthlyTokens" type="number" min="0" value="'+(l.monthlyTokens||0)+'" style="width:110px"></td>'
@@ -13347,7 +13461,11 @@ async function viewUsage(el){
       +'<div><label>Gemini entrada / 1M tokens</label><input id="priceGeminiIn" type="number" step="0.01" value="'+p.geminiInputPer1M+'"></div>'
       +'<div><label>Gemini saída / 1M tokens</label><input id="priceGeminiOut" type="number" step="0.01" value="'+p.geminiOutputPer1M+'"></div>'
       +'<div><label>Imagem gerada (cada)</label><input id="priceImage" type="number" step="0.001" value="'+p.imageEach+'"></div>'
-      +'<div><label>WhatsApp enviada (cada)</label><input id="priceWa" type="number" step="0.001" value="'+p.whatsappPerMessage+'"></div>'
+      +'<div><label>WhatsApp marketing (R$/entregue)</label><input id="priceWaMarketing" type="number" step="0.0001" value="'+(p.waMarketingBrl!=null?p.waMarketingBrl:0.3217)+'"></div>'
+      +'<div><label>WhatsApp utility (R$/entregue)</label><input id="priceWaUtility" type="number" step="0.0001" value="'+(p.waUtilityBrl!=null?p.waUtilityBrl:0.035)+'"></div>'
+      +'<div><label>WhatsApp autenticação (R$/entregue)</label><input id="priceWaAuth" type="number" step="0.0001" value="'+(p.waAuthBrl!=null?p.waAuthBrl:0.035)+'"></div>'
+      +'<div><label>WhatsApp service (R$/entregue)</label><input id="priceWaService" type="number" step="0.0001" value="'+(p.waServiceBrl!=null?p.waServiceBrl:0.035)+'"></div>'
+      +'<div><label>Service grátis por número/mês</label><input id="priceWaFree" type="number" step="1" value="'+(p.waServiceFreePerNumber!=null?p.waServiceFreePerNumber:1000)+'"></div>'
       +'<div><label>Dólar (R$)</label><input id="priceUsdBrl" type="number" step="0.01" value="'+p.usdBrl+'"></div>'
       +'</div><button class="btn" onclick="saveUsage()">Salvar preços e limites</button></div>';
   }
@@ -13364,7 +13482,11 @@ async function saveUsage(){
     prices:{geminiInputPer1M:Number(document.getElementById('priceGeminiIn').value)||0,
       geminiOutputPer1M:Number(document.getElementById('priceGeminiOut').value)||0,
       imageEach:Number(document.getElementById('priceImage').value)||0,
-      whatsappPerMessage:Number(document.getElementById('priceWa').value)||0,
+      waMarketingBrl:Number(document.getElementById('priceWaMarketing').value)||0,
+      waUtilityBrl:Number(document.getElementById('priceWaUtility').value)||0,
+      waAuthBrl:Number(document.getElementById('priceWaAuth').value)||0,
+      waServiceBrl:Number(document.getElementById('priceWaService').value)||0,
+      waServiceFreePerNumber:Number(document.getElementById('priceWaFree').value)||0,
       usdBrl:Number(document.getElementById('priceUsdBrl').value)||0},
     limits:Object.values(limits)})});
   toast('Preços e limites salvos.');render();
