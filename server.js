@@ -6685,7 +6685,98 @@ async function handleApi(req, res, url) {
     if (!number.wabaId) {
       return sendJson(res, 400, { ok: false, error: 'Informe o ID da conta WhatsApp Business (WABA) no cadastro do número, em Integrações → WhatsApp.' });
     }
-    if (req.method === 'GET') {
+    if (!number.token) {
+      return sendJson(res, 400, { ok: false, error: 'Configure o token do WhatsApp em Integrações → WhatsApp para usar templates e a Biblioteca da Meta.' });
+    }
+    // Biblioteca de Modelos da Meta: GET /message_template_library
+    if (parts[3] === 'library' && req.method === 'GET') {
+      const q = new URLSearchParams();
+      const search = String(url.searchParams.get('search') || '').trim().slice(0, 120);
+      const language = String(url.searchParams.get('language') || 'pt_BR').trim().slice(0, 16);
+      const topic = String(url.searchParams.get('topic') || '').trim().toUpperCase();
+      const usecase = String(url.searchParams.get('usecase') || '').trim().toUpperCase();
+      const category = String(url.searchParams.get('category') || '').trim().toUpperCase();
+      if (search) q.set('search', search);
+      if (language) q.set('language', language);
+      if (['ACCOUNT_UPDATE','CUSTOMER_FEEDBACK','ORDER_MANAGEMENT','PAYMENTS'].includes(topic)) q.set('topic', topic);
+      if (/^[A-Z_]{3,60}$/.test(usecase)) q.set('usecase', usecase);
+      q.set('limit', '100');
+      try {
+        const r = await fetch(`https://graph.facebook.com/${GRAPH_API_VERSION}/message_template_library?` + q.toString(), {
+          headers: { Authorization: 'Bearer ' + number.token }, signal: AbortSignal.timeout(20000) });
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          const msg = data.error && data.error.message ? data.error.message : 'HTTP ' + r.status;
+          return sendJson(res, 502, { ok: false, error: 'A Meta recusou a consulta à Biblioteca de Modelos: ' + msg });
+        }
+        let items = (data.data || []).map((t) => ({
+          name: t.name || '', language: t.language || language, category: t.category || 'UTILITY',
+          topic: t.topic || '', usecase: t.usecase || '', industry: t.industry || [],
+          header: t.header || '', body: t.body || '', footer: t.footer || '',
+          bodyParams: t.body_params || [], bodyParamTypes: t.body_param_types || [],
+          buttons: t.buttons || [] }));
+        if (['UTILITY','AUTHENTICATION'].includes(category)) items = items.filter((t) => String(t.category).toUpperCase() === category);
+        return sendJson(res, 200, { ok: true, templates: items, total: items.length });
+      } catch (err) {
+        return sendJson(res, 502, { ok: false, error: 'Falha de rede ao consultar a Biblioteca da Meta.' });
+      }
+    }
+    // Usar modelo da biblioteca: POST /{WABA}/message_templates com library_template_name
+    if (parts[3] === 'library' && parts[4] === 'use' && req.method === 'POST') {
+      const body = await readBody(req);
+      const libraryName = String(body.libraryTemplateName || '').trim().slice(0, 200);
+      const name = String(body.name || libraryName).trim().toLowerCase().replace(/[^a-z0-9_]/g, '_').slice(0, 80);
+      const language = String(body.language || 'pt_BR').trim().slice(0, 16) || 'pt_BR';
+      const category = ['UTILITY','AUTHENTICATION'].includes(String(body.category || '').toUpperCase())
+        ? String(body.category).toUpperCase() : 'UTILITY';
+      if (!libraryName) return sendJson(res, 400, { ok: false, error: 'Escolha um modelo da biblioteca.' });
+      if (name.length < 3) return sendJson(res, 400, { ok: false, error: 'Dê um nome ao template (letras minúsculas e underline).' });
+      const buttonInputs = [];
+      for (const b of (Array.isArray(body.buttonInputs) ? body.buttonInputs.slice(0, 10) : [])) {
+        const type = String((b && b.type) || '').toUpperCase();
+        if (!['QUICK_REPLY','URL','PHONE_NUMBER','OTP','MPM','CATALOG','FLOW','FORMS','VOICE_CALL','APP'].includes(type)) continue;
+        const item = { type };
+        if (type === 'URL') {
+          const base = String((b.url && b.url.base_url) || b.baseUrl || '').trim();
+          if (!/^https:\/\//.test(base)) return sendJson(res, 400, { ok: false, error: 'Informe o link https do botão do modelo.' });
+          item.url = { base_url: base, url_suffix_example: String((b.url && b.url.url_suffix_example) || base).trim() };
+        }
+        if (type === 'PHONE_NUMBER' || type === 'VOICE_CALL') {
+          const phone = String(b.phone_number || b.phoneNumber || '').replace(/[^+0-9]/g, '');
+          if (phone.replace(/\D/g, '').length < 10) return sendJson(res, 400, { ok: false, error: 'Informe o telefone do botão com DDI e DDD.' });
+          item.phone_number = phone.startsWith('+') ? phone : '+' + phone;
+        }
+        if (type === 'OTP') item.otp_type = ['COPY_CODE','ONE_TAP','ZERO_TAP'].includes(String(b.otp_type || '').toUpperCase()) ? String(b.otp_type).toUpperCase() : 'COPY_CODE';
+        buttonInputs.push(item);
+      }
+      const payload = { name, category, language, library_template_name: libraryName };
+      if (buttonInputs.length) payload.library_template_button_inputs = buttonInputs;
+      if (body.bodyInputs && typeof body.bodyInputs === 'object') {
+        const bi = {};
+        if (body.bodyInputs.add_contact_number) bi.add_contact_number = true;
+        if (body.bodyInputs.add_security_recommendation) bi.add_security_recommendation = true;
+        const exp = parseInt(body.bodyInputs.code_expiration_minutes, 10);
+        if (exp > 0) bi.code_expiration_minutes = exp;
+        if (Object.keys(bi).length) payload.library_template_body_inputs = bi;
+      }
+      try {
+        const r = await fetch(`https://graph.facebook.com/${GRAPH_API_VERSION}/${encodeURIComponent(number.wabaId)}/message_templates`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + number.token },
+          body: JSON.stringify(payload), signal: AbortSignal.timeout(20000) });
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          const msg = data.error && (data.error.error_user_msg || data.error.message) ? (data.error.error_user_msg || data.error.message) : 'HTTP ' + r.status;
+          return sendJson(res, 502, { ok: false, error: 'A Meta recusou o modelo da biblioteca: ' + msg });
+        }
+        audit(user, 'whatsapp.template_library_used', 'Modelo da Biblioteca Meta "' + libraryName + '" criado como "' + name + '" (' + (data.status || 'PENDING') + ').', workspace.id);
+        saveDb();
+        return sendJson(res, 201, { ok: true, template: { name, status: data.status || 'PENDING', category: data.category || category, language, libraryTemplateName: libraryName } });
+      } catch (err) {
+        return sendJson(res, 502, { ok: false, error: 'Falha de rede ao falar com a Meta.' });
+      }
+    }
+    if (req.method === 'GET' && !parts[3]) {
       try {
         const r = await fetch(`https://graph.facebook.com/${GRAPH_API_VERSION}/${encodeURIComponent(number.wabaId)}/message_templates?limit=100&fields=name,status,category,language,components`, {
           headers: { Authorization: 'Bearer ' + number.token }, signal: AbortSignal.timeout(20000) });
@@ -6701,7 +6792,7 @@ async function handleApi(req, res, url) {
         return sendJson(res, 502, { ok: false, error: 'Falha de rede ao consultar a Meta.' });
       }
     }
-    if (req.method === 'POST') {
+    if (req.method === 'POST' && !parts[3]) {
       const body = await readBody(req);
       const name = String(body.name || '').trim().toLowerCase().replace(/[^a-z0-9_]/g, '_').slice(0, 80);
       const category = ['MARKETING', 'UTILITY'].includes(body.category) ? body.category : 'MARKETING';
@@ -13827,7 +13918,23 @@ async function viewBroadcasts(el){
     +'<div class="login-card" style="width:min(640px,94vw);max-height:88vh;overflow-y:auto">'
     +'<button class="modal-close" onclick="closeTemplates()" aria-label="Fechar">×</button>'
     +'<h2 style="margin-top:0">Templates do WhatsApp '+infoBtn('templates')+'</h2>'
-    +'<div id="templatesList"><p class="muted">Carregando...</p></div>'
+    +'<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">'
+    +'<button class="btn small" id="tplTabMine" onclick="showTplTab(\\'mine\\')">Meus templates</button>'
+    +'<button class="btn ghost small" id="tplTabLibrary" onclick="showTplTab(\\'library\\')">Biblioteca Meta</button></div>'
+    +'<div id="tplLibrary" style="display:none">'
+    +'<p class="muted" style="line-height:1.6">Modelos prontos da Meta (utilidade e autenticação). Escolha um, confira a prévia e toque em <strong>Usar este modelo</strong>: ele entra na sua conta WhatsApp já categorizado.</p>'
+    +'<div class="row"><div><label>Buscar</label><input id="libSearch" placeholder="Ex.: consulta, entrega, pagamento"></div>'
+    +'<div><label>Categoria</label><select id="libCategory"><option value="">Todas</option><option value="UTILITY">Utilidade</option><option value="AUTHENTICATION">Autenticação</option></select></div></div>'
+    +'<div class="row"><div><label>Idioma</label><select id="libLanguage"><option value="pt_BR">Português (Brasil)</option><option value="en_US">English (US)</option><option value="es">Español</option></select></div>'
+    +'<div><label>Tema</label><select id="libTopic"><option value="">Todos</option><option value="ACCOUNT_UPDATE">Atualização de conta</option><option value="CUSTOMER_FEEDBACK">Feedback do cliente</option><option value="ORDER_MANAGEMENT">Pedidos e entregas</option><option value="PAYMENTS">Pagamentos</option></select></div></div>'
+    +'<label>Caso de uso</label><select id="libUsecase"><option value="">Todos</option>'
+    +'<option value="ACCOUNT_CREATION_CONFIRMATION">Conta criada</option><option value="DELIVERY_CONFIRMATION">Entrega confirmada</option>'
+    +'<option value="DELIVERY_UPDATE">Atualização de entrega</option><option value="ORDER_CONFIRMATION">Pedido confirmado</option>'
+    +'<option value="PAYMENT_CONFIRMATION">Pagamento confirmado</option><option value="PAYMENT_DUE_REMINDER">Lembrete de vencimento</option>'
+    +'<option value="PAYMENT_OVERDUE">Pagamento vencido</option><option value="FEEDBACK_SURVEY">Pesquisa de satisfação</option></select>'
+    +'<button class="btn" style="margin-top:10px" onclick="loadTemplateLibrary()">Buscar na Biblioteca Meta</button>'
+    +'<p id="libMsg" class="muted"></p><div id="libList"></div></div>'
+    +'<div id="tplMine"><div id="templatesList"><p class="muted">Carregando...</p></div>'
     +'<h3 style="margin:20px 0 6px">Criar novo template</h3>'
     +'<label>Nome (minúsculas e underline)</label><input id="tplName" placeholder="ex.: promocao_sexta">'
     +'<label>Categoria</label><select id="tplCategory"><option value="MARKETING">Marketing (promoção)</option>'
@@ -13837,7 +13944,7 @@ async function viewBroadcasts(el){
     +'<div class="row"><div><label>Botão (opcional)</label><input id="tplButton" placeholder="Ex.: Ver oferta"></div>'
     +'<div><label>Link do botão</label><input id="tplUrl" placeholder="https://..."></div></div>'
     +'<button class="btn" onclick="createTemplate()">Enviar para aprovação da Meta</button>'
-    +'<p id="tplMsg" class="muted"></p>'
+    +'<p id="tplMsg" class="muted"></p></div>'
     +'</div></div>'
     +'<label>Quando enviar</label><input type="datetime-local" id="bcWhen">'
     +'<p class="muted">Deixe vazio para enviar agora, ou programe dia e horário.</p>'
@@ -13970,6 +14077,67 @@ async function createTemplate(){
       buttonUrl:document.getElementById('tplUrl').value})});
     msg.textContent='Template "'+d.template.name+'" enviado! Status: '+d.template.status+'. A Meta costuma aprovar em minutos.';
     openTemplates();
+  }catch(e){msg.textContent=e.message}
+}
+var libTemplates=[];
+function showTplTab(tab){
+  var lib=tab==='library';
+  document.getElementById('tplLibrary').style.display=lib?'':'none';
+  document.getElementById('tplMine').style.display=lib?'none':'';
+  document.getElementById('tplTabLibrary').className='btn '+(lib?'':'ghost ')+'small';
+  document.getElementById('tplTabMine').className='btn '+(lib?'ghost ':'')+'small';
+  if(lib&&!libTemplates.length)loadTemplateLibrary();
+}
+async function loadTemplateLibrary(){
+  var list=document.getElementById('libList'),msg=document.getElementById('libMsg');
+  list.innerHTML='<p class="muted">Consultando a Biblioteca da Meta...</p>';msg.textContent='';
+  var q=new URLSearchParams({search:document.getElementById('libSearch').value,
+    category:document.getElementById('libCategory').value,language:document.getElementById('libLanguage').value,
+    topic:document.getElementById('libTopic').value,usecase:document.getElementById('libUsecase').value});
+  try{
+    var d=await api(scoped('/api/whatsapp/templates/library?'+q.toString()));
+    libTemplates=d.templates||[];
+    if(!libTemplates.length){list.innerHTML='<p class="muted">Nenhum modelo encontrado com esses filtros. Tente outro idioma ou limpe a busca.</p>';return}
+    msg.textContent=libTemplates.length+' modelo(s) da Meta.';
+    list.innerHTML=libTemplates.map(function(t,i){
+      var body=esc(t.body||'');
+      (t.bodyParams||[]).forEach(function(v,j){body=body.split('{{'+(j+1)+'}}').join('<strong>'+esc(v)+'</strong>')});
+      return '<div class="card" style="box-shadow:none;margin-bottom:10px;padding:16px">'
+      +'<div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap"><strong>'+esc(t.name)+'</strong>'
+      +'<span class="badge neutral">'+esc(t.category)+' · '+esc(t.language)+'</span></div>'
+      +'<div style="background:#e7f6ec;border-radius:12px;padding:12px 14px;margin:10px 0;line-height:1.55;color:#1c2733;white-space:pre-wrap">'
+      +(t.header?'<strong>'+esc(t.header)+'</strong><br>':'')+body
+      +(t.footer?'<br><span style="color:#667">'+esc(t.footer)+'</span>':'')
+      +((t.buttons||[]).map(function(b){return '<div style="text-align:center;border-top:1px solid #cfe6d6;margin-top:10px;padding-top:8px;color:#0e7490;font-weight:800">'+esc(b.text||b.type)+'</div>'}).join(''))
+      +'</div>'
+      +'<div id="libUse-'+i+'" style="display:none"><label>Nome na sua conta</label><input id="libName-'+i+'" value="'+esc(t.name)+'">'
+      +((t.buttons||[]).map(function(b,j){
+          if(b.type==='URL')return '<label>Link do botão "'+esc(b.text||'URL')+'"</label><input id="libBtn-'+i+'-'+j+'" placeholder="https://seusite.com.br/...">';
+          if(b.type==='PHONE_NUMBER'||b.type==='VOICE_CALL')return '<label>Telefone do botão "'+esc(b.text||'Ligar')+'"</label><input id="libBtn-'+i+'-'+j+'" placeholder="+55 31 99999-9999">';
+          return '';
+        }).join(''))
+      +'<button class="btn small" style="margin-top:8px" onclick="useLibraryTemplate('+i+')">Confirmar e criar na minha conta</button></div>'
+      +'<button class="btn small" onclick="document.getElementById(\\'libUse-'+i+'\\').style.display=\\'\\'">Usar este modelo</button>'
+      +'<p id="libMsg-'+i+'" class="muted"></p></div>';
+    }).join('');
+  }catch(e){list.innerHTML='<p class="warn">'+esc(e.message)+'</p>'}
+}
+async function useLibraryTemplate(i){
+  var t=libTemplates[i],msg=document.getElementById('libMsg-'+i);
+  var inputs=(t.buttons||[]).map(function(b,j){
+    var el=document.getElementById('libBtn-'+i+'-'+j),v=el?el.value.trim():'';
+    if(b.type==='URL')return {type:'URL',url:{base_url:v,url_suffix_example:v}};
+    if(b.type==='PHONE_NUMBER'||b.type==='VOICE_CALL')return {type:b.type,phone_number:v};
+    if(b.type==='OTP')return {type:'OTP',otp_type:'COPY_CODE'};
+    return {type:b.type};
+  });
+  try{
+    msg.textContent='Criando na sua conta WhatsApp...';
+    var d=await api(scoped('/api/whatsapp/templates/library/use'),{method:'POST',body:JSON.stringify({
+      libraryTemplateName:t.name,name:document.getElementById('libName-'+i).value,
+      language:t.language,category:t.category,buttonInputs:inputs})});
+    msg.textContent='Modelo "'+d.template.name+'" criado! Status na Meta: '+d.template.status+'. Veja em Meus templates.';
+    toast('Modelo da Biblioteca Meta criado: '+d.template.status);
   }catch(e){msg.textContent=e.message}
 }
 
