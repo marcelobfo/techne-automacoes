@@ -1189,7 +1189,8 @@ function recordUsage(workspace, kind, extra = {}) {
     count: Number(extra.count) || 1, source: extra.source || '', at: now(),
     category: extra.category || '', phoneNumberId: extra.phoneNumberId || '',
     wamid: extra.wamid || '', billable: extra.billable == null ? null : Boolean(extra.billable),
-    pricingModel: extra.pricingModel || '', pricingSource: extra.pricingSource || '' });
+    pricingModel: extra.pricingModel || '', pricingSource: extra.pricingSource || '',
+    recipientKey: extra.recipient ? crypto.createHash('sha256').update(String(extra.recipient).replace(/\D/g,'')).digest('hex').slice(0,16) : (extra.recipientKey || '') });
   db.usage = db.usage.slice(0, 20000);
   saveDb();
 }
@@ -1269,6 +1270,34 @@ function usageSummary(workspaceId, month) {
     else if (u.kind === 'whatsapp_sent') { /* contado por categoria acima, em R$ */ }
     else if (u.kind === 'whatsapp_received') { sum.whatsappReceived += u.count; }
   }
+  // Limite de mensagens (tier Meta): conversas iniciadas pela empresa em
+  // 24h contínuas, estimado por destinatários únicos de templates/disparos
+  // (marketing/utility/auth) nas últimas 24h. Limite editável por workspace
+  // (vale por número); padrão 2.000 p/ Techne Digital (print Meta 24/12/2026),
+  // 250 p/ demais até o admin ajustar pelo Gerenciador do WhatsApp.
+  const wsForTier = (db.workspaces || []).find((w) => w.id === workspaceId);
+  const tierLimit = Math.max(0, Number(wsForTier && wsForTier.usageLimits && wsForTier.usageLimits.whatsappTierLimit) || 0)
+    || (wsForTier && /techne digital/i.test(wsForTier.name || '') ? 2000 : 250);
+  const since24h = Date.now() - 24 * 3600 * 1000;
+  const initiatedByNumber = {};
+  for (const u of (db.usage || [])) {
+    if (u.workspaceId !== workspaceId || u.kind !== 'whatsapp_sent') continue;
+    if (!['marketing','utility','authentication'].includes(u.category)) continue;
+    const t = new Date(u.at).getTime();
+    if (!Number.isFinite(t) || t < since24h) continue;
+    const key = u.phoneNumberId || 'principal';
+    if (!initiatedByNumber[key]) initiatedByNumber[key] = new Set();
+    initiatedByNumber[key].add(u.recipientKey || u.wamid || u.id);
+  }
+  sum.whatsappTier = { limit: tierLimit, used24h: 0, pct: 0, alert80: false, numbers: {} };
+  for (const key of Object.keys(initiatedByNumber)) {
+    const used = initiatedByNumber[key].size;
+    sum.whatsappTier.numbers[key] = { used24h: used, limit: tierLimit,
+      pct: tierLimit ? Math.round(used / tierLimit * 100) : 0 };
+    if (used > sum.whatsappTier.used24h) sum.whatsappTier.used24h = used;
+  }
+  sum.whatsappTier.pct = tierLimit ? Math.round(sum.whatsappTier.used24h / tierLimit * 100) : 0;
+  sum.whatsappTier.alert80 = sum.whatsappTier.pct >= 80;
   sum.aiCostUsd = Math.round(sum.costUsd * 10000) / 10000;
   sum.costUsd = sum.aiCostUsd;
   sum.costBrl = Math.round((sum.costUsd * (prices.usdBrl || 5.4) + sum.whatsappCostBrl) * 100) / 100;
@@ -1886,7 +1915,7 @@ async function sendWhatsAppTemplateReminder(workspace,conv,m,cfg){
       signal:AbortSignal.timeout(15000)});
     const data=await res.json().catch(()=>({}));
     if(res.ok){recordUsage(workspace,'whatsapp_sent',{provider:'whatsapp',category:'utility',
-      phoneNumberId:number.phoneNumberId,wamid:(data.messages&&data.messages[0]&&data.messages[0].id)||''});
+      phoneNumberId:number.phoneNumberId,recipient:to,wamid:(data.messages&&data.messages[0]&&data.messages[0].id)||''});
       return {ok:true,status:'enviado',via:'template'};}
     return {ok:false,status:'falhou',error:friendlyMetaError('whatsapp',data,res.status)};
   }catch(err){return {ok:false,status:'falhou',error:'Falha de rede ao enviar template: '+err.message};}
@@ -2146,7 +2175,7 @@ async function sendWhatsAppDetailed(number, to, message, workspace, category) {
   });
   const data = await res.json().catch(() => ({}));
   if (res.ok && workspace) recordUsage(workspace, 'whatsapp_sent', { provider: 'whatsapp',
-    category: category || 'service', phoneNumberId: number.phoneNumberId,
+    category: category || 'service', phoneNumberId: number.phoneNumberId, recipient: to,
     wamid: (data.messages && data.messages[0] && data.messages[0].id) || '' });
   if (!res.ok) console.error('[whatsapp] envio recusado workspace=' + (workspace ? workspace.slug : '?') + ': ' + graphErrorDetail(data, res.status));
   return { ok: res.ok, status: res.status, data };
@@ -2234,7 +2263,7 @@ async function sendWhatsAppText(workspace, toDigits, message) {
     });
     console.log(`[integracoes] whatsapp workspace=${workspace.slug}: ${ok ? 'ok' : 'HTTP ' + status}`);
     if (ok) recordUsage(workspace, 'whatsapp_sent', { provider: 'whatsapp', category: 'service',
-      phoneNumberId: wa.phoneNumberId, wamid: (data && data.messages && data.messages[0] && data.messages[0].id) || '' });
+      phoneNumberId: wa.phoneNumberId, recipient: to, wamid: (data && data.messages && data.messages[0] && data.messages[0].id) || '' });
     return { ok };
   } catch (err) {
     console.log(`[integracoes] whatsapp workspace=${workspace.slug}: falha (${err.message})`);
@@ -5283,10 +5312,11 @@ async function handleWhatsAppWebhook(payload) {
             existing.pricingModel = String(st.pricing.pricing_model || '');
             existing.pricingSource = 'meta-webhook';
             if (!existing.phoneNumberId) existing.phoneNumberId = phoneNumberId || '';
+            if (!existing.recipientKey && st.recipient_id) existing.recipientKey = crypto.createHash('sha256').update(String(st.recipient_id).replace(/\D/g,'')).digest('hex').slice(0,16);
             saveDb();
           } else if (st.status === 'delivered' || st.status === 'read') {
             recordUsage(foundWs, 'whatsapp_sent', { provider: 'whatsapp', category,
-              phoneNumberId: phoneNumberId || '', wamid: st.id,
+              phoneNumberId: phoneNumberId || '', wamid: st.id, recipient: st.recipient_id || '',
               billable: Boolean(st.pricing.billable),
               pricingModel: String(st.pricing.pricing_model || ''), pricingSource: 'meta-webhook' });
           }
@@ -5734,7 +5764,7 @@ async function sendBroadcast(bc) {
           if (ok) { const d2 = await res.clone().json().catch(() => ({}));
             recordUsage(workspace, 'whatsapp_sent', { provider: 'whatsapp',
               category: String(bc.templateCategory || 'marketing').toLowerCase(),
-              phoneNumberId: number.phoneNumberId,
+              phoneNumberId: number.phoneNumberId, recipient: to,
               wamid: (d2.messages && d2.messages[0] && d2.messages[0].id) || '' }); }
         } else {
           ok = await sendWhatsAppFromNumber(number, to, text, workspace, 'marketing');
@@ -7123,9 +7153,11 @@ async function handleApi(req, res, url) {
         for (const item of body.limits) {
           const w = db.workspaces.find((x) => x.id === item.workspaceId);
           if (!w) continue;
-          w.usageLimits = { monthlyTokens: Math.max(0, Number(item.monthlyTokens) || 0),
+          w.usageLimits = Object.assign({}, w.usageLimits || {}, {
+            monthlyTokens: Math.max(0, Number(item.monthlyTokens) || 0),
             monthlyImages: Math.max(0, Number(item.monthlyImages) || 0),
-            monthlyWhatsapp: Math.max(0, Number(item.monthlyWhatsapp) || 0) };
+            monthlyWhatsapp: Math.max(0, Number(item.monthlyWhatsapp) || 0),
+            whatsappTierLimit: Math.max(0, Number(item.whatsappTierLimit) || 0) });
         }
       }
       audit(user, 'usage.config', 'Preços/limites de uso atualizados.', workspace.id);
@@ -13430,10 +13462,15 @@ async function viewUsage(el){
     +[['marketing','Marketing'],['utility','Utility (lembrete/confirmação)'],['authentication','Autenticação (código)'],['service','Service (resposta em 24h)']].map(function(r){
       var b=tot.waCat[r[0]];return '<tr><td><strong>'+r[1]+'</strong></td><td>'+fmtNum(b.count)+'</td><td>'+fmtNum(b.billable)+'</td><td>'+fmtNum(b.free)+'</td><td>'+fmtBrl(b.costBrl)+'</td></tr>'}).join('')
     +'</tbody></table></div>'
+    +'<h3 style="margin:18px 0 6px">Limite de mensagens do WhatsApp (tier da Meta)</h3>'
+    +'<p class="muted" style="line-height:1.65;margin:0 0 10px">Conversas <strong>iniciadas pela empresa</strong> em 24h contínuas (templates/disparos), estimado por destinatários únicos nas últimas 24h. Escala da Meta: 250 → 2.000 → 10.000 → 100.000 → ilimitado. Techne hoje: <strong>2.000/24h</strong>; próximo nível (10.000) exige conversas de alta qualidade com 1.000 clientes únicos em 7 dias, atualização em até 24h. Ajuste o limite de cada cliente na tabela abaixo conforme o Gerenciador do WhatsApp dele. Alerta a partir de 80%.</p>'
+    +d.workspaces.map(function(w){var t=w.summary.whatsappTier||{limit:0,used24h:0,pct:0};
+      return '<p style="margin:4px 0">'+(t.pct>=80?'⚠️ ':'')+'<strong>'+esc(w.name)+'</strong>: '+fmtNum(t.used24h)+' / '+fmtNum(t.limit)+' conversas iniciadas (24h) — '+t.pct+'%'
+      +(t.pct>=80?' <strong style="color:#b45309">perto do limite do tier: segure disparos novos até liberar janela ou o tier subir.</strong>':'')+'</p>'}).join('')
     +'<p class="muted">Cota service grátis do mês: <strong>'+fmtNum(tot.waFreeUsed)+'</strong> usadas · <strong>'+fmtNum(tot.waFreeRemaining)+'</strong> restantes (1.000 por número). Estourou, service passa a custar R$ 0,035 por entregue, sem parar o atendimento.</p></div>';
   html+='<div class="card" style="margin-top:6px;padding:22px"><h2 style="margin:0 0 16px">Por cliente</h2><div class="table-wrap"><table><thead><tr>'
     +'<th>Cliente</th><th>Plano / IA integrada</th><th>Tokens (entrada/saída)</th><th>Imagens</th><th>WhatsApp env./rec.</th><th>Custo est.</th>'
-    +(isAdmin()?'<th>Limite tokens/mês</th><th>Limite imagens/mês</th><th>Limite WhatsApp/mês</th>':'')
+    +(isAdmin()?'<th>Limite tokens/mês</th><th>Limite imagens/mês</th><th>Limite WhatsApp/mês</th><th>Limite tier WhatsApp/24h</th>':'')
     +'</tr></thead><tbody>';
   d.workspaces.forEach(function(w){var s=w.summary,l=w.limits||{},u=w.aiUsage||{};
     var planCell=u.unlimited?'Sem limite de plano'
@@ -13448,7 +13485,8 @@ async function viewUsage(el){
     if(isAdmin()){
       html+='<td><input data-limit="'+esc(w.id)+':monthlyTokens" type="number" min="0" value="'+(l.monthlyTokens||0)+'" style="width:110px"></td>'
         +'<td><input data-limit="'+esc(w.id)+':monthlyImages" type="number" min="0" value="'+(l.monthlyImages||0)+'" style="width:90px"></td>'
-        +'<td><input data-limit="'+esc(w.id)+':monthlyWhatsapp" type="number" min="0" value="'+(l.monthlyWhatsapp||0)+'" style="width:100px"></td>';
+        +'<td><input data-limit="'+esc(w.id)+':monthlyWhatsapp" type="number" min="0" value="'+(l.monthlyWhatsapp||0)+'" style="width:100px"></td>'
+        +'<td><input data-limit="'+esc(w.id)+':whatsappTierLimit" type="number" min="0" value="'+(l.whatsappTierLimit||(s.whatsappTier?s.whatsappTier.limit:0))+'" style="width:100px"></td>';
     }
     html+='</tr>'});
   html+='</tbody></table></div>'
