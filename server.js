@@ -3821,9 +3821,9 @@ async function fetchScheduleMetrics(workspace, schedule) {
     // Insights: "views" é a métrica atual; conjuntos antigos como reserva.
     const isReel = schedule.type === 'reel';
     const metricSets = [
-      'views,reach,saved,shares',
+      'views,reach,saved,shares','views',
       isReel ? 'plays,reach,saved,shares' : 'impressions,reach,saved',
-      'reach,saved',
+      isReel ? 'plays' : 'impressions','reach,saved','reach',
     ];
     for (const set of metricSets) {
       const ins = await graphFetch(
@@ -3832,7 +3832,7 @@ async function fetchScheduleMetrics(workspace, schedule) {
       if (!ins.ok) { lastError = graphErrorDetail(ins.data, ins.status); continue; }
       const byName = {};
       for (const item of (ins.data && ins.data.data) || []) {
-        const v = item.values && item.values[0] ? item.values[0].value : null;
+        const v = item.total_value && item.total_value.value != null ? item.total_value.value : (item.values && item.values[0] ? item.values[0].value : null);
         byName[item.name] = metricNumber(v);
       }
       if (byName.views != null) metrics.views = byName.views;
@@ -3842,7 +3842,7 @@ async function fetchScheduleMetrics(workspace, schedule) {
       if (byName.saved != null) metrics.saves = byName.saved;
       if (byName.shares != null) metrics.shares = byName.shares;
       gotSomething = true;
-      break;
+      if (metrics.views != null) break;
     }
   } catch (err) {
     lastError = err.message;
@@ -3854,7 +3854,9 @@ async function fetchScheduleMetrics(workspace, schedule) {
   }
   metrics.updatedAt = now();
   schedule.metrics = metrics;
-  schedule.metricsError = '';
+  schedule.metricsError = metrics.views == null
+    ? ('Views ainda não vieram da Meta (' + (lastError || 'sem permissão de insights') + '). Reconecte o Instagram aceitando as permissões e toque em Atualizar métricas.').slice(0, 400)
+    : '';
   schedule.updatedAt = now();
   return { ok: true };
 }
@@ -3866,7 +3868,7 @@ async function refreshWorkspaceMetrics(workspace, { force = false, maxAgeMs = ME
       const when = new Date(sch.publishedAt || sch.scheduledAt).getTime();
       if (!Number.isFinite(when) || when < cutoff) return false;
     }
-    if (!force && sch.metrics && sch.metrics.updatedAt &&
+    if (!force && sch.metrics && sch.metrics.views != null && sch.metrics.updatedAt &&
         Date.now() - new Date(sch.metrics.updatedAt).getTime() < maxAgeMs) return false;
     return true;
   });
