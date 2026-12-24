@@ -7946,7 +7946,9 @@ async function handleApi(req, res, url) {
       const body = await readBody(req);
       const accountId = String(body.accountId || '').trim();
       const ig = normalizeInstagram(workspace.instagram);
-      const chosen = (ig.availableAccounts || []).find((a) => String(a.id) === accountId);
+      const alreadyHere = instagramAccountsOf(workspace).find((a) => String(a.accountId) === accountId);
+      const chosen = (ig.availableAccounts || []).find((a) => String(a.id) === accountId) ||
+        (alreadyHere ? { id: alreadyHere.accountId, username: alreadyHere.username || '' } : null);
       if (!chosen) return sendJson(res, 404, { ok: false, error: 'Conta não está entre as disponíveis neste espaço.' });
       const conflict = instagramConflictWorkspace(workspace, accountId);
       if (conflict) return sendJson(res, 409, { ok: false, error: 'Essa conta do Instagram já está conectada a outro cliente.' });
@@ -8469,22 +8471,32 @@ async function handleInstagramCallback(req, res, url) {
   try {
     const result = await exchangeInstagramCode(code);
     if (!result.accounts.length) return fail('conta-nao-identificada');
-    const [first, ...rest] = result.accounts;
-    const conflict = instagramConflictWorkspace(workspace, first.id);
-    if (conflict) return fail('conta-ja-conectada-a-outro-cliente');
+    // A Meta devolve todas as contas autorizadas, em qualquer ordem.
+    // Conta já neste workspace é reconexão: atualiza token/permissões e
+    // nunca bloqueia, mesmo que outra conta da lista esteja em outro
+    // workspace (ex.: conta de teste). Conflito só barra conta nova aqui.
+    const existingIds = new Set(instagramAccountsOf(workspace).map((a) => String(a.accountId)));
+    const ordered = [...result.accounts].sort((a, b) =>
+      Number(existingIds.has(String(b.id))) - Number(existingIds.has(String(a.id))));
+    const connectable = ordered.filter((acc) =>
+      existingIds.has(String(acc.id)) || !instagramConflictWorkspace(workspace, acc.id));
+    if (!connectable.length) return fail('conta-ja-conectada-a-outro-cliente');
+    const [first, ...rest] = connectable;
     const hadAccounts = instagramAccountsOf(workspace).length > 0;
-    let added = 0;
-    for (const acc of result.accounts) {
+    const connected = [];
+    for (const acc of connectable) {
       try {
         addInstagramAccount(workspace, { ...emptyInstagram(), status: 'connected',
           accountId: String(acc.id), username: acc.username || '',
-          accessToken: result.accessToken, method: 'oauth', connectedAt: now() }, !hadAccounts && added === 0);
-        added++;
-      } catch (err) { if (!added) return fail('limite-de-contas-do-plano'); break; }
+          accessToken: result.accessToken, method: 'oauth', connectedAt: now() },
+          !hadAccounts && connected.length === 0);
+        connected.push(acc);
+      } catch (err) { if (!connected.length) return fail('limite-de-contas-do-plano'); break; }
     }
+    const added = connected.length;
     workspace.instagram.availableAccounts = rest.slice(Math.max(0, added - 1))
       .map((a) => ({ id: String(a.id), username: a.username || '' }));
-    for (const acc of result.accounts.slice(0, added)) {
+    for (const acc of connected) {
       await subscribeInstagramWebhooks(workspace, String(acc.id));
     }
     // availableAccounts mora na conta principal da lista; a cópia legada
