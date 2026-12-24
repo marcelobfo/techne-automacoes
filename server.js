@@ -2291,9 +2291,9 @@ const TECHNE_DEFAULT_TEMPLATES=[
  {name:'cadastro_confirmado',category:'UTILITY',language:'pt_BR',label:'Cadastro confirmado',
   text:'Olá, {{1}}! Seu cadastro na Techne Automações para {{2}} foi feito com sucesso. Acesse sua conta por este link: {{3}} Se precisar definir ou trocar sua senha, use a opção Esqueci minha senha na tela de entrada, pelo link seguro enviado ao seu e-mail.'},
  {name:'pagamento_confirmado',category:'UTILITY',language:'pt_BR',label:'Pagamento confirmado',
-  text:'Olá, {{1}}! O pagamento da {{2}} foi confirmado e sua conta Techne Automações está ativa. Acesse por aqui: {{3}}'},
+  text:'Olá, {{1}}! O pagamento da {{2}} foi confirmado e sua conta Techne Automações está ativa. Acesse por este link: {{3}} para entrar na sua conta.'},
  {name:'lembrete_reuniao',category:'UTILITY',language:'pt_BR',label:'Lembrete de reunião',
-  text:'Olá, {{1}}! Lembrete da sua reunião em {{2}} às {{3}}. Para participar, entre por este link: {{4}}'}];
+  text:'Olá, {{1}}! Lembrete da sua reunião em {{2}} às {{3}}. Para participar, entre por este link: {{4}} no horário combinado.'}];
 async function sendWhatsAppTemplateMessage(workspace,number,to,templateName,language,params,category){
   const digits=String(to||'').replace(/\D/g,'');
   if(!number||!number.phoneNumberId||!number.token) return {ok:false,error:'Número de WhatsApp não configurado.'};
