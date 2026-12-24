@@ -142,6 +142,7 @@ function emptyIntegrations() {
     asaas: { apiKey: '', environment: 'sandbox', webhookToken: '' },
     googlePlaces: { apiKey: '' },
     emailSmtp: { host: '', port: 587, secure: false, user: '', pass: '', from: '' },
+    messaging: { whatsappEnabled: true },
     quickReplies: ['Olá! Como posso ajudar?', 'Obrigado pelo contato! Já te respondo.', 'Pode me passar seu WhatsApp com DDD?'],
     followUp: { enabled: false, hours: 4, message: 'Oi {nome}! Passando para saber se ainda posso te ajudar. 😊' },
     businessHours: { enabled: false, start: '08:00', end: '18:00', days: [1, 2, 3, 4, 5],
@@ -204,6 +205,7 @@ function normalizeIntegrations(raw) {
     asaas: { ...base.asaas, ...(raw.asaas || {}) },
     googlePlaces: { ...base.googlePlaces, ...(raw.googlePlaces || {}) },
     emailSmtp: { ...base.emailSmtp, ...(raw.emailSmtp || {}) },
+    messaging: { whatsappEnabled: !(raw.messaging && raw.messaging.whatsappEnabled === false) },
     quickReplies: Array.isArray(raw.quickReplies) ? raw.quickReplies.map((q) => String(q).slice(0, 500)).slice(0, 20) : base.quickReplies,
     followUp: { ...base.followUp, ...(raw.followUp || {}) },
     businessHours: { ...base.businessHours, ...(raw.businessHours || {}),
@@ -254,6 +256,7 @@ function publicIntegrations(workspace) {
       channels: { instagram: true, comments: false, whatsapp: false, messenger: false, ...(it.ai.channels || {}) },
       accountKeys: Array.isArray(it.ai.accountKeys) ? it.ai.accountKeys : [],
       configured: Boolean(it.ai.enabled && resolveAi(workspace).apiKey) },
+    messaging: { whatsappEnabled: it.messaging.whatsappEnabled !== false },
     quickReplies: it.quickReplies || [], followUp: it.followUp, businessHours: it.businessHours,
     asaas: { environment: it.asaas.environment || 'sandbox', hasApiKey: Boolean(it.asaas.apiKey),
       hasWebhookToken: Boolean(it.asaas.webhookToken), configured: Boolean(it.asaas.apiKey),
@@ -522,6 +525,14 @@ function ensureStateShape() {
   if (!Number.isFinite(db.settings.privacy.retentionAfterCancellationDays)) {
     db.settings.privacy.retentionAfterCancellationDays = 30;
   }
+  if (!db.settings.platformWhatsApp || typeof db.settings.platformWhatsApp !== 'object') db.settings.platformWhatsApp = {};
+  const pw = db.settings.platformWhatsApp;
+  if (typeof pw.enabled !== 'boolean') pw.enabled = false;
+  for (const k of ['phoneNumberId','wabaId','language']) if (typeof pw[k] !== 'string') pw[k] = k==='language'?'pt_BR':'';
+  if (!pw.templates || typeof pw.templates !== 'object') pw.templates = {};
+  pw.templates.signup = pw.templates.signup || 'cadastro_confirmado';
+  pw.templates.payment = pw.templates.payment || 'pagamento_confirmado';
+  pw.templates.reminder = pw.templates.reminder || 'lembrete_reuniao';
   ensureEmailTemplates();
   for (const u of db.users || []) {
     if (u.role === 'client' && !['owner', 'attendant', 'viewer'].includes(u.clientRole)) u.clientRole = 'owner';
@@ -1921,11 +1932,15 @@ async function sendWhatsAppTemplateReminder(workspace,conv,m,cfg){
   }catch(err){return {ok:false,status:'falhou',error:'Falha de rede ao enviar template: '+err.message};}
 }
 async function sendParticipantChannelReminder(workspace,m,cfg,text){
+  if(!whatsappMessagingEnabled(workspace)&&String(m.channel||'').toLowerCase()==='whatsapp')
+    return {channel:'whatsapp',ok:false,status:'nao_enviado',error:'WhatsApp desligado neste workspace (só e-mail).'};
   const conv=meetingConversation(m);
   let channel=String(m.channel||(conv&&conv.channel)||'').toLowerCase();
   if(channel==='direct'||channel==='comment') channel='instagram';
   if(!['whatsapp','instagram','messenger'].includes(channel)) channel=m.phone?'whatsapp':'';
   if(!channel) return {channel:'mensagem',ok:false,status:'nao_enviado',error:'Participante sem canal de mensagem.'};
+  if(channel==='whatsapp'&&!whatsappMessagingEnabled(workspace))
+    return {channel,ok:false,status:'nao_enviado',error:'WhatsApp desligado neste workspace (só e-mail).'};
   if(channel==='whatsapp'&&!conv&&m.phone){
     // Sem conversa registrada não há janela de 24h conhecida: só template.
     if(cfg.templateName) return {channel,...await sendWhatsAppTemplateReminder(workspace,null,m,cfg)};
@@ -2271,6 +2286,67 @@ async function sendWhatsAppText(workspace, toDigits, message) {
   }
 }
 
+function whatsappMessagingEnabled(workspace){return getIntegrations(workspace).messaging.whatsappEnabled!==false;}
+const TECHNE_DEFAULT_TEMPLATES=[
+ {name:'cadastro_confirmado',category:'UTILITY',language:'pt_BR',label:'Cadastro confirmado',
+  text:'Olá, {{1}}! Seu cadastro na Techne Automações para {{2}} foi feito com sucesso. Acesse sua conta por este link: {{3}} Se precisar definir ou trocar sua senha, use a opção Esqueci minha senha na tela de entrada, pelo link seguro enviado ao seu e-mail.'},
+ {name:'pagamento_confirmado',category:'UTILITY',language:'pt_BR',label:'Pagamento confirmado',
+  text:'Olá, {{1}}! O pagamento da {{2}} foi confirmado e sua conta Techne Automações está ativa. Acesse por aqui: {{3}}'},
+ {name:'lembrete_reuniao',category:'UTILITY',language:'pt_BR',label:'Lembrete de reunião',
+  text:'Olá, {{1}}! Lembrete da sua reunião em {{2}} às {{3}}. Para participar, entre por este link: {{4}}'}];
+async function sendWhatsAppTemplateMessage(workspace,number,to,templateName,language,params,category){
+  const digits=String(to||'').replace(/\D/g,'');
+  if(!number||!number.phoneNumberId||!number.token) return {ok:false,error:'Número de WhatsApp não configurado.'};
+  if(!digits) return {ok:false,error:'Destinatário sem WhatsApp.'};
+  if(!templateName) return {ok:false,error:'Template não configurado.'};
+  const dest=digits.length<=11?'55'+digits:digits;
+  try{
+    const res=await fetch(`${META_GRAPH_BASE}/${GRAPH_API_VERSION}/${encodeURIComponent(number.phoneNumberId)}/messages`,{
+      method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+number.token},
+      body:JSON.stringify({messaging_product:'whatsapp',to:dest,type:'template',
+        template:{name:templateName,language:{code:language||'pt_BR'},
+          components:[{type:'body',parameters:(params||[]).map((t)=>({type:'text',text:String(t==null?'':t).slice(0,500)}))}]}}),
+      signal:AbortSignal.timeout(15000)});
+    const data=await res.json().catch(()=>({}));
+    if(res.ok){ if(workspace) recordUsage(workspace,'whatsapp_sent',{provider:'whatsapp',
+      category:String(category||'utility').toLowerCase(),phoneNumberId:number.phoneNumberId,recipient:dest,
+      wamid:(data.messages&&data.messages[0]&&data.messages[0].id)||''});
+      return {ok:true,wamid:(data.messages&&data.messages[0]&&data.messages[0].id)||''};}
+    return {ok:false,error:friendlyMetaError('whatsapp',data,res.status)};
+  }catch(err){return {ok:false,error:'Falha de rede ao enviar template: '+err.message};}
+}
+function platformWhatsAppSettings(){ensureStateShape();return db.settings.platformWhatsApp;}
+function platformWhatsAppNumber(){
+  const cfg=platformWhatsAppSettings();
+  const adminWs=db.workspaces.find((w)=>w.isAdminWorkspace)||db.workspaces.find((w)=>w.id===TECHNE_WORKSPACE_ID);
+  if(!adminWs) return {cfg,adminWs:null,number:null};
+  const numbers=allWhatsAppNumbers(adminWs,true);
+  const number=numbers.find((n)=>cfg.phoneNumberId&&n.phoneNumberId===cfg.phoneNumberId)||
+    numbers.find((n)=>cfg.wabaId&&n.wabaId===cfg.wabaId)||numbers[0]||null;
+  return {cfg,adminWs,number};
+}
+async function sendPlatformWhatsApp(kind,to,params,workspace){
+  const {cfg,adminWs,number}=platformWhatsAppNumber();
+  if(!cfg.enabled) return {ok:false,skipped:true,error:'Mensagens WhatsApp da plataforma desligadas.'};
+  const templateName=cfg.templates[kind]||'';
+  if(!templateName) return {ok:false,error:'Template da plataforma não configurado para '+kind+'.'};
+  if(!number) return {ok:false,error:'Número WhatsApp da Techne não configurado em Integrações.'};
+  const r=await sendWhatsAppTemplateMessage(adminWs,number,to,templateName,cfg.language,params,'utility');
+  audit(null,r.ok?'platform.whatsapp_sent':'platform.whatsapp_failed',
+    'WhatsApp da plataforma ('+kind+', template '+templateName+') '+(r.ok?'enviado.':'não enviado: '+r.error),
+    workspace?workspace.id:(adminWs&&adminWs.id));
+  return r;
+}
+async function notifySignupWelcome(ws,user,company,phone){
+  const link=appBaseUrl()+'/';
+  const r=await sendPlatformWhatsApp('signup',phone||user.phone||'',
+    [(user.name||'').split(' ')[0]||user.name||'cliente',company||ws.name,link],ws);
+  ws.signupMessage={channel:r.ok?'whatsapp':'email',status:r.ok?'enviado':'fallback_email',
+    error:r.ok?'':(r.error||''),at:now()};
+  if(!r.ok) await sendTemplateMail('welcome',user.email,{nome:user.name,empresa:company||ws.name,link});
+  saveDb(); return r;
+}
+
 /* ================================================================== */
 /* 5. Motor de fluxos                                                  */
 /* ================================================================== */
@@ -2509,11 +2585,20 @@ async function runFlow(conv) {
         });
       }
       advance();
-    } else if (step.type === 'whatsapp') {
+    } else if (step.type === 'whatsapp' || step.type === 'whatsapp_template') {
       const ws = db.workspaces.find((w) => w.id === conv.workspaceId);
-      const d = conv.state.data || {};
-      if (ws && d.whatsapp) {
+      const d = { ...(conv.state.data || {}), empresa: ws ? ws.name : '' };
+      if (ws && !whatsappMessagingEnabled(ws)) {
+        console.log('[fluxo] WhatsApp desligado neste workspace; passo pulado (só e-mail).');
+      } else if (ws && d.whatsapp && step.type === 'whatsapp') {
         void sendWhatsAppText(ws, d.whatsapp, renderText(step.text, d));
+      } else if (ws && d.whatsapp) {
+        const number = allWhatsAppNumbers(ws).find((n) => n.id === step.whatsappNumberId) || allWhatsAppNumbers(ws)[0];
+        const params = (Array.isArray(step.params) && step.params.length ? step.params : ['{nome}'])
+          .map((x) => renderText(x, d) || 'cliente');
+        void sendWhatsAppTemplateMessage(ws, number, d.whatsapp, step.templateName,
+          step.templateLanguage || 'pt_BR', params, step.templateCategory || 'utility')
+          .then((r) => console.log('[fluxo-template] workspace=' + ws.slug + ' ' + (r.ok ? 'ok' : r.error)));
       }
       advance();
     } else if (step.type === 'email') {
@@ -4061,7 +4146,7 @@ function clientIp(req) {
 function sanitizeCampaign(input, workspaceId, existing) {
   const triggerType = input.trigger && input.trigger.type === 'comment' ? 'comment' : 'direct';
   const types = ['message', 'collect', 'tag', 'link', 'whatsapp', 'webhook', 'sheets',
-    'zapier', 'crm', 'ai', 'calendar', 'save', 'setfield', 'email'];
+    'zapier', 'crm', 'ai', 'calendar', 'save', 'setfield', 'email', 'whatsapp_template'];
   const steps = Array.isArray(input.steps) ? input.steps.slice(0, 30).map((s, i) => {
     if (!s || typeof s !== 'object') return { id: 'step-' + i, type: 'message', text: '', buttons: [] };
     const step = {
@@ -4079,6 +4164,14 @@ function sanitizeCampaign(input, workspaceId, existing) {
     } else if (step.type === 'link' || step.type === 'calendar') {
       step.text = String(s.text || '').slice(0, 1000);
       step.url = String(s.url || '').slice(0, 500);
+    } else if (step.type === 'whatsapp_template') {
+      step.templateName = String(s.templateName || '').trim().toLowerCase().replace(/[^a-z0-9_]/g, '_').slice(0, 120);
+      step.templateLanguage = String(s.templateLanguage || 'pt_BR').trim().slice(0, 20) || 'pt_BR';
+      step.templateCategory = ['MARKETING','UTILITY','AUTHENTICATION'].includes(String(s.templateCategory||'').toUpperCase())
+        ? String(s.templateCategory).toUpperCase() : 'UTILITY';
+      step.whatsappNumberId = String(s.whatsappNumberId || '').slice(0, 64);
+      step.params = (Array.isArray(s.params) ? s.params : ['{nome}']).map((x) => String(x).slice(0, 500)).slice(0, 10);
+      step.text = String(s.text || '').slice(0, 1000);
     } else if (step.type === 'whatsapp' || step.type === 'ai') {
       step.text = String(s.text || s.prompt || '').slice(0, 1000);
       step.prompt = String(s.prompt || s.text || '').slice(0, 1000);
@@ -4821,8 +4914,19 @@ function applyPaymentStatus(workspace, payment, event) {
     if (!rec || !rec[flag]) {
       if (rec) rec[flag] = now();
       const owner = workspaceOwnerUser(workspace);
-      if (owner) {
-        void sendTemplateMail(paid ? 'paymentConfirmed' : 'paymentOverdue', owner.email, {
+      if (owner && paid) {
+        void (async () => {
+          const r = await sendPlatformWhatsApp('payment', owner.phone || workspace.contactPhone || '',
+            [(owner.name || '').split(' ')[0] || 'cliente', workspace.name, appBaseUrl() + '/'], workspace);
+          if (!r.ok) await sendTemplateMail('paymentConfirmed', owner.email, {
+            nome: owner.name || '', empresa: workspace.name,
+            valor: formatBRL(payment.value != null ? payment.value : sub.value),
+            vencimento: formatDateBR(payment.dueDate || sub.nextDueDate),
+            link: payment.invoiceUrl || (appBaseUrl() + '/') });
+          saveDb();
+        })();
+      } else if (owner) {
+        void sendTemplateMail('paymentOverdue', owner.email, {
           nome: owner.name || '', empresa: workspace.name,
           valor: formatBRL(payment.value != null ? payment.value : sub.value),
           vencimento: formatDateBR(payment.dueDate || sub.nextDueDate),
@@ -5734,6 +5838,10 @@ async function sendBroadcast(bc) {
   if (!workspace) { bc.status = 'erro'; bc.error = 'Workspace não encontrado.'; return; }
   const block = workspaceBlockInfo(workspace);
   if (block) { bc.status = 'erro'; bc.error = block.message; saveDb(); return; }
+  if (bc.channel === 'whatsapp' && !whatsappMessagingEnabled(workspace)) {
+    bc.status = 'erro'; bc.error = 'Recursos de mensagem WhatsApp desligados neste workspace (só e-mail). Ligue em Integrações → WhatsApp.';
+    saveDb(); return;
+  }
   bc.status = 'enviando';
   saveDb();
   const bcTags = Array.isArray(bc.tags) && bc.tags.length ? bc.tags : (bc.tag ? [bc.tag] : []);
@@ -6121,8 +6229,7 @@ async function handleApi(req, res, url) {
         `Aceite dos Termos/Privacidade (versão ${consent.termsVersion}) registrado no cadastro de "${company}".`,
         ws.id);
       saveDb();
-      void sendTemplateMail('welcome', valid.email,
-        { nome: valid.name, empresa: company, link: appBaseUrl() + '/' });
+      void notifySignupWelcome(ws, clientUser, company, phone);
       return sendJson(res, 201, { ok: true, checkoutUrl,
         message: 'Cadastro criado! Conclua o pagamento para ativar sua conta.' });
     } catch (err) {
@@ -6432,6 +6539,36 @@ async function handleApi(req, res, url) {
     return sendJson(res, 404, { ok: false, error: 'Rota não encontrada.' });
   }
 
+  if (resource === 'admin' && parts[2] === 'platform-whatsapp') {
+    if (user.role !== 'admin') return sendJson(res, 403, { ok: false, error: 'Apenas o administrador.' });
+    const { cfg, adminWs, number } = platformWhatsAppNumber();
+    if (req.method === 'GET') {
+      return sendJson(res, 200, { config: cfg,
+        numbers: adminWs ? allWhatsAppNumbers(adminWs, true).map((n) => ({ id: n.id, label: n.label || '',
+          displayPhone: n.displayPhone || '', verifiedName: n.verifiedName || '',
+          phoneNumberId: n.phoneNumberId, wabaId: n.wabaId || '', configured: Boolean(n.token) })) : [],
+        activeNumber: number ? { phoneNumberId: number.phoneNumberId, wabaId: number.wabaId || '',
+          displayPhone: number.displayPhone || '' } : null,
+        defaultTemplates: TECHNE_DEFAULT_TEMPLATES });
+    }
+    if (req.method === 'PUT') {
+      const body = await readBody(req);
+      cfg.enabled = body.enabled === true;
+      cfg.phoneNumberId = String(body.phoneNumberId || '').trim().slice(0, 64);
+      cfg.wabaId = String(body.wabaId || '').trim().slice(0, 64);
+      cfg.language = String(body.language || 'pt_BR').trim().slice(0, 20) || 'pt_BR';
+      const t = body.templates || {};
+      for (const k of ['signup','payment','reminder']) {
+        if (t[k] != null) cfg.templates[k] = String(t[k]).trim().toLowerCase().replace(/[^a-z0-9_]/g, '_').slice(0, 120);
+      }
+      audit(user, 'settings.platform_whatsapp_updated',
+        'Mensagens WhatsApp da plataforma ' + (cfg.enabled ? 'ligadas' : 'desligadas (só e-mail)') + '.');
+      saveDb();
+      return sendJson(res, 200, { ok: true, config: cfg });
+    }
+    return sendJson(res, 404, { ok: false, error: 'Rota não encontrada.' });
+  }
+
   if (resource === 'admin' && parts[2] === 'smtp') {
     if (user.role !== 'admin') return sendJson(res, 403, { ok: false, error: 'Apenas o administrador.' });
     const smtp = smtpSettings();
@@ -6687,6 +6824,33 @@ async function handleApi(req, res, url) {
     }
     if (!number.token) {
       return sendJson(res, 400, { ok: false, error: 'Configure o token do WhatsApp em Integrações → WhatsApp para usar templates e a Biblioteca da Meta.' });
+    }
+    if (parts[3] === 'defaults' && req.method === 'GET') {
+      return sendJson(res, 200, { ok: true, templates: TECHNE_DEFAULT_TEMPLATES });
+    }
+    if (parts[3] === 'defaults' && parts[4] === 'create' && req.method === 'POST') {
+      const body = await readBody(req);
+      const wanted = Array.isArray(body.names) && body.names.length ? body.names : TECHNE_DEFAULT_TEMPLATES.map((t) => t.name);
+      const results = [];
+      for (const tpl of TECHNE_DEFAULT_TEMPLATES.filter((t) => wanted.includes(t.name))) {
+        try {
+          const r = await fetch(`https://graph.facebook.com/${GRAPH_API_VERSION}/${encodeURIComponent(number.wabaId)}/message_templates`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + number.token },
+            body: JSON.stringify({ name: tpl.name, category: tpl.category, language: tpl.language,
+              components: [{ type: 'BODY', text: tpl.text,
+                example: { body_text: [[...tpl.text.matchAll(/\{\{(\d+)\}\}/g)].map((m) =>
+                  ['Marcelo','Techne Digital','https://automacoes.technedigital.com.br/','https://automacoes.technedigital.com.br/'][Number(m[1])-1] || 'exemplo')] } }] }),
+            signal: AbortSignal.timeout(20000) });
+          const data = await r.json().catch(() => ({}));
+          if (r.ok) results.push({ name: tpl.name, ok: true, status: data.status || 'PENDING' });
+          else results.push({ name: tpl.name, ok: false, status: 'ERRO',
+            error: (data.error && (data.error.error_user_msg || data.error.message)) || ('HTTP ' + r.status) });
+        } catch (err) { results.push({ name: tpl.name, ok: false, status: 'ERRO', error: err.message }); }
+      }
+      audit(user, 'whatsapp.default_templates_created',
+        'Modelos padrão Techne enviados à Meta: ' + results.map((x) => x.name + '=' + x.status).join(', ') + '.', workspace.id);
+      saveDb();
+      return sendJson(res, 200, { ok: results.some((x) => x.ok), results });
     }
     // Biblioteca de Modelos da Meta: GET /message_template_library
     if (parts[3] === 'library' && req.method === 'GET') {
@@ -7516,8 +7680,7 @@ async function handleApi(req, res, url) {
       db.campaigns.push(...starterCampaigns(ws.id, workspaceName));
       audit(user, 'admin.client_created', `Cliente "${workspaceName}" criado com usuário ${valid.email}.`, ws.id);
       saveDb();
-      void sendTemplateMail('welcome', valid.email,
-        { nome: valid.name, empresa: workspaceName, link: appBaseUrl() + '/' });
+      void notifySignupWelcome(ws, clientUser, workspaceName, valid.phone || body.phone || '');
       return sendJson(res, 201, { client: { ...publicWorkspace(ws), users: [publicUser(clientUser)] } });
     }
     if (parts[2] === 'clients' && parts[3]) {
@@ -8339,7 +8502,7 @@ async function handleApi(req, res, url) {
     if (req.method === 'GET' && !parts[2]) {
       const pub = publicIntegrations(workspace);
       const limited = clientRoleOf(user) === 'owner'
-        ? { whatsapp: pub.whatsapp, asaas: pub.asaas, emailSmtp: pub.emailSmtp, googlePlaces: pub.googlePlaces, quickReplies: pub.quickReplies }
+        ? { whatsapp: pub.whatsapp, messaging: pub.messaging, asaas: pub.asaas, emailSmtp: pub.emailSmtp, googlePlaces: pub.googlePlaces, quickReplies: pub.quickReplies }
         : { quickReplies: pub.quickReplies };
       return sendJson(res, 200, { integrations: isAdminUser ? pub : limited });
     }
@@ -8397,6 +8560,7 @@ async function handleApi(req, res, url) {
         : { whatsapp: clientRoleOf(user) === 'owner' ? rawBody.whatsapp : undefined,
             asaas: rawBody.asaas, quickReplies: rawBody.quickReplies,
             googlePlaces: clientRoleOf(user) === 'owner' ? rawBody.googlePlaces : undefined,
+            messaging: clientRoleOf(user) === 'owner' ? rawBody.messaging : undefined,
             emailSmtp: clientRoleOf(user) === 'owner' ? rawBody.emailSmtp : undefined };
       const it = getIntegrations(workspace);
       const changed = [];
@@ -8430,6 +8594,10 @@ async function handleApi(req, res, url) {
             token: String(n.token || '').trim() || old.token || '', displayPhone: old.displayPhone || '', verifiedName: old.verifiedName || '', method: old.method || 'manual', connectedAt: old.connectedAt || null };
         }).filter((n) => n.phoneNumberId);
         changed.push('whatsapp');
+      }
+      if (body.messaging && typeof body.messaging === 'object') {
+        it.messaging.whatsappEnabled = body.messaging.whatsappEnabled !== false;
+        changed.push('messaging');
       }
       if (body.crmProviders && typeof body.crmProviders === 'object') {
         const cp = body.crmProviders;
@@ -9857,11 +10025,6 @@ const PAGE = `<!doctype html>
   #login .hero-pix .pix-btn{background:var(--lp-lime);color:#0a0a0a}
   #login .hero-sale{background:rgba(204,255,0,.1);border-color:rgba(204,255,0,.35);color:var(--lp-lime)}
   #login .hero-sale span{color:var(--lp-muted)}
-  /* prova social */
-  .lp-social{margin:56px auto 0;text-align:center}
-  .lp-social p{color:var(--lp-muted);font-size:12px;font-weight:800;letter-spacing:.18em;text-transform:uppercase;margin:0 0 18px}
-  .lp-logos{display:flex;flex-wrap:wrap;justify-content:center;gap:16px 44px;opacity:.55;
-    font-family:'Space Grotesk',sans-serif;font-weight:700;font-size:19px;color:#d4d4d8;filter:grayscale(1)}
   /* cards glass + spotlight + hover */
   #login .example,#login .benefit,#login .pain,#login .demo-legend>div,#login .plan-card,
   #login .faq details,.lp-bento-card,.lp-step{position:relative;background:var(--lp-card);
@@ -9948,6 +10111,18 @@ const PAGE = `<!doctype html>
   #login .cookie-banner{background:rgba(10,10,12,.88);backdrop-filter:blur(16px);border-top:1px solid var(--lp-line)}
   #login .cookie-banner p{color:var(--lp-muted)}#login .cookie-banner a{color:var(--lp-lime)}
   .cookie-banner{background:rgba(10,10,12,.9)!important;color:#F4F4F5}
+  /* cards: título (+ bolinha) em cima, texto abaixo — desktop e mobile */
+  #login .demo-legend>div{display:flex;flex-direction:column;align-items:stretch;gap:10px}
+  #login .lp-card-head{display:flex;align-items:center;gap:10px}
+  #login .lp-card-head b{margin:0}
+  #login .demo-legend .n{margin:0}
+  #login .demo-legend b{display:block;margin:0 0 6px;line-height:1.35}
+  #login .demo-legend span{display:block;line-height:1.55}
+  #login .example,#login .benefit,#login .pain,.lp-bento-card,.lp-step,.lp-svc{display:block;text-align:left}
+  #login .example b,#login .benefit b,#login .pain b{display:block;margin:0 0 8px;line-height:1.35}
+  #login .example p,#login .benefit p{margin:0;line-height:1.6}
+  .lp-bento-card h3,.lp-step h3,.lp-svc h3{display:block}
+  @media(max-width:640px){#login .demo-legend>div{gap:8px}}
   /* reveal on scroll (JS adiciona .lp-in) */
   .lp-reveal{opacity:0;transform:translateY(28px) scale(.96);
     transition:opacity .7s ease,transform .7s cubic-bezier(.22,.8,.3,1)}
@@ -10021,16 +10196,12 @@ const PAGE = `<!doctype html>
     </div>
 
 
-    <div class="lp-social" aria-label="Empresas que confiam">
-      <p>Times de tecnologia e vendas já automatizam com a Techne</p>
-      <div class="lp-logos"><span>NEXA◆</span><span>orbita.</span><span>VERTEX</span><span>lumina®</span><span>KAIRO</span><span>pulso_</span></div>
-    </div>
     <div class="demo" aria-label="Como a automação trabalha">
       <div class="demo-legend">
-        <div><span class="n">1</span><div><b>Comentário com palavra-chave</b><span>“EU QUERO”, “AGENTE” ou a palavra que você definir.</span></div></div>
-        <div><span class="n">2</span><div><b>Direct automático com botões</b><span>Resposta em segundos, mesmo fora do horário comercial.</span></div></div>
-        <div><span class="n">3</span><div><b>Lead organizado</b><span>Nome, WhatsApp e e-mail coletados, com tags e origem.</span></div></div>
-        <div><span class="n">4</span><div><b>Conteúdo agendado</b><span>Reels e posts publicados sozinhos no horário programado.</span></div></div>
+        <div><div class="lp-card-head"><span class="n">1</span><b>Comentário com palavra-chave</b></div><span>“EU QUERO”, “AGENTE” ou a palavra que você definir.</span></div>
+        <div><div class="lp-card-head"><span class="n">2</span><b>Direct automático com botões</b></div><span>Resposta em segundos, mesmo fora do horário comercial.</span></div>
+        <div><div class="lp-card-head"><span class="n">3</span><b>Lead organizado</b></div><span>Nome, WhatsApp e e-mail coletados, com tags e origem.</span></div>
+        <div><div class="lp-card-head"><span class="n">4</span><b>Conteúdo agendado</b></div><span>Reels e posts publicados sozinhos no horário programado.</span></div>
       </div>
     </div>
 
@@ -11300,10 +11471,29 @@ function goIntegrationsSmtp(){
       setTimeout(function(){inp.focus()},350);}
     else if(tries>20)clearInterval(iv);},200);
 }
+async function loadFlowTemplates(){
+  state.waTemplatesLoading=true;
+  try{var d=await api(scoped('/api/whatsapp/templates'));state.waTemplates=d.templates||[];state.waTemplatesError='';}
+  catch(e){state.waTemplates=[];state.waTemplatesError=e.message;}
+  state.waTemplatesLoading=false;state.waTemplatesLoaded=true;
+  if(state.editing)render();
+}
+function pickFlowTemplate(i,name){
+  var t=(state.waTemplates||[]).filter(function(x){return x.name===name})[0];
+  var st=state.editing.steps[i];
+  st.templateName=name;
+  if(t){st.templateCategory=t.category||'UTILITY';st.templateLanguage=t.language||'pt_BR';
+    var body=((t.components||[]).filter(function(c){return c.type==='BODY'})[0]||{}).text||'';
+    var vars=body.match(/\{\{\d+\}\}/g)||[];
+    var defaults=['{nome}','{empresa}','{email}','{whatsapp}'];
+    st.params=vars.map(function(_,k){return (st.params&&st.params[k])||defaults[k]||'{nome}'});
+    if(!st.params.length)st.params=['{nome}'];}
+  render();
+}
 function stepFields(step,i){
   var type='<label>Tipo do passo</label><select onchange="setStepType('+i+',this.value)">'
     +[['message','💬 Mensagem'],['collect','✎ Coletar dado'],['tag','🏷 Aplicar tag'],['link','↗ Mensagem final com link'],
-      ['whatsapp','🟢 Enviar WhatsApp'],['webhook','⇄ Webhook'],['sheets','▦ Google Sheets'],['zapier','⚡ Zapier / Make'],
+      ['whatsapp','🟢 Enviar WhatsApp'],['whatsapp_template','🟢 Enviar template WhatsApp'],['webhook','⇄ Webhook'],['sheets','▦ Google Sheets'],['zapier','⚡ Zapier / Make'],
       ['crm','◎ CRM / e-mail marketing'],['email','✉ Enviar e-mail'],['ai','✦ Agente de IA responde'],['calendar','▤ Link de agendamento'],
       ['setfield','✎ Salvar dado no lead']]
       .map(function(o){return '<option value="'+o[0]+'"'+(step.type===o[0]?' selected':'')+'>'+o[1]+'</option>'}).join('')+'</select>';
@@ -11322,6 +11512,23 @@ function stepFields(step,i){
   }else if(step.type==='whatsapp'){
     body='<p class="muted" style="line-height:1.6">Envia pelo WhatsApp oficial da empresa para o número coletado no fluxo (use um passo Coletar dado → WhatsApp antes). Texto livre só dentro da janela de 24h.</p>'
       +'<label>Mensagem do WhatsApp (use {nome} se quiser)</label><textarea rows="3" data-rich data-vars="nome,empresa,email,link" data-max="1000" oninput="state.editing.steps['+i+'].text=this.value">'+esc(step.text||'')+'</textarea>';
+  }else if(step.type==='whatsapp_template'){
+    if(!state.waTemplatesLoaded&&!state.waTemplatesLoading)loadFlowTemplates();
+    var tpls=(state.waTemplates||[]).filter(function(t){return t.status==='APPROVED'});
+    var sel=tpls.filter(function(t){return t.name===step.templateName})[0];
+    var cost=step.templateCategory==='MARKETING'?'R$ 0,3217':'R$ 0,035';
+    body='<p class="muted" style="line-height:1.6">Envia um <strong>template aprovado</strong> para o WhatsApp coletado no fluxo — alcança também quem está fora da janela de 24h. Categoria: <strong>'+esc(step.templateCategory||'UTILITY')+'</strong> · custo estimado Meta: <strong>'+cost+' por mensagem entregue</strong> (Brasil).</p>'
+      +'<label>Modelo aprovado da sua conta</label><select onchange="pickFlowTemplate('+i+',this.value)">'
+      +'<option value="">'+(state.waTemplatesLoading?'Carregando modelos da Meta...':'Escolha um modelo aprovado')+'</option>'
+      +tpls.map(function(t){return '<option value="'+esc(t.name)+'"'+(step.templateName===t.name?' selected':'')+'>'+esc(t.name)+' · '+esc(t.category)+' · '+esc(t.language)+'</option>'}).join('')
+      +'</select>'
+      +(state.waTemplatesError?'<p class="warn">'+esc(state.waTemplatesError)+'</p>':'')
+      +(!tpls.length&&state.waTemplatesLoaded?'<p class="muted">Nenhum modelo aprovado ainda. Crie em Disparos → Ver templates (modelos padrão Techne, Biblioteca Meta ou criar novo).</p>':'')
+      +(sel?'<div style="background:#e7f6ec;border-radius:12px;padding:12px 14px;margin:10px 0;line-height:1.55;color:#1c2733">'+esc(((sel.components||[]).filter(function(c){return c.type==='BODY'})[0]||{}).text||'')+'</div>':'')
+      +'<label>Variáveis do modelo (uma por linha, na ordem {{1}}, {{2}}...)</label>'
+      +'<textarea rows="4" oninput="state.editing.steps['+i+'].params=this.value.split(String.fromCharCode(10))" placeholder="{nome}">'
+      +esc((step.params&&step.params.length?step.params:['{nome}']).join(String.fromCharCode(10)))+'</textarea>'
+      +'<p class="muted">Use {nome}, {empresa}, {email}, {whatsapp}, {interesse}.</p>';
   }else if(step.type==='email'){
     body=smtpWarningHtml('este passo enviar e-mail')
       +'<p class="muted" style="line-height:1.6">Envia e-mail pela caixa da sua empresa (SMTP individual em Integrações). Sem SMTP, o passo é pulado e registrado, sem travar a conversa nem o WhatsApp.</p>'
@@ -11361,7 +11568,7 @@ function stepFields(step,i){
 }
 function setStepType(i,type){
   var defaults={message:{type:'message',text:'',buttons:[]},collect:{type:'collect',field:'nome',prompt:''},
-    tag:{type:'tag',tag:''},link:{type:'link',text:'',url:''},whatsapp:{type:'whatsapp',text:''},
+    tag:{type:'tag',tag:''},link:{type:'link',text:'',url:''},whatsapp:{type:'whatsapp',text:''},whatsapp_template:{type:'whatsapp_template',templateName:'',templateLanguage:'pt_BR',templateCategory:'UTILITY',params:['{nome}']},
     webhook:{type:'webhook',url:''},sheets:{type:'sheets'},zapier:{type:'zapier'},crm:{type:'crm'},
     email:{type:'email',toMode:'lead',to:'',subject:'',mode:'text',body:''},
     ai:{type:'ai',prompt:'',fallback:''},calendar:{type:'calendar',text:'Agende aqui:'},
@@ -11374,7 +11581,7 @@ function removeStep(i){state.editing.steps.splice(i,1);render()}
 function addStep(){state.editing.steps.push({type:'message',text:'',buttons:[]});render()}
 
 var STEP_LABELS={message:'💬 Mensagem',collect:'✎ Coletar dado',tag:'🏷 Tag',link:'🔗 Link final',
-  whatsapp:'🟢 WhatsApp',webhook:'⇄ Webhook',sheets:'▦ Google Sheets',zapier:'⚡ Zapier/Make',
+  whatsapp:'🟢 WhatsApp',whatsapp_template:'🟢 Template WhatsApp',webhook:'⇄ Webhook',sheets:'▦ Google Sheets',zapier:'⚡ Zapier/Make',
   crm:'◎ CRM',email:'✉ Enviar e-mail',ai:'✦ Agente de IA',calendar:'▤ Agendamento',setfield:'✎ Salvar dado',save:'✎ Salvar dado'};
 function ensureStepIds(c){
   c.steps.forEach(function(st,i){
@@ -11391,7 +11598,7 @@ function editCampaignVisual(id){
   render();
 }
 function stepSummary(st){
-  return st.subject||st.text||st.prompt||st.tag||st.url||st.value||(st.buttons&&st.buttons.join(' · '))||'Clique para editar';
+  return st.templateName||st.subject||st.text||st.prompt||st.tag||st.url||st.value||(st.buttons&&st.buttons.join(' · '))||'Clique para editar';
 }
 function flowArrows(c){
   var paths='';
@@ -11455,7 +11662,7 @@ function viewFlowEditor(el){
 }
 function addFlowStep(type){
   var defaults={message:{type:'message',text:'',buttons:[]},collect:{type:'collect',field:'nome',prompt:''},
-    tag:{type:'tag',tag:''},link:{type:'link',text:'',url:''},whatsapp:{type:'whatsapp',text:''},
+    tag:{type:'tag',tag:''},link:{type:'link',text:'',url:''},whatsapp:{type:'whatsapp',text:''},whatsapp_template:{type:'whatsapp_template',templateName:'',templateLanguage:'pt_BR',templateCategory:'UTILITY',params:['{nome}']},
     webhook:{type:'webhook',url:''},sheets:{type:'sheets'},zapier:{type:'zapier'},crm:{type:'crm'},
     email:{type:'email',toMode:'lead',to:'',subject:'',mode:'text',body:''},
     ai:{type:'ai',prompt:'',fallback:''},calendar:{type:'calendar',text:'Agende aqui:'},
@@ -12812,6 +13019,11 @@ async function testAsaas(){
     toast('Asaas conectado ('+(d.environment==='production'?'produção':'sandbox')+').');}catch(e){toast(e.message)}
 }
 
+async function saveMessagingToggle(on){
+  try{await api(scoped('/api/integrations'),{method:'PUT',body:JSON.stringify({messaging:{whatsappEnabled:on}})});
+    toast(on?'WhatsApp nas automações ligado.':'WhatsApp nas automações desligado — só e-mail.');}
+  catch(e){toast(e.message);render()}
+}
 function whatsappCard(it,showNumbers){
   var wa=it.whatsapp||{};var emb=wa.embedded||{};var waLimit=(it.accountLimits&&it.accountLimits.whatsapp)||1;var waCount=(wa.configured?1:0)+((it.whatsappNumbers||[]).filter(function(n){return n.configured}).length);
   var status=wa.configured
@@ -12823,7 +13035,12 @@ function whatsappCard(it,showNumbers){
   return '<div class="card"><div class="row"><div><h2>WhatsApp '+infoBtn('whatsapp')+'</h2></div>'
     +'<div style="flex:0 0 auto">'+intStatus(wa.configured)+'</div></div>'
     +status
+    +'<label style="display:flex;gap:9px;align-items:flex-start;margin:12px 0;line-height:1.5;cursor:pointer">'
+    +'<input type="checkbox" id="waMessagingEnabled" style="width:auto;margin-top:3px"'+((!it.messaging||it.messaging.whatsappEnabled!==false)?' checked':'')
+    +' onchange="saveMessagingToggle(this.checked)"><span><strong>Usar recursos de mensagem WhatsApp nas automações</strong><br>'
+    +'<span class="muted">Ligado: fluxos, disparos e lembretes podem enviar WhatsApp. Desligado: só e-mail — passos/disparos/lembretes de WhatsApp são pulados.</span></span></label>'
     +'<div style="display:flex;gap:9px;flex-wrap:wrap;margin:10px 0">'
+
     +'<button class="btn" id="waConnectBtn" data-app-id="'+esc(emb.appId||'')+'" data-config-id="'+esc(emb.configId||'')+'" onclick="connectWhatsAppEmbedded()">'
     +(wa.configured?'Reconectar WhatsApp':'Conectar WhatsApp')+'</button>'
     +(wa.configured?'<button class="btn ghost" onclick="disconnectWhatsApp()">Desconectar</button>':'')
@@ -13934,7 +14151,12 @@ async function viewBroadcasts(el){
     +'<option value="PAYMENT_OVERDUE">Pagamento vencido</option><option value="FEEDBACK_SURVEY">Pesquisa de satisfação</option></select>'
     +'<button class="btn" style="margin-top:10px" onclick="loadTemplateLibrary()">Buscar na Biblioteca Meta</button>'
     +'<p id="libMsg" class="muted"></p><div id="libList"></div></div>'
-    +'<div id="tplMine"><div id="templatesList"><p class="muted">Carregando...</p></div>'
+    +'<div id="tplMine">'
+    +'<div class="card" style="box-shadow:none;margin-bottom:14px;padding:16px"><h3 style="margin:0 0 6px">Modelos padrão Techne</h3>'
+    +'<p class="muted" style="line-height:1.6;margin:0 0 10px">Cadastro confirmado, pagamento confirmado e lembrete de reunião (utilidade, pt_BR), prontos para cadastrar na sua conta WhatsApp e usar nas automações e mensagens da plataforma.</p>'
+    +'<button class="btn" onclick="createDefaultTemplates()">Cadastrar modelos padrão na minha conta</button>'
+    +'<p id="tplDefaultsMsg" class="muted"></p></div>'
+    +'<div id="templatesList"><p class="muted">Carregando...</p></div>'
     +'<h3 style="margin:20px 0 6px">Criar novo template</h3>'
     +'<label>Nome (minúsculas e underline)</label><input id="tplName" placeholder="ex.: promocao_sexta">'
     +'<label>Categoria</label><select id="tplCategory"><option value="MARKETING">Marketing (promoção)</option>'
@@ -14065,6 +14287,16 @@ function useTemplate(name){
   document.getElementById('bcTemplate').value=name;
   closeTemplates();
   toast('Template "'+name+'" selecionado para a campanha.');
+}
+async function createDefaultTemplates(){
+  var msg=document.getElementById('tplDefaultsMsg');msg.textContent='Enviando modelos para a Meta...';
+  try{
+    var d=await api(scoped('/api/whatsapp/templates/defaults/create'),{method:'POST',body:'{}'});
+    msg.innerHTML=d.results.map(function(r){
+      return esc(r.name)+': <strong>'+esc(r.status)+'</strong>'+(r.error?' — '+esc(r.error):'');
+    }).join('<br>');
+    openTemplates();
+  }catch(e){msg.textContent=e.message}
 }
 async function createTemplate(){
   var msg=document.getElementById('tplMsg');
@@ -14331,10 +14563,10 @@ function viewSettings(el){
     +'<button class="btn" onclick="changePassword()">Salvar nova senha</button></div></div>'
     +'<div id="securityCard" style="margin-top:16px"></div>'
     +'<div id="privacyCard" style="margin-top:16px"></div>'
-    +(u.role==='admin'?'<div id="faviconCard" style="margin-top:16px"></div><div id="systemCard" style="margin-top:16px"></div><div id="smtpCard" style="margin-top:16px"></div><div id="emailTemplatesCard" style="margin-top:16px"></div>':'');
+    +(u.role==='admin'?'<div id="faviconCard" style="margin-top:16px"></div><div id="systemCard" style="margin-top:16px"></div><div id="smtpCard" style="margin-top:16px"></div><div id="emailTemplatesCard" style="margin-top:16px"></div><div id="platformWaCard" style="margin-top:16px"></div>':'');
   loadSecurityCard();
   loadPrivacyCard();
-  if(u.role==='admin'){loadFaviconCard();loadSystemCard();loadSmtpCard();loadEmailTemplatesCard();}
+  if(u.role==='admin'){loadFaviconCard();loadSystemCard();loadSmtpCard();loadEmailTemplatesCard();loadPlatformWaCard();}
 }
 
 async function loadFaviconCard(){
@@ -14427,6 +14659,39 @@ async function cancelDeletionRequest(){
 }
 var EMAIL_TEMPLATE_LABELS={passwordReset:'Recuperação de senha',welcome:'Boas-vindas / novo inscrito',
   paymentConfirmed:'Pagamento confirmado',paymentOverdue:'Pagamento atrasado'};
+async function loadPlatformWaCard(){
+  var el=document.getElementById('platformWaCard');if(!el)return;
+  try{
+    var d=await api('/api/admin/platform-whatsapp');var c=d.config||{};var t=c.templates||{};
+    el.innerHTML='<div class="card"><h2>Mensagens WhatsApp da plataforma (super admin)</h2>'
+      +'<p class="muted" style="line-height:1.6">Avisos automáticos da Techne para quem se cadastra: cadastro feito com link de acesso (sem senha em texto puro — senha só pelo link seguro do e-mail), pagamento confirmado e lembrete. Desligado, sai só e-mail. Ligado e com template aprovado, sai WhatsApp utilidade; se falhar, cai para o e-mail automaticamente.</p>'
+      +'<label style="display:flex;gap:9px;align-items:flex-start;line-height:1.5;cursor:pointer"><input type="checkbox" id="pwEnabled" style="width:auto;margin-top:3px"'+(c.enabled?' checked':'')+'><span><strong>Usar mensagens WhatsApp da plataforma</strong><br><span class="muted">Desmarque para usar só e-mail.</span></span></label>'
+      +'<label>Número remetente (conta Techne)</label><select id="pwNumber"><option value="">Número principal conectado</option>'
+      +(d.numbers||[]).map(function(n){return '<option value="'+esc(n.phoneNumberId)+'" data-waba="'+esc(n.wabaId||'')+'"'+(c.phoneNumberId===n.phoneNumberId?' selected':'')+'>'+esc(n.displayPhone||n.label||n.phoneNumberId)+(n.wabaId?' · WABA '+esc(n.wabaId):'')+'</option>'}).join('')+'</select>'
+      +'<div class="row"><div><label>WABA ID</label><input id="pwWaba" value="'+esc(c.wabaId||'')+'" placeholder="Conta WhatsApp Business"></div>'
+      +'<div><label>Idioma</label><input id="pwLang" value="'+esc(c.language||'pt_BR')+'"></div></div>'
+      +'<div class="row"><div><label>Template cadastro</label><input id="pwTplSignup" value="'+esc(t.signup||'cadastro_confirmado')+'"></div>'
+      +'<div><label>Template pagamento</label><input id="pwTplPayment" value="'+esc(t.payment||'pagamento_confirmado')+'"></div>'
+      +'<div><label>Template lembrete</label><input id="pwTplReminder" value="'+esc(t.reminder||'lembrete_reuniao')+'"></div></div>'
+      +'<p class="muted">Cadastre os modelos em Disparos → Ver templates → Modelos padrão Techne (no workspace Techne Digital) e aguarde a aprovação da Meta antes de ligar.</p>'
+      +'<button class="btn" onclick="savePlatformWa()">Salvar mensagens da plataforma</button></div>';
+  }catch(e){el.innerHTML=''}
+}
+async function savePlatformWa(){
+  var sel=document.getElementById('pwNumber');
+  var opt=sel.options[sel.selectedIndex];
+  try{
+    await api('/api/admin/platform-whatsapp',{method:'PUT',body:JSON.stringify({
+      enabled:document.getElementById('pwEnabled').checked,
+      phoneNumberId:sel.value,
+      wabaId:document.getElementById('pwWaba').value||(opt?opt.getAttribute('data-waba')||'':''),
+      language:document.getElementById('pwLang').value,
+      templates:{signup:document.getElementById('pwTplSignup').value,
+        payment:document.getElementById('pwTplPayment').value,
+        reminder:document.getElementById('pwTplReminder').value}})});
+    toast('Mensagens da plataforma salvas.');loadPlatformWaCard();
+  }catch(e){toast(e.message)}
+}
 async function loadEmailTemplatesCard(){
   var el=document.getElementById('emailTemplatesCard');if(!el)return;
   try{
@@ -14736,7 +15001,7 @@ boot();
 <script>
 /* Homepage: reveal on scroll, spotlight e contadores (personalizar: seletores/delays) */
 (function(){
-  var els=document.querySelectorAll('#login .hero-copy,#login .hero-chat,#login .lp-social,#login .landing-section,#login .example,#login .benefit,#login .pain,#login .plan-card,#login .lp-bento-card,#login .lp-step,#login .demo-legend>div,#login .lp-svc,#login .final-cta');
+  var els=document.querySelectorAll('#login .hero-copy,#login .hero-chat,#login .landing-section,#login .example,#login .benefit,#login .pain,#login .plan-card,#login .lp-bento-card,#login .lp-step,#login .demo-legend>div,#login .lp-svc,#login .final-cta');
   els.forEach(function(el,i){el.classList.add('lp-reveal');el.style.transitionDelay=((i%4)*90)+'ms';});
   if('IntersectionObserver' in window){
     var io=new IntersectionObserver(function(es){es.forEach(function(e){
