@@ -9497,6 +9497,48 @@ const PAGE = `<!doctype html>
     .pricing-wrap{grid-template-columns:1fr;gap:26px}
     .plan-card{max-width:480px}
   }
+
+  /* landing reorganizada 2026-12-24: blocos centralizados, cards iguais, contraste branco, sem neon/degrade */
+  .bg-fx{display:none!important}
+  #login{background:#0d1830}
+  .login-hero{max-width:1180px;margin:0 auto;text-align:center}
+  .hero-copy{text-align:left}.hero-copy>p{color:#e6edf7}
+  .landing-section{margin:64px auto 0;max-width:1120px;text-align:center}
+  .landing-section h2{color:#fff}
+  .landing-section>p{color:#e6edf7;margin-left:auto;margin-right:auto;max-width:760px;line-height:1.7}
+  .demo-legend,.examples,.benefit-grid,.pain-grid,.plans-grid{margin-left:auto;margin-right:auto;align-items:stretch}
+  .demo-legend{grid-template-columns:repeat(4,1fr)}
+  .demo-legend>div,.example,.benefit,.pain,.plan-card{height:100%;box-sizing:border-box}
+  .demo-legend>div{background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.14);border-radius:14px;padding:18px;text-align:left}
+  .examples{grid-template-columns:repeat(3,1fr);max-width:1120px}
+  .example,.benefit,.pain{text-align:left}
+  .example p,.benefit p,.pain ul,.demo-legend span{color:#e6edf7}
+  .benefit-grid{grid-template-columns:repeat(3,1fr)}
+  .pain-grid{grid-template-columns:repeat(2,1fr);max-width:960px}
+  .plans-grid{grid-template-columns:repeat(3,1fr);max-width:1120px;text-align:left}
+  .faq{margin:24px auto 0;max-width:860px;text-align:left}
+  .faq details{padding:0;overflow:hidden}
+  .faq summary{color:#fff;padding:18px 20px;list-style:none;display:flex;justify-content:space-between;gap:16px}
+  .faq summary::-webkit-details-marker{display:none}
+  .faq summary::after{content:'+';font-size:20px;line-height:1;color:#fff}
+  .faq details[open] summary::after{content:'−'}
+  .faq p{color:#e6edf7;padding:0 20px 18px;margin:0}
+  .final-cta{max-width:960px;margin-left:auto;margin-right:auto}
+  .final-cta p{color:#e6edf7}
+  .home-footer{text-align:center}
+  .home-footer .features{justify-content:center}
+  .footer-policies{display:flex;flex-wrap:wrap;justify-content:center;gap:10px 22px;margin-top:20px;padding-top:18px;border-top:1px solid rgba(255,255,255,.14)}
+  .footer-policies a{color:#fff;font-weight:700;text-decoration:none;font-size:14px}
+  .footer-policies a:hover{text-decoration:underline}
+  .footer-copy{color:#cbd5e1;font-size:13px;margin:14px 0 0}
+  .cookie-banner{left:0;right:0;bottom:0;max-width:none;margin:0;border-radius:0;border-left:0;border-right:0;border-bottom:0;padding:10px 18px;gap:12px;justify-content:center;background:#101f38;color:#fff}
+  .cookie-banner p{color:#e6edf7;font-size:13px;flex:0 1 auto;text-align:center}
+  .cookie-banner a{color:#fff;font-weight:800}
+  .form-cookie-note{font-size:12.5px;line-height:1.55;color:#475569;text-align:center;margin:12px 0 0}
+  .form-cookie-note a{font-weight:800}
+  @media(max-width:980px){.demo-legend,.benefit-grid{grid-template-columns:repeat(2,1fr)}.examples,.plans-grid{grid-template-columns:1fr}.plan-card{max-width:560px;margin:0 auto;width:100%}}
+  @media(max-width:640px){.login-hero{padding:24px 16px 56px}.demo-legend,.benefit-grid,.pain-grid{grid-template-columns:1fr}.landing-section{margin-top:48px}.cookie-banner{padding:10px 12px}.cookie-banner p{text-align:left}}
+
   @media (max-width:480px){
     .demo-legend{grid-template-columns:1fr}
     .hero-chat{padding:17px 15px 15px;border-radius:20px}
@@ -9716,6 +9758,13 @@ const PAGE = `<!doctype html>
       <span>WhatsApp</span><span>Agente de IA</span><span>Leads e caixa de entrada</span>
       <span>Integrações e webhook</span><span>Um espaço por cliente</span>
     </div>
+    <nav class="footer-policies" aria-label="Políticas e informações legais">
+      <a href="/privacidade">Política de Privacidade</a>
+      <a href="/termos">Termos de Uso</a>
+      <a href="/compartilhamento-de-dados">Compartilhamento de dados</a>
+      <a href="/exclusao-de-dados">Exclusão de dados</a>
+    </nav>
+    <p class="footer-copy">Techne Digital · Seja Notado. Seja Lembrado.</p>
   </footer>
   <div class="modal-overlay" id="loginModal" onclick="if(event.target===this)closeLogin()">
     <div class="login-card">
@@ -9735,6 +9784,7 @@ const PAGE = `<!doctype html>
       </div>
       <p id="loginError" class="warn" style="min-height:20px;margin:0 0 10px"></p>
       <button class="btn" onclick="doLogin()">Entrar na plataforma →</button>
+      <p class="form-cookie-note">Usamos apenas o cookie essencial de sessão para manter seu login. Saiba mais na <a href="/privacidade">Política de Privacidade</a>.</p>
       <a href="/auth/google" class="btn ghost" style="width:100%;display:block;text-align:center;margin-top:10px;text-decoration:none">Entrar com Google</a>
       <p style="text-align:center;margin:14px 0 0"><a href="#" onclick="forgotPassword(event)" style="color:#0e7490;font-weight:700;text-decoration:none">Esqueci minha senha</a>
       · <a href="/cadastro" style="color:#0e7490;font-weight:700;text-decoration:none">Criar conta</a></p>
