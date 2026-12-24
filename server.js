@@ -4413,6 +4413,13 @@ function ensureMultiAccounts(workspace) {
   return workspace;
 }
 function instagramAccountsOf(workspace) { ensureMultiAccounts(workspace); return workspace.instagramAccounts; }
+function instagramConflictWorkspace(workspace, accountId) {
+  // Reconectar a mesma conta no workspace onde ela já está nunca é
+  // conflito, mesmo que exista cópia antiga em outro workspace.
+  if (instagramAccountsOf(workspace).some((a) => String(a.accountId) === String(accountId))) return null;
+  return db.workspaces.find((w) => w.id !== workspace.id &&
+    instagramAccountsOf(w).some((a) => String(a.accountId) === String(accountId))) || null;
+}
 function facebookPagesOf(workspace) { ensureMultiAccounts(workspace); return workspace.facebookPages; }
 function instagramAccountFor(workspace, accountId) {
   const list = instagramAccountsOf(workspace);
@@ -7895,8 +7902,7 @@ async function handleApi(req, res, url) {
       if (!accountId || !accessToken) {
         return sendJson(res, 400, { ok: false, error: 'Informe o ID da conta do Instagram e o token de acesso.' });
       }
-      const conflict = db.workspaces.find((w) => w.id !== workspace.id &&
-        instagramAccountsOf(w).some((a) => String(a.accountId) === accountId));
+      const conflict = instagramConflictWorkspace(workspace, accountId);
       if (conflict) return sendJson(res, 409, { ok: false, error: 'Essa conta do Instagram já está conectada a outro cliente.' });
       if (!instagramAccountsOf(workspace).some((a) => String(a.accountId) === accountId) &&
           workspace.instagramAccounts.length >= planAccountLimits(workspace).instagram) {
@@ -7942,8 +7948,7 @@ async function handleApi(req, res, url) {
       const ig = normalizeInstagram(workspace.instagram);
       const chosen = (ig.availableAccounts || []).find((a) => String(a.id) === accountId);
       if (!chosen) return sendJson(res, 404, { ok: false, error: 'Conta não está entre as disponíveis neste espaço.' });
-      const conflict = db.workspaces.find((w) => w.id !== workspace.id &&
-        instagramAccountsOf(w).some((a) => String(a.accountId) === accountId));
+      const conflict = instagramConflictWorkspace(workspace, accountId);
       if (conflict) return sendJson(res, 409, { ok: false, error: 'Essa conta do Instagram já está conectada a outro cliente.' });
       try {
         addInstagramAccount(workspace, { ...ig, status: 'connected', accountId: String(chosen.id),
@@ -8465,8 +8470,7 @@ async function handleInstagramCallback(req, res, url) {
     const result = await exchangeInstagramCode(code);
     if (!result.accounts.length) return fail('conta-nao-identificada');
     const [first, ...rest] = result.accounts;
-    const conflict = db.workspaces.find((w) => w.id !== workspace.id &&
-      instagramAccountsOf(w).some((a) => String(a.accountId) === String(first.id)));
+    const conflict = instagramConflictWorkspace(workspace, first.id);
     if (conflict) return fail('conta-ja-conectada-a-outro-cliente');
     const hadAccounts = instagramAccountsOf(workspace).length > 0;
     let added = 0;
