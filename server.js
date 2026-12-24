@@ -10111,6 +10111,18 @@ const PAGE = `<!doctype html>
   #login .cookie-banner{background:rgba(10,10,12,.88);backdrop-filter:blur(16px);border-top:1px solid var(--lp-line)}
   #login .cookie-banner p{color:var(--lp-muted)}#login .cookie-banner a{color:var(--lp-lime)}
   .cookie-banner{background:rgba(10,10,12,.9)!important;color:#F4F4F5}
+  /* plano IA: balão dentro do card, sem corte, card maior e respiro no topo */
+  #login .plans-grid{margin-top:34px;padding-top:10px;align-items:stretch}
+  #login .plan-card{overflow:visible}
+  #login .plan-card::before{border-radius:18px}
+  #login .plan-card.featured{padding-top:52px;transform:scale(1.03);z-index:2}
+  #login .plan-card.featured:hover{transform:scale(1.03) translateY(-4px)}
+  #login .plan-card .plan-badge{top:14px;left:50%;transform:translateX(-50%);white-space:nowrap;z-index:3}
+  @media(max-width:980px){
+    #login .plans-grid{margin-top:30px;padding-top:8px;gap:22px}
+    #login .plan-card.featured{transform:none;padding-top:56px}
+    #login .plan-card.featured:hover{transform:translateY(-4px)}
+  }
   /* cards: título (+ bolinha) em cima, texto abaixo — desktop e mobile */
   #login .demo-legend>div{display:flex;flex-direction:column;align-items:stretch;gap:10px}
   #login .lp-card-head{display:flex;align-items:center;gap:10px}
