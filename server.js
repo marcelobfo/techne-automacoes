@@ -9027,8 +9027,11 @@ function handleSeoRoute(req, res, url) {
       'Cache-Control': 'public, max-age=3600' });
     return res.end(txt);
   }
+  if (pathName === '/og-image-v2.png') {
+    return sendBinary(res, 'image/png', Buffer.from(OG_IMAGE_B64, 'base64'), 'public, max-age=31536000, immutable');
+  }
   if (pathName === '/og-image.png' || pathName === '/og.png') {
-    return sendBinary(res, 'image/png', Buffer.from(OG_IMAGE_B64, 'base64'));
+    return sendBinary(res, 'image/png', Buffer.from(OG_IMAGE_B64, 'base64'), 'public, max-age=300, must-revalidate');
   }
   if (pathName === '/manifest.webmanifest' || pathName === '/site.webmanifest') {
     const manifest = { name: 'Techne Automações', short_name: 'Techne Automações',
@@ -9074,7 +9077,7 @@ function handleSeoRoute(req, res, url) {
   }
   return null;
 }
-const SEO_PATHS = ['/robots.txt','/sitemap.xml','/llms.txt','/og-image.png','/og.png',
+const SEO_PATHS = ['/robots.txt','/sitemap.xml','/llms.txt','/og-image.png','/og-image-v2.png','/og.png',
   '/manifest.webmanifest','/site.webmanifest','/favicon.svg','/favicon.ico',
   '/favicon-32.png','/favicon.png','/apple-touch-icon.png',
   '/apple-touch-icon-precomposed.png','/favicon-192.png','/favicon-512.png'];
@@ -9104,14 +9107,16 @@ const PAGE = `<!doctype html>
 <meta property="og:url" content="https://automacoes.technedigital.com.br/">
 <meta property="og:title" content="Techne Automações — Automação de Instagram e WhatsApp com IA para empresas">
 <meta property="og:description" content="Conheça a Techne Automações: seu Instagram e WhatsApp atendendo e vendendo sozinhos, com agente de IA, Pix no chat, agendamento de posts e leads organizados. Automação oficial via API da Meta, em português e em real.">
-<meta property="og:image" content="https://automacoes.technedigital.com.br/og-image.png">
+<meta property="og:image" content="https://automacoes.technedigital.com.br/og-image-v2.png?v=20261224b">
+<meta property="og:image:secure_url" content="https://automacoes.technedigital.com.br/og-image-v2.png?v=20261224b">
+<meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="Techne Automações — Instagram e WhatsApp atendendo e vendendo sozinhos, com agente de IA e Pix no chat">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Techne Automações — Automação de Instagram e WhatsApp com IA para empresas">
 <meta name="twitter:description" content="Conheça a Techne Automações: seu Instagram e WhatsApp atendendo e vendendo sozinhos, com agente de IA, Pix no chat, agendamento de posts e leads organizados. Automação oficial via API da Meta, em português e em real.">
-<meta name="twitter:image" content="https://automacoes.technedigital.com.br/og-image.png">
+<meta name="twitter:image" content="https://automacoes.technedigital.com.br/og-image-v2.png?v=20261224b">
 <meta name="twitter:image:alt" content="Techne Automações — automação de Instagram e WhatsApp com IA">
 <script type="application/ld+json">{"@context": "https://schema.org", "@graph": [{"@type": "Organization", "@id": "https://automacoes.technedigital.com.br/#org", "name": "Techne Digital", "url": "https://automacoes.technedigital.com.br/", "logo": "https://automacoes.technedigital.com.br/favicon-512.png", "slogan": "Seja Notado. Seja Lembrado."}, {"@type": "WebSite", "@id": "https://automacoes.technedigital.com.br/#site", "url": "https://automacoes.technedigital.com.br/", "name": "Techne Automações", "inLanguage": "pt-BR", "publisher": {"@id": "https://automacoes.technedigital.com.br/#org"}}, {"@type": "SoftwareApplication", "name": "Techne Automações", "applicationCategory": "BusinessApplication", "operatingSystem": "Web", "url": "https://automacoes.technedigital.com.br/", "inLanguage": "pt-BR", "description": "Automação de Instagram e WhatsApp para empresas: agente de IA que atende no direct e no WhatsApp, vendas com Pix no chat, agendamento de posts e Reels e leads organizados. Alternativa brasileira ao ManyChat, em português e em real, com contatos ilimitados e planos a partir de R$ 149/mês.", "featureList": ["Automação de Instagram (direct e comentários)", "WhatsApp oficial via API da Meta", "Agente de IA com base de conhecimento", "Vendas com Pix no chat", "Agendamento de posts e Reels", "Leads em Kanban e caixa de entrada unificada", "Editor visual de fluxos", "Integrações com CRM e Google Sheets"], "offers": [{"@type": "Offer", "name": "Essencial", "price": "149", "priceCurrency": "BRL", "url": "https://automacoes.technedigital.com.br/cadastro?plano=essencial", "availability": "https://schema.org/InStock", "description": "Automação completa com contatos ilimitados, sem custo por contato; IA com a chave do próprio cliente."}, {"@type": "Offer", "name": "IA", "price": "249", "priceCurrency": "BRL", "url": "https://automacoes.technedigital.com.br/cadastro?plano=ia", "availability": "https://schema.org/InStock", "description": "Tudo do Essencial com IA integrada: 1.000.000 de tokens e 30 imagens de IA por mês, contatos ilimitados."}, {"@type": "Offer", "name": "Pro", "price": "499", "priceCurrency": "BRL", "url": "https://automacoes.technedigital.com.br/cadastro?plano=pro", "availability": "https://schema.org/InStock", "description": "Até 3 contas de Instagram, WhatsApp e Facebook, limites maiores de IA integrada (3.000.000 de tokens e 100 imagens por mês), suporte prioritário e contatos ilimitados."}], "provider": {"@id": "https://automacoes.technedigital.com.br/#org"}}, {"@type": "FAQPage", "mainEntity": [{"@type": "Question", "name": "Isso pode bloquear minha conta do Instagram?", "acceptedAnswer": {"@type": "Answer", "text": "Não. A Techne Automações usa a API oficial da Meta, a mesma via das ferramentas aprovadas. Nada de robô paralelo ou senha compartilhada com terceiros."}}, {"@type": "Question", "name": "Preciso saber programar?", "acceptedAnswer": {"@type": "Answer", "text": "Não. Você monta o fluxo clicando: palavra-chave, mensagem, botões e coleta de dados."}}, {"@type": "Question", "name": "Quanto custa a Techne Automações?", "acceptedAnswer": {"@type": "Answer", "text": "São três planos por empresa, sem fidelidade: Essencial R$ 149/mês (IA com a sua chave), IA R$ 249/mês (IA integrada com 1.000.000 de tokens e 30 imagens por mês) e Pro R$ 499/mês (até 3 contas de Instagram, WhatsApp e Facebook, limites maiores e suporte prioritário). Todos com contatos ilimitados, sem custo por contato. Pagamento por cartão de crédito, Pix ou boleto."}}, {"@type": "Question", "name": "Posso cancelar quando quiser?", "acceptedAnswer": {"@type": "Answer", "text": "Pode. A assinatura é mensal, sem fidelidade, e o cancelamento é feito dentro da plataforma."}}, {"@type": "Question", "name": "Funciona para o meu tipo de negócio?", "acceptedAnswer": {"@type": "Answer", "text": "Loja, clínica, prestador de serviço, infoproduto e restaurante: se o cliente chama no direct, comenta nos posts ou chama no WhatsApp, a automação trabalha por você."}}, {"@type": "Question", "name": "E se eu atendo vários clientes?", "acceptedAnswer": {"@type": "Answer", "text": "Cada cliente tem o espaço dele, isolado: campanhas, leads e agendamentos separados, sem mistura de dados."}}]}]}</script>
 <style>
