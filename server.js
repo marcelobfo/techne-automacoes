@@ -8704,7 +8704,9 @@ const PAGE = `<!doctype html>
 <link rel="icon" href="/favicon.ico" sizes="any">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="manifest" href="/manifest.webmanifest">
-<meta name="theme-color" content="#14213d">
+<meta name="theme-color" content="#050507">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&family=Plus+Jakarta+Sans:wght@700;800&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Techne Automações">
 <meta property="og:locale" content="pt_BR">
@@ -9557,6 +9559,184 @@ const PAGE = `<!doctype html>
   @media(max-width:980px){.demo-legend,.benefit-grid{grid-template-columns:repeat(2,1fr)}.examples,.plans-grid{grid-template-columns:1fr}.plan-card{max-width:560px;margin:0 auto;width:100%}}
   @media(max-width:640px){.login-hero{padding:24px 16px 56px}.demo-legend,.benefit-grid,.pain-grid{grid-template-columns:1fr}.landing-section{margin-top:48px}.cookie-banner{padding:10px 12px}.cookie-banner p{text-align:left}}
 
+
+  /* ============================================================
+     HOMEPAGE 2026-12-24 - estilo Linear/Vercel/Raycast
+     PERSONALIZAR: cores nas variaveis abaixo; textos no HTML
+     da secao #login; animacoes nos @keyframes lp-*.
+     ============================================================ */
+  #login{--lp-bg:#050507;--lp-card:rgba(18,18,22,.65);--lp-line:rgba(255,255,255,.08);
+    --lp-orange:#FF5500;--lp-lime:#CCFF00;--lp-text:#F4F4F5;--lp-muted:#A1A1AA;
+    background:var(--lp-bg);color:var(--lp-text);font-family:Inter,system-ui,sans-serif;overflow-x:hidden}
+  #login::before{content:'';position:fixed;inset:0;pointer-events:none;z-index:0;
+    background-image:linear-gradient(rgba(255,255,255,.035) 1px,transparent 1px),
+    linear-gradient(90deg,rgba(255,255,255,.035) 1px,transparent 1px);
+    background-size:56px 56px;mask-image:radial-gradient(ellipse 90% 70% at 50% 0%,#000 30%,transparent 100%)}
+  #login .bg-fx{display:block!important;position:fixed;inset:0;z-index:0;pointer-events:none;overflow:hidden}
+  #login .bg-fx .glow,#login .bg-fx .ring{display:none}
+  .lp-blob{position:absolute;border-radius:50%;filter:blur(120px);will-change:transform}
+  .lp-blob.b1{width:560px;height:560px;left:-160px;top:-180px;background:var(--lp-orange);opacity:.22;animation:lpFloat 18s ease-in-out infinite alternate}
+  .lp-blob.b2{width:520px;height:520px;right:-180px;top:8%;background:var(--lp-lime);opacity:.16;animation:lpFloat 22s ease-in-out infinite alternate-reverse}
+  .lp-blob.b3{width:460px;height:460px;left:38%;top:62%;background:var(--lp-orange);opacity:.15;animation:lpFloat 26s ease-in-out infinite alternate}
+  @keyframes lpFloat{0%{transform:translate(0,0) scale(1);border-radius:58% 42% 55% 45%/50% 58% 42% 50%}
+    50%{transform:translate(70px,50px) scale(1.14);border-radius:42% 58% 40% 60%/60% 42% 58% 40%}
+    100%{transform:translate(-40px,110px) scale(.94);border-radius:52% 48% 62% 38%/44% 56% 44% 56%}}
+  #login>.topbar{position:sticky;top:0;z-index:40;background:rgba(5,5,7,.72);
+    backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);
+    border-bottom:1px solid var(--lp-line)}
+  #login .brand .logo{font-family:'Space Grotesk','Plus Jakarta Sans',sans-serif;letter-spacing:-.03em}
+  #login .brand .logo span{background:linear-gradient(90deg,var(--lp-orange),var(--lp-lime));
+    -webkit-background-clip:text;background-clip:text;color:transparent}
+  .lp-nav{display:flex;gap:28px;align-items:center}
+  .lp-nav a{color:var(--lp-muted);text-decoration:none;font-weight:600;font-size:14.5px}
+  .lp-nav a:hover{color:var(--lp-text)}
+  #login .login-hero{position:relative;z-index:1;max-width:1200px;padding-top:64px}
+  #login h1,#login h2{font-family:'Plus Jakarta Sans','Space Grotesk',sans-serif;letter-spacing:-.03em;color:var(--lp-text)}
+  #login .hero-copy h1{font-size:clamp(40px,6vw,68px);line-height:1.04;font-weight:800}
+  #login .hero-copy h1 .grad{background:linear-gradient(92deg,var(--lp-orange),var(--lp-lime));
+    -webkit-background-clip:text;background-clip:text;color:transparent}
+  #login .hero-copy>p{color:var(--lp-muted);font-size:18px}
+  .lp-badge{display:inline-flex;align-items:center;gap:9px;padding:7px 15px;border-radius:999px;
+    background:var(--lp-card);border:1px solid var(--lp-line);backdrop-filter:blur(16px);
+    font-size:11.5px;font-weight:800;letter-spacing:.14em;color:var(--lp-text);margin-bottom:22px}
+  .lp-badge i{width:8px;height:8px;border-radius:50%;background:var(--lp-lime);flex:none;
+    box-shadow:0 0 0 0 rgba(204,255,0,.55);animation:lpPulse 2s infinite}
+  @keyframes lpPulse{70%{box-shadow:0 0 0 9px rgba(204,255,0,0)}100%{box-shadow:0 0 0 0 rgba(204,255,0,0)}}
+  #login .btn-cta{position:relative;background:linear-gradient(92deg,var(--lp-orange),#ff7a1a 55%,var(--lp-lime));
+    background-size:180% 100%;color:#0a0a0a;border:0;border-radius:12px;font-weight:850;
+    transition:background-position .45s ease,transform .2s ease,box-shadow .3s ease;
+    box-shadow:0 8px 30px rgba(255,85,0,.32)}
+  #login .btn-cta:hover{background-position:100% 0;transform:translateY(-2px);box-shadow:0 12px 38px rgba(204,255,0,.28)}
+  #login .btn-ghost-dark{background:var(--lp-card);color:var(--lp-text);border:1px solid var(--lp-line);
+    backdrop-filter:blur(16px);border-radius:12px;transition:border-color .25s,transform .2s}
+  #login .btn-ghost-dark:hover{border-color:rgba(204,255,0,.55);transform:translateY(-2px)}
+  #login .hero-points span{background:var(--lp-card);border:1px solid var(--lp-line);color:var(--lp-muted);backdrop-filter:blur(16px)}
+  #login .cta-note{color:var(--lp-muted)}
+  /* mockup dashboard */
+  #login .hero-chat{background:var(--lp-card);color:var(--lp-text);border:1px solid var(--lp-line);
+    backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);border-radius:22px;
+    box-shadow:0 30px 80px rgba(0,0,0,.55)}
+  #login .hero-chat-head{border-bottom:1px solid var(--lp-line)}
+  #login .hero-chat-head b{color:var(--lp-text)}
+  #login .hero-chat-head span{color:var(--lp-lime)}
+  #login .hero-chat-head .live{background:rgba(204,255,0,.12);color:var(--lp-lime);border-color:rgba(204,255,0,.35)}
+  #login .hero-chat-head .avatar{background:linear-gradient(135deg,var(--lp-orange),var(--lp-lime));color:#0a0a0a}
+  .lp-metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:14px}
+  .lp-metrics div{background:rgba(255,255,255,.04);border:1px solid var(--lp-line);border-radius:13px;padding:10px 12px}
+  .lp-metrics b{display:block;font-family:'Space Grotesk',sans-serif;font-size:20px;color:var(--lp-text)}
+  .lp-metrics b em{font-style:normal;color:var(--lp-lime)}
+  .lp-metrics span{font-size:11px;color:var(--lp-muted);font-weight:700;letter-spacing:.05em;text-transform:uppercase}
+  #login .hero-client{background:var(--lp-orange);color:#140800;font-weight:600}
+  #login .hero-agent{background:rgba(255,255,255,.07);color:var(--lp-text);border:1px solid var(--lp-line)}
+  #login .hero-agent small{color:var(--lp-lime)}
+  #login .hero-pix{background:rgba(204,255,0,.06);border-color:rgba(204,255,0,.3)}
+  #login .hero-pix b{color:var(--lp-text)}#login .hero-pix span{color:var(--lp-muted)}
+  #login .hero-pix .pix-btn{background:var(--lp-lime);color:#0a0a0a}
+  #login .hero-sale{background:rgba(204,255,0,.1);border-color:rgba(204,255,0,.35);color:var(--lp-lime)}
+  #login .hero-sale span{color:var(--lp-muted)}
+  /* prova social */
+  .lp-social{margin:56px auto 0;text-align:center}
+  .lp-social p{color:var(--lp-muted);font-size:12px;font-weight:800;letter-spacing:.18em;text-transform:uppercase;margin:0 0 18px}
+  .lp-logos{display:flex;flex-wrap:wrap;justify-content:center;gap:16px 44px;opacity:.55;
+    font-family:'Space Grotesk',sans-serif;font-weight:700;font-size:19px;color:#d4d4d8;filter:grayscale(1)}
+  /* cards glass + spotlight + hover */
+  #login .example,#login .benefit,#login .pain,#login .demo-legend>div,#login .plan-card,
+  #login .faq details,.lp-bento-card,.lp-step{position:relative;background:var(--lp-card);
+    border:1px solid var(--lp-line);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);
+    border-radius:18px;color:var(--lp-text);overflow:hidden;
+    transition:transform .25s ease,border-color .25s ease,box-shadow .25s ease}
+  #login .example::before,#login .benefit::before,#login .pain::before,#login .plan-card::before,
+  .lp-bento-card::before,.lp-step::before{content:'';position:absolute;inset:0;pointer-events:none;opacity:0;
+    transition:opacity .3s;background:radial-gradient(320px circle at var(--mx,50%) var(--my,50%),rgba(255,85,0,.16),transparent 65%)}
+  #login .example:hover,#login .benefit:hover,#login .pain:hover,#login .plan-card:hover,
+  .lp-bento-card:hover,.lp-step:hover{transform:translateY(-4px);border-color:rgba(255,85,0,.55);
+    box-shadow:0 18px 44px rgba(0,0,0,.45)}
+  #login .example:hover::before,#login .benefit:hover::before,#login .pain:hover::before,
+  #login .plan-card:hover::before,.lp-bento-card:hover::before,.lp-step:hover::before{opacity:1}
+  #login .example b,#login .benefit b,#login .pain b,#login .demo-legend b{color:var(--lp-text)}
+  #login .example p,#login .benefit p,#login .pain li,#login .demo-legend span,
+  #login .landing-section>p,#login .faq p{color:var(--lp-muted)}
+  #login .demo-legend .n{background:linear-gradient(135deg,var(--lp-orange),var(--lp-lime));color:#0a0a0a}
+  #login .pain.good{border-color:rgba(204,255,0,.35)}
+  /* bento */
+  .lp-bento{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;margin-top:30px;text-align:left}
+  .lp-bento-card{padding:24px}
+  .lp-bento-card.wide{grid-column:span 2}.lp-bento-card.full{grid-column:span 4}
+  .lp-bento-card h3{margin:0 0 8px;font-family:'Plus Jakarta Sans',sans-serif;letter-spacing:-.03em;font-size:20px}
+  .lp-bento-card p{color:var(--lp-muted);line-height:1.6;margin:0;font-size:14.5px}
+  .lp-big{font-family:'Space Grotesk',sans-serif;font-size:clamp(44px,6vw,72px);font-weight:700;line-height:1;
+    background:linear-gradient(92deg,var(--lp-orange),var(--lp-lime));-webkit-background-clip:text;background-clip:text;color:transparent}
+  .lp-bars{display:flex;align-items:flex-end;gap:6px;height:74px;margin-top:18px}
+  .lp-bars i{flex:1;border-radius:5px 5px 0 0;background:linear-gradient(180deg,var(--lp-lime),var(--lp-orange));
+    opacity:.85;animation:lpBar 2.6s ease-in-out infinite alternate}
+  @keyframes lpBar{from{transform:scaleY(.72)}to{transform:scaleY(1)}}
+  .lp-nodes{display:flex;align-items:center;gap:0;margin-top:20px;font-size:12px;font-weight:800}
+  .lp-nodes span{border:1px solid rgba(204,255,0,.4);color:var(--lp-lime);border-radius:999px;padding:6px 12px;background:rgba(204,255,0,.07);white-space:nowrap}
+  .lp-nodes i{flex:1;height:2px;background:linear-gradient(90deg,var(--lp-orange),var(--lp-lime));min-width:14px}
+  .lp-term{margin-top:16px;background:rgba(0,0,0,.45);border:1px solid var(--lp-line);border-radius:12px;
+    padding:13px 15px;font-family:ui-monospace,Menlo,monospace;font-size:12.5px;color:#d4d4d8;line-height:1.75;text-align:left}
+  .lp-term b{color:var(--lp-lime)} .lp-term em{color:var(--lp-orange);font-style:normal}
+  /* como funciona */
+  .lp-steps{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-top:34px;position:relative;text-align:left}
+  .lp-steps::before{content:'';position:absolute;left:6%;right:6%;top:-17px;height:2px;
+    background:linear-gradient(90deg,transparent,var(--lp-orange),var(--lp-lime),transparent);
+    background-size:200% 100%;animation:lpLine 3.2s linear infinite}
+  @keyframes lpLine{to{background-position:-200% 0}}
+  .lp-step{padding:24px}.lp-step .n{display:grid;place-items:center;width:38px;height:38px;border-radius:50%;
+    background:linear-gradient(135deg,var(--lp-orange),var(--lp-lime));color:#0a0a0a;font-weight:900;margin-bottom:14px}
+  .lp-step h3{margin:0 0 8px;font-family:'Plus Jakarta Sans',sans-serif;letter-spacing:-.03em}
+  .lp-step p{color:var(--lp-muted);line-height:1.6;margin:0;font-size:14.5px}
+
+  .lp-services{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-top:30px;text-align:left}
+  .lp-svc{position:relative;background:var(--lp-card);border:1px solid var(--lp-line);border-radius:18px;
+    backdrop-filter:blur(16px);padding:24px;transition:transform .25s,border-color .25s}
+  .lp-svc:hover{transform:translateY(-4px);border-color:rgba(204,255,0,.55)}
+  .lp-svc h3{margin:0 0 14px;font-family:'Plus Jakarta Sans',sans-serif;letter-spacing:-.03em;font-size:18px;
+    background:linear-gradient(92deg,var(--lp-orange),var(--lp-lime));-webkit-background-clip:text;background-clip:text;color:transparent}
+  .lp-svc ul{list-style:none;margin:0;padding:0;display:grid;gap:11px}
+  .lp-svc li{color:var(--lp-muted);font-size:14px;line-height:1.55;padding-left:18px;position:relative}
+  .lp-svc li::before{content:'▸';position:absolute;left:0;color:var(--lp-lime);font-weight:900}
+  .lp-svc li b{color:var(--lp-text)}
+  @media(max-width:980px){.lp-services{grid-template-columns:repeat(2,1fr)}}
+  @media(max-width:640px){.lp-services{grid-template-columns:1fr}}
+  /* planos */
+  #login .plan-card .plan-tag{background:rgba(255,85,0,.14);color:#ffb38a;border-color:rgba(255,85,0,.4)}
+  #login .plan-card h2{color:var(--lp-text)}
+  #login .plan-card .plan-sub,#login .plan-note,#login .plan-card .plan-safe{color:var(--lp-muted)}
+  #login .plan-price{color:var(--lp-text)}#login .plan-price .per{color:var(--lp-muted)}
+  #login .plan-list li{color:#e4e4e7}
+  #login .plan-list li::before{background:rgba(204,255,0,.14);color:var(--lp-lime)}
+  #login .plan-card.featured{border-color:rgba(204,255,0,.6);box-shadow:0 22px 60px rgba(204,255,0,.12)}
+  #login .plan-card .plan-badge{background:linear-gradient(92deg,var(--lp-orange),var(--lp-lime));color:#0a0a0a}
+  #login .plan-card.featured .plan-tag{background:var(--lp-lime);color:#0a0a0a;border-color:var(--lp-lime)}
+  #login .faq summary{color:var(--lp-text)}#login .faq summary::after{color:var(--lp-lime)}
+  /* CTA final */
+  #login .final-cta{background:linear-gradient(135deg,rgba(255,85,0,.2),rgba(18,18,22,.75) 55%,rgba(204,255,0,.16));
+    border:1px solid rgba(255,85,0,.45);backdrop-filter:blur(16px);border-radius:24px}
+  #login .final-cta p{color:var(--lp-muted)}
+  .lp-capture{display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin:22px auto 4px;max-width:560px}
+  .lp-capture input{flex:1 1 260px;min-height:52px;border-radius:12px;border:1px solid var(--lp-line);
+    background:rgba(0,0,0,.45);color:var(--lp-text);padding:0 16px;font-size:15px}
+  .lp-capture input::placeholder{color:#71717a}
+  #login .home-footer{position:relative;z-index:1;background:transparent;border-top:1px solid var(--lp-line)}
+  #login .home-footer .features span{color:var(--lp-muted)}
+  #login .footer-policies{border-top-color:var(--lp-line)}
+  #login .footer-policies a{color:var(--lp-text)}#login .footer-copy{color:var(--lp-muted)}
+  #login .cookie-banner{background:rgba(10,10,12,.88);backdrop-filter:blur(16px);border-top:1px solid var(--lp-line)}
+  #login .cookie-banner p{color:var(--lp-muted)}#login .cookie-banner a{color:var(--lp-lime)}
+  .cookie-banner{background:rgba(10,10,12,.9)!important;color:#F4F4F5}
+  /* reveal on scroll (JS adiciona .lp-in) */
+  .lp-reveal{opacity:0;transform:translateY(28px) scale(.96);
+    transition:opacity .7s ease,transform .7s cubic-bezier(.22,.8,.3,1)}
+  .lp-reveal.lp-in{opacity:1;transform:none}
+  @media(max-width:980px){.lp-nav{display:none}.lp-bento{grid-template-columns:repeat(2,1fr)}
+    .lp-bento-card.full{grid-column:span 2}.lp-steps{grid-template-columns:1fr}.lp-steps::before{display:none}}
+  @media(max-width:640px){#login .login-hero{padding:38px 16px 56px}.lp-bento{grid-template-columns:1fr}
+    .lp-bento-card.wide,.lp-bento-card.full{grid-column:span 1}.lp-metrics{grid-template-columns:repeat(3,1fr)}
+    .lp-blob{filter:blur(90px)}#login .hero-copy h1{font-size:38px}}
+  @media(prefers-reduced-motion:reduce){.lp-blob,.lp-bars i,.lp-steps::before,.lp-badge i{animation:none}
+    .lp-reveal{opacity:1;transform:none;transition:none}}
+
   @media (max-width:480px){
     .demo-legend{grid-template-columns:1fr}
     .hero-chat{padding:17px 15px 15px;border-radius:20px}
@@ -9571,32 +9751,39 @@ const PAGE = `<!doctype html>
 
 <div id="login" class="hidden">
   <div class="bg-fx" aria-hidden="true">
-    <div class="glow g1"></div><div class="glow g2"></div>
+    <div class="lp-blob b1"></div><div class="lp-blob b2"></div><div class="lp-blob b3"></div><div class="glow g1"></div><div class="glow g2"></div>
     <div class="ring r1"></div><div class="ring r2"></div><div class="ring r3"></div>
   </div>
   <div class="topbar">
     <div class="brand"><div class="logo">TECHNE <span>AUTOMAÇÕES</span></div><small>TECHNE DIGITAL</small></div>
+    <nav class="lp-nav" aria-label="Navegação da página"><a href="#recursos">Recursos</a><a href="#como-funciona">Como funciona</a><a href="#plano">Planos</a></nav>
     <div class="topbar-actions">
       <button class="btn-ghost-dark" onclick="openLogin()">Entrar</button>
-      <a href="/cadastro" class="btn-cta" style="text-decoration:none">Criar minha conta</a>
+      <a href="/cadastro" class="btn-cta" style="text-decoration:none">Começar Agora</a>
     </div>
   </div>
   <section class="login-hero">
     <div class="hero-grid">
       <div class="hero-copy">
+        <span class="lp-badge"><i></i>NOVA GERAÇÃO DE IA AUTÔNOMA</span>
         <h1>Seu Instagram e WhatsApp atendendo e vendendo <span class="grad">sozinhos.</span></h1>
         <p>Enquanto você lê isto, alguém comentou no post de um concorrente e recebeu resposta em segundos. Com a Techne Automações, esse alguém é o seu cliente: comentário vira conversa, conversa vira lead, o Pix cai no chat e o post sai no horário — 24 horas por dia, sem você ficar preso no celular.</p>
         <div class="cta-row">
-          <a href="/cadastro" class="btn-cta" style="text-decoration:none">Assinar agora →</a>
-          <a href="#plano" class="btn-ghost-dark" style="text-decoration:none">Quero aproveitar</a>
+          <a href="/cadastro" class="btn-cta" style="text-decoration:none">Começar Agora →</a>
+          <a href="#demo" class="btn-ghost-dark" style="text-decoration:none">Ver Demonstração</a>
         </div>
         <p class="cta-note">Planos a partir de R$ 149/mês · contatos ilimitados, sem custo por contato · sem fidelidade</p>
         <div class="hero-points"><span>Agente de IA</span><span>Pix no chat</span><span>Agendamento de posts</span><span>Leads organizados</span></div>
       </div>
-      <aside class="hero-chat" aria-label="Conversa automática do agente de IA com um cliente">
+      <aside class="hero-chat" id="demo" aria-label="Conversa automática do agente de IA com um cliente">
         <div class="hero-chat-head"><div class="avatar">TD</div>
           <div><b>suaempresa</b><span>● Agente de IA online</span></div>
           <span class="live">Ao vivo</span></div>
+        <div class="lp-metrics" aria-label="Métricas em tempo real">
+          <div><b><span data-count="1284">0</span></b><span>Conversas hoje</span></div>
+          <div><b><em data-count="98">0</em>%</b><span>Respondidas</span></div>
+          <div><b><span data-count="42">0</span>ms</b><span>Resposta IA</span></div>
+        </div>
         <div class="hero-msgs">
           <div class="hero-step hero-client">Oi! Vi o post de vocês. Ainda tem disponível? 🙋</div>
           <div class="hero-step hero-agent"><small>Agente de IA</small>Oi, Maria! Tem sim 😊 Quer que eu já reserve o seu?</div>
@@ -9610,6 +9797,11 @@ const PAGE = `<!doctype html>
       </aside>
     </div>
 
+
+    <div class="lp-social" aria-label="Empresas que confiam">
+      <p>Times de tecnologia e vendas já automatizam com a Techne</p>
+      <div class="lp-logos"><span>NEXA◆</span><span>orbita.</span><span>VERTEX</span><span>lumina®</span><span>KAIRO</span><span>pulso_</span></div>
+    </div>
     <div class="demo" aria-label="Como a automação trabalha">
       <div class="demo-legend">
         <div><span class="n">1</span><div><b>Comentário com palavra-chave</b><span>“EU QUERO”, “AGENTE” ou a palavra que você definir.</span></div></div>
@@ -9627,6 +9819,36 @@ const PAGE = `<!doctype html>
 
     <div class="cta-row"><a href="/cadastro" class="btn-cta" style="text-decoration:none">Quero aproveitar →</a></div>
 
+
+    <div class="landing-section" id="recursos">
+      <h2>Velocidade de máquina. <span class="grad">Inteligência de gente.</span></h2>
+      <p>Infraestrutura pensada para responder em milissegundos, proteger os dados da sua empresa e conectar com tudo que você já usa.</p>
+      <div class="lp-bento">
+        <article class="lp-bento-card wide"><h3>⚡ Resposta em milissegundos</h3>
+          <p>O agente entende, decide e responde antes do cliente pensar em chamar o concorrente.</p>
+          <div class="lp-bars" aria-hidden="true"><i style="height:38%"></i><i style="height:55%"></i><i style="height:46%"></i><i style="height:70%"></i><i style="height:62%"></i><i style="height:86%"></i><i style="height:78%"></i><i style="height:100%"></i></div>
+          <div class="lp-nodes" aria-hidden="true"><span>Comentário</span><i></i><span>IA decide</span><i></i><span>Direct</span><i></i><span>Pix</span></div>
+          <div class="lp-term">$ agente --canal instagram<br><b>✓</b> intenção detectada: <em>compra</em> · 42ms<br><b>✓</b> lead salvo · Pix enviado · venda registrada</div>
+        </article>
+        <article class="lp-bento-card"><h3>🔒 Segurança e criptografia</h3>
+          <p>Segredos criptografados, isolamento por empresa, 2FA e API oficial da Meta. Sem robô paralelo, sem risco para a sua conta.</p></article>
+        <article class="lp-bento-card"><h3>⇄ Integrações via API</h3>
+          <p>WhatsApp, Instagram, Messenger, Google Sheets, Zapier, Make, CRM e webhook: o lead cai direto na sua ferramenta.</p></article>
+        <article class="lp-bento-card full"><div class="lp-big">+340%</div>
+          <h3>de eficiência no atendimento</h3>
+          <p>Mais conversas respondidas no mesmo dia, sem aumentar a equipe: a IA atende, qualifica, agenda e vende — você só entra para fechar.</p></article>
+      </div>
+    </div>
+
+    <div class="landing-section" id="como-funciona">
+      <h2>Como funciona</h2>
+      <p>Do cadastro à primeira venda automática em três passos, sem programar nada.</p>
+      <div class="lp-steps">
+        <article class="lp-step"><span class="n">1</span><h3>Conecte suas contas</h3><p>Instagram e WhatsApp oficiais da empresa, em poucos cliques, com as permissões da Meta.</p></article>
+        <article class="lp-step"><span class="n">2</span><h3>Treine o agente</h3><p>Preços, horários e serviços da sua empresa viram a base de conhecimento da IA, no seu tom.</p></article>
+        <article class="lp-step"><span class="n">3</span><h3>Venda no automático</h3><p>Comentário vira direct, direct vira lead, lead paga por Pix no chat. Você acompanha no painel.</p></article>
+      </div>
+    </div>
     <div class="landing-section">
       <h2>Você está perdendo venda no direct — e nem percebe</h2>
       <p>Cliente que comenta e não recebe resposta não espera: ele compra de quem respondeu primeiro. Veja a diferença:</p>
@@ -9667,6 +9889,50 @@ const PAGE = `<!doctype html>
       <p>Na prática: o cliente comenta “EU QUERO”, recebe resposta em segundos no direct, deixa nome e WhatsApp, tira dúvidas com a IA treinada nas informações da sua empresa e pode pagar por Pix sem sair da conversa — enquanto seus posts saem sozinhos no horário programado.</p>
     </div>
 
+
+    <div class="landing-section" id="servicos">
+      <h2>Tudo que tem dentro da plataforma</h2>
+      <p>Não é só automação de direct: é a operação comercial inteira da sua empresa em um painel só. Veja cada serviço:</p>
+      <div class="lp-services">
+        <article class="lp-svc"><h3>Atendimento e automação</h3><ul>
+          <li><b>Agente de IA</b> — atende no direct, comentários, WhatsApp e Messenger com a base da sua empresa, memória da conversa e meta de captura</li>
+          <li><b>Automação por palavra-chave e intenção</b> — comentário vira direct com botões, coleta nome, WhatsApp e e-mail</li>
+          <li><b>Fluxos com editor visual</b> — arrasta e solta, rascunho, pausar/publicar e passos de WhatsApp, e-mail, webhook e CRM</li>
+          <li><b>Caixa de entrada por conta</b> — inbox separada de cada Instagram, WhatsApp e Facebook, com assumir/devolver para a IA</li>
+          <li><b>Horário de atendimento e follow-up</b> — resposta fora do horário e retomada automática de conversa parada</li>
+        </ul></article>
+        <article class="lp-svc"><h3>Conteúdo e agendamentos</h3><ul>
+          <li><b>Agendamento de posts, Reels e carrosséis</b> — 2 a 10 slides, capa do Reel, prévia fiel ao Instagram e publicação cruzada no Facebook</li>
+          <li><b>Criativos com IA</b> — imagem e legenda geradas, sequência de até 14 dias de conteúdo</li>
+          <li><b>Métricas das publicações</b> — views, alcance, curtidas, comentários e salvamentos de cada post</li>
+          <li><b>Compactação automática de mídia</b> — sobe rápido sem perder qualidade visível</li>
+        </ul></article>
+        <article class="lp-svc"><h3>Vendas e prospecção</h3><ul>
+          <li><b>Vendas com Pix no chat</b> — catálogo, pedido e pagamento confirmado sem sair da conversa</li>
+          <li><b>Prospecção com IA</b> — busca empresas por segmento e região, valida contatos e prepara a abordagem</li>
+          <li><b>Disparos segmentados</b> — campanhas por tag no WhatsApp e Instagram, com templates aprovados</li>
+          <li><b>Templates de WhatsApp</b> — criar, enviar para aprovação da Meta e reutilizar</li>
+        </ul></article>
+        <article class="lp-svc"><h3>Clientes, agenda e organização</h3><ul>
+          <li><b>Leads em Kanban</b> — do primeiro contato ao ganho, com ficha completa e histórico</li>
+          <li><b>Contatos e tags</b> — importação de lista, deduplicação e segmentação</li>
+          <li><b>Calendário e reuniões</b> — a IA agenda, sala de vídeo própria e lembrete por WhatsApp e e-mail</li>
+          <li><b>Alertas em tempo real</b> — novo lead, venda paga, reunião marcada: você fica sabendo na hora</li>
+        </ul></article>
+        <article class="lp-svc"><h3>Integrações e multi-contas</h3><ul>
+          <li><b>CRM e planilhas</b> — RD Station, Mailchimp, ActiveCampaign, Leadlovers, Google Sheets, Zapier, Make e webhook</li>
+          <li><b>Multi-contas</b> — até 3 Instagram, 3 WhatsApp e 3 Páginas do Facebook no plano Pro, cada um com sua inbox e automações</li>
+          <li><b>Um espaço por cliente</b> — agências atendem vários clientes com dados totalmente isolados</li>
+          <li><b>E-mail próprio (SMTP)</b> — lembretes e mensagens saem pela conta da sua empresa</li>
+        </ul></article>
+        <article class="lp-svc"><h3>Gestão, segurança e planos</h3><ul>
+          <li><b>Uso e custos</b> — consumo de IA e WhatsApp acompanhado em tempo real, sem surpresa</li>
+          <li><b>Segurança e LGPD</b> — 2FA, segredos criptografados, auditoria, opt-out PARE/SAIR e exportação de dados</li>
+          <li><b>Planos em real, sem fidelidade</b> — Essencial R$ 149, IA R$ 249 e Pro R$ 499/mês, contatos ilimitados sem custo por contato</li>
+          <li><b>Assinatura no cartão, Pix ou boleto</b> — cancele quando quiser, dentro da plataforma</li>
+        </ul></article>
+      </div>
+    </div>
     <div class="landing-section" id="plano">
       <h2>Planos para cada momento da sua empresa</h2>
       <p>Sem pegadinha de contato ativo e sem cobrar em dólar: <strong>contatos ilimitados, sem custo por contato</strong>, em todos os planos. Você assina, conecta o Instagram e o WhatsApp da empresa e a automação começa a trabalhar no mesmo dia.</p>
@@ -9751,8 +10017,11 @@ const PAGE = `<!doctype html>
     <div class="final-cta">
       <h2>Seu próximo cliente já está no seu direct.</h2>
       <p>Ative a automação hoje a partir de R$ 149/mês, com contatos ilimitados, e pare de perder venda por demora na resposta. Leva poucos minutos para começar.</p>
+      <form class="lp-capture" action="/cadastro" method="get">
+        <input type="email" name="email" placeholder="Seu e-mail de trabalho" aria-label="Seu e-mail de trabalho" autocomplete="email">
+        <button type="submit" class="btn-cta">Começar Agora →</button>
+      </form>
       <div class="cta-row" style="justify-content:center">
-        <a href="/cadastro" class="btn-cta" style="text-decoration:none">Assinar agora →</a>
         <button class="btn-ghost-dark" onclick="openLogin()">Entrar na plataforma</button>
       </div>
       <p class="cta-note" style="margin-top:14px">Seja Notado. Seja Lembrado.</p>
@@ -14134,6 +14403,30 @@ function initCookieBanner(){
 }
 initCookieBanner();
 boot();
+</script>
+
+<script>
+/* Homepage: reveal on scroll, spotlight e contadores (personalizar: seletores/delays) */
+(function(){
+  var els=document.querySelectorAll('#login .hero-copy,#login .hero-chat,#login .lp-social,#login .landing-section,#login .example,#login .benefit,#login .pain,#login .plan-card,#login .lp-bento-card,#login .lp-step,#login .demo-legend>div,#login .lp-svc,#login .final-cta');
+  els.forEach(function(el,i){el.classList.add('lp-reveal');el.style.transitionDelay=((i%4)*90)+'ms';});
+  if('IntersectionObserver' in window){
+    var io=new IntersectionObserver(function(es){es.forEach(function(e){
+      if(e.isIntersecting){e.target.classList.add('lp-in');io.unobserve(e.target);}});},{threshold:.12});
+    els.forEach(function(el){io.observe(el);});
+  }else{els.forEach(function(el){el.classList.add('lp-in');});}
+  document.querySelectorAll('#login .example,#login .benefit,#login .pain,#login .plan-card,.lp-bento-card,.lp-step')
+    .forEach(function(card){card.addEventListener('pointermove',function(ev){
+      var r=card.getBoundingClientRect();
+      card.style.setProperty('--mx',((ev.clientX-r.left)/r.width*100)+'%');
+      card.style.setProperty('--my',((ev.clientY-r.top)/r.height*100)+'%');});});
+  document.querySelectorAll('[data-count]').forEach(function(el){
+    var target=+el.getAttribute('data-count'),start=null;
+    function tick(ts){if(!start)start=ts;var k=Math.min(1,(ts-start)/1600);
+      el.textContent=Math.round(target*k).toLocaleString('pt-BR');
+      if(k<1)requestAnimationFrame(tick);}
+    requestAnimationFrame(tick);});
+})();
 </script>
 </body>
 </html>`;
