@@ -1196,7 +1196,7 @@ function recordUsage(workspace, kind, extra = {}) {
   db.usage.unshift({ id: crypto.randomBytes(8).toString('hex'), workspaceId: workspace.id,
     kind, provider: extra.provider || '', model: extra.model || '',
     inputTokens: Number(extra.inputTokens) || 0, outputTokens: Number(extra.outputTokens) || 0,
-    totalTokens: Number(extra.totalTokens) || ((Number(extra.inputTokens) || 0) + (Number(extra.outputTokens) || 0)),
+    totalTokens: Math.max(Number(extra.totalTokens) || 0, (Number(extra.inputTokens) || 0) + (Number(extra.outputTokens) || 0)),
     count: Number(extra.count) || 1, source: extra.source || '', at: now(),
     category: extra.category || '', phoneNumberId: extra.phoneNumberId || '',
     wamid: extra.wamid || '', billable: extra.billable == null ? null : Boolean(extra.billable),
@@ -1217,7 +1217,9 @@ function usageSummary(workspaceId, month) {
       authentication: {count:0,billable:0,free:0,costBrl:0},
       service: {count:0,billable:0,free:0,costBrl:0} },
     whatsappServiceFree: { quotaPerNumber: 0, used: 0, remaining: 0, numbers: {} },
-    platformTokens: 0, platformImages: 0, ownTokens: 0, ownImages: 0 };
+    platformTokens: 0, platformImages: 0, ownTokens: 0, ownImages: 0,
+    platformInputTokens: 0, platformOutputTokens: 0, platformAiCalls: 0,
+    ownInputTokens: 0, ownOutputTokens: 0, ownAiCalls: 0 };
   const prices = usagePrices();
   const waPrice = { marketing: prices.waMarketingBrl ?? 0.3217, utility: prices.waUtilityBrl ?? 0.035,
     authentication: prices.waAuthBrl ?? 0.035, service: prices.waServiceBrl ?? 0.035 };
@@ -1268,8 +1270,12 @@ function usageSummary(workspaceId, month) {
     if (u.kind === 'ai_text' || u.kind === 'ai_caption') {
       sum.aiCalls += 1; sum.inputTokens += u.inputTokens; sum.outputTokens += u.outputTokens;
       sum.totalTokens += u.totalTokens;
-      if (u.source === 'platform') sum.platformTokens += u.totalTokens;
-      else if (u.source === 'own') sum.ownTokens += u.totalTokens;
+      if (u.source === 'platform') { sum.platformTokens += u.totalTokens;
+        sum.platformInputTokens += u.inputTokens; sum.platformOutputTokens += u.outputTokens;
+        sum.platformAiCalls += 1; }
+      else if (u.source === 'own') { sum.ownTokens += u.totalTokens;
+        sum.ownInputTokens += u.inputTokens; sum.ownOutputTokens += u.outputTokens;
+        sum.ownAiCalls += 1; }
       if (u.kind === 'ai_caption') sum.captions += 1;
       const inp = prices[(u.provider || 'gemini') + 'InputPer1M'] || 0;
       const out = prices[(u.provider || 'gemini') + 'OutputPer1M'] || 0;
@@ -4532,7 +4538,13 @@ function planCatalog() {
     b.planCatalog = DEFAULT_PLAN_CATALOG.map((p, i) => sanitizePlan(p, i));
   }
   const catalog = b.planCatalog.map((p, i) => sanitizePlan(p, i));
+  // Limites pré-registrados dos planos oficiais (26/12/2026): corrigem
+  // catálogos antigos salvos sem os valores e valem já na troca de plano.
+  const presetAi = { essencial: { aiIncluded: false, aiPosts: false, monthlyTokens: 0, monthlyImages: 0 },
+    ia: { aiIncluded: true, aiPosts: true, monthlyTokens: 1000000, monthlyImages: 30 },
+    pro: { aiIncluded: true, aiPosts: true, monthlyTokens: 3000000, monthlyImages: 100 } };
   for (const plan of catalog) {
+    if (presetAi[plan.id]) Object.assign(plan, presetAi[plan.id]);
     if (plan.id === 'pro') {
       if (Number(plan.value) === 399) plan.value = 499;
       const feat = 'Até 3 contas de Instagram, WhatsApp e Facebook no mesmo espaço';
@@ -4676,8 +4688,9 @@ function workspaceSubscription(workspace) {
 function workspacePlan(workspace) {
   const sub = workspaceSubscription(workspace);
   if (!sub) return null;
+  const cleanName = String(sub.planName || '').replace(/^Techne Automações\s+/i, '').trim();
   return planCatalog().find((p) => (sub.planId && p.id === sub.planId) ||
-    (!sub.planId && p.name === sub.planName)) || null;
+    (!sub.planId && (p.name === sub.planName || p.name === cleanName))) || null;
 }
 /* Direito à IA integrada (token da plataforma) deste workspace.
  * Sem assinatura (espaço da Techne e clientes criados manualmente antes
@@ -4706,7 +4719,12 @@ function aiUsageStatus(workspace) {
     tokensPct: pct(sum.platformTokens, allowance.monthlyTokens),
     monthlyImages: allowance.monthlyImages, usedImages: sum.platformImages,
     imagesPct: pct(sum.platformImages, allowance.monthlyImages),
+    remainingTokens: allowance.monthlyTokens > 0 ? Math.max(0, allowance.monthlyTokens - sum.platformTokens) : null,
+    remainingImages: allowance.monthlyImages > 0 ? Math.max(0, allowance.monthlyImages - sum.platformImages) : null,
+    platformInputTokens: sum.platformInputTokens, platformOutputTokens: sum.platformOutputTokens,
+    platformAiCalls: sum.platformAiCalls, month: sum.month,
     ownTokens: sum.ownTokens, ownImages: sum.ownImages,
+    ownInputTokens: sum.ownInputTokens, ownOutputTokens: sum.ownOutputTokens, ownAiCalls: sum.ownAiCalls,
   };
 }
 function asaasBase() {
@@ -5355,14 +5373,23 @@ async function generateCaption(workspace, prompt, dayIndex) {
           messages: [{ role: 'user', content: ask }] }),
         signal: AbortSignal.timeout(30000) });
       const data = await res.json().catch(() => ({}));
-      return Array.isArray(data.content) ? data.content.map((c) => c.text || '').join('').trim().slice(0, 2200) : '';
+      const text = Array.isArray(data.content) ? data.content.map((c) => c.text || '').join('').trim().slice(0, 2200) : '';
+      if (text) recordUsage(workspace, 'ai_caption', { provider: 'claude', model: 'claude-haiku-4-5-20251001',
+        source: cfg.source, inputTokens: data.usage && data.usage.input_tokens,
+        outputTokens: data.usage && data.usage.output_tokens });
+      return text;
     }
     const res = await fetch('https://api.openai.com/v1/chat/completions', {
       method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + cfg.apiKey },
       body: JSON.stringify({ model: 'gpt-4o-mini', messages: [{ role: 'user', content: ask }], max_tokens: 400 }),
       signal: AbortSignal.timeout(30000) });
     const data = await res.json().catch(() => ({}));
-    return data.choices && data.choices[0] ? String(data.choices[0].message.content || '').trim().slice(0, 2200) : '';
+    const text = data.choices && data.choices[0] ? String(data.choices[0].message.content || '').trim().slice(0, 2200) : '';
+    if (text) recordUsage(workspace, 'ai_caption', { provider: 'openai', model: 'gpt-4o-mini', source: cfg.source,
+      inputTokens: data.usage && data.usage.prompt_tokens,
+      outputTokens: data.usage && data.usage.completion_tokens,
+      totalTokens: data.usage && data.usage.total_tokens });
+    return text;
   } catch { return ''; }
 }
 function fallbackCaption(workspace, prompt) {
@@ -9848,19 +9875,17 @@ const PAGE = `<!doctype html>
   .hero-chat-head span{font-size:12.5px;color:#15803d;font-weight:700}
   .hero-chat-head .live{margin-left:auto;background:#ecf6f8;color:#155e75;border:1px solid #c8e2e9;
     border-radius:999px;padding:4px 11px;font-size:11px;font-weight:800;letter-spacing:.05em;text-transform:uppercase}
-  .hero-msgs{display:flex;flex-direction:column;gap:9px;min-height:292px}
-  .hero-step{opacity:0;transform:translateY(8px);animation:heroCycle 15s ease infinite}
-  .hero-step:nth-child(1){animation-delay:.4s}
-  .hero-step:nth-child(2){animation-delay:2.8s}
-  .hero-step:nth-child(3){animation-delay:5.2s}
-  .hero-step:nth-child(4){animation-delay:7.6s}
-  .hero-step:nth-child(5){animation-delay:10.2s}
-  @keyframes heroCycle{
-    0%{opacity:0;transform:translateY(8px)}
-    4%{opacity:1;transform:none}
-    89%{opacity:1;transform:none}
-    97%,100%{opacity:0;transform:translateY(-4px)}
-  }
+  .hero-msgs{display:flex;flex-direction:column;gap:9px;min-height:342px}
+  .hero-step{opacity:1;transform:none;transition:opacity .45s ease,transform .45s ease}
+  .hero-msgs.js-anim .hero-step{opacity:0;transform:translateY(10px) scale(.98);pointer-events:none}
+  .hero-msgs.js-anim .hero-step.show{opacity:1;transform:none}
+  .hero-typing{align-self:flex-start;display:none;gap:5px;padding:11px 14px;border-radius:16px;
+    border-bottom-left-radius:5px;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.12)}
+  .hero-typing.on{display:flex}
+  .hero-typing i{width:7px;height:7px;border-radius:50%;background:#CCFF00;animation:heroTyping 1s ease-in-out infinite}
+  .hero-typing i:nth-child(2){animation-delay:.15s;background:#FF5500}
+  .hero-typing i:nth-child(3){animation-delay:.3s}
+  @keyframes heroTyping{0%,100%{transform:translateY(0);opacity:.45}50%{transform:translateY(-4px);opacity:1}}
   .hero-client{align-self:flex-end;background:#0e7490;color:#fff;border-radius:16px;
     border-bottom-right-radius:5px;padding:10px 14px;font-size:14px;line-height:1.5;max-width:88%}
   .hero-agent{align-self:flex-start;background:#eef2f6;color:#14213d;border-radius:16px;
@@ -9877,7 +9902,8 @@ const PAGE = `<!doctype html>
     border-radius:13px;padding:11px 14px;font-size:13px;font-weight:800;line-height:1.45}
   .hero-sale span{display:block;color:#3f7a55;font-weight:600;font-size:12.5px;margin-top:2px}
   @media (prefers-reduced-motion:reduce){
-    .hero-step{animation:none;opacity:1;transform:none}
+    .hero-step,.hero-msgs.js-anim .hero-step{animation:none;opacity:1!important;transform:none!important;transition:none}
+    .hero-typing{display:none!important}
   }
   .plan-card{background:#fff;color:#14213d;border-radius:20px;padding:28px 28px 24px;
     box-shadow:0 24px 54px rgba(0,0,0,.38);border:1px solid rgba(255,255,255,.25)}
@@ -10156,10 +10182,115 @@ const PAGE = `<!doctype html>
   @media (max-width:480px){
     .demo-legend{grid-template-columns:1fr}
     .hero-chat{padding:17px 15px 15px;border-radius:20px}
-    .hero-msgs{min-height:0}
+    .hero-msgs{min-height:372px}
     .plan-card{padding:22px 20px}
     .plan-price .val{font-size:46px}
     .hero-copy>p{font-size:16px}
+  }
+
+  /* ===== Identidade interna = homepage (26/12/2026, pedido do Marcelo) =====
+     Preto profundo, glass escuro, laranja elétrico e verde-lima também no
+     painel. Os dois temas ficam na identidade: claro = grafite glass,
+     escuro = preto #050507. Contraste conferido nos pares texto/fundo. */
+  :root,body.dark{
+    --bg:#050507;--panel:rgba(18,18,22,.78);--ink:#F4F4F5;--text:#EDEDF0;--muted:#B9B9C4;
+    --line:rgba(255,255,255,.12);--accent:#FF5500;--accent-dark:#ff7a1a;--accent-soft:rgba(255,85,0,.14);
+    --ok:#CCFF00;--warn:#FFB020;--danger:#FF6B6B;--radius:16px;
+    --shadow:0 18px 44px rgba(0,0,0,.45);
+  }
+  body:not(.dark){--bg:#0B0B0F;--panel:rgba(24,24,30,.82)}
+  body{background:
+    radial-gradient(560px 380px at 88% -6%,rgba(255,85,0,.16),transparent 65%),
+    radial-gradient(520px 360px at -8% 34%,rgba(204,255,0,.09),transparent 65%),
+    linear-gradient(rgba(255,255,255,.028) 1px,transparent 1px),
+    linear-gradient(90deg,rgba(255,255,255,.028) 1px,transparent 1px),var(--bg);
+    background-size:auto,auto,44px 44px,44px 44px,auto;background-attachment:fixed}
+  ::selection{background:#CCFF00;color:#0a0a0a}
+  a{color:#FFB38A}
+  .sidebar{background:rgba(8,8,11,.88)!important;backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);
+    border-right:1px solid var(--line);color:#EDEDF0}
+  .brand .logo{font-family:'Plus Jakarta Sans',Inter,sans-serif;color:#F4F4F5}
+  .brand .logo span{background:linear-gradient(90deg,#FF5500,#CCFF00);-webkit-background-clip:text;
+    background-clip:text;color:transparent}
+  .brand small,.side-foot{color:#A1A1AA}
+  .nav-item{color:#C9C9D4;border-radius:12px;min-height:42px}
+  .nav-item:hover{color:#fff;background:rgba(255,255,255,.07)}
+  .nav-item.active{color:#0a0a0a;background:linear-gradient(92deg,#FF5500,#ff8a3d 58%,#CCFF00);font-weight:850}
+  .collapse-btn{background:rgba(255,255,255,.06);border-color:var(--line);color:#EDEDF0}
+  .main .topbar{background:rgba(8,8,11,.86);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);
+    border-bottom:1px solid rgba(255,85,0,.45);color:#F4F4F5}
+  .main .topbar .crumb,.user-email,.ws-picker-text small{color:#A1A1AA}
+  .ws-picker-btn,.bell-btn,.user-chip{background:rgba(255,255,255,.06);border-color:var(--line);color:#F4F4F5}
+  .ws-picker-btn:hover,.bell-btn:hover{background:rgba(255,255,255,.11)}
+  .bell-badge{border-color:#050507;background:#FF5500;color:#140800}
+  .avatar{background:linear-gradient(135deg,#FF5500,#CCFF00);color:#0a0a0a}
+  h1,h2{font-family:'Plus Jakarta Sans',Inter,sans-serif;color:var(--ink)}
+  h1 .grad{background:linear-gradient(92deg,#FF5500,#CCFF00);-webkit-background-clip:text;
+    background-clip:text;color:transparent}
+  .card,.bell-panel,#helpPop,.alert-card,.cookie-banner{background:var(--panel);color:var(--text);
+    border:1px solid var(--line);border-radius:18px;backdrop-filter:blur(16px);
+    -webkit-backdrop-filter:blur(16px);box-shadow:var(--shadow)}
+  .card.hover:hover{border-color:rgba(255,85,0,.55)}
+  .hero{background:linear-gradient(135deg,rgba(255,85,0,.20),rgba(18,18,22,.82) 55%,rgba(204,255,0,.13));
+    border:1px solid rgba(255,85,0,.42);color:#F4F4F5;border-radius:20px}
+  .hero p{color:#C9C9D4}
+  .btn{background:linear-gradient(92deg,#FF5500,#ff7a1a 58%,#CCFF00);color:#0a0a0a;
+    border:1px solid transparent;border-radius:12px;font-weight:850;min-height:42px}
+  .btn:hover{background:linear-gradient(92deg,#ff6a1f,#ff8a3d 58%,#d8ff4d);color:#0a0a0a}
+  .btn.ghost,body.dark .btn.ghost{background:rgba(255,255,255,.06);color:#F4F4F5;border:1px solid var(--line)}
+  .btn.ghost:hover,body.dark .btn.ghost:hover{background:rgba(204,255,0,.12);border-color:rgba(204,255,0,.5);color:#fff}
+  .btn.danger,body.dark .btn.danger{background:rgba(255,107,107,.10);color:#FF9B9B;border:1px solid rgba(255,107,107,.45)}
+  .btn.danger:hover,body.dark .btn.danger:hover{background:rgba(255,107,107,.18);color:#FFC2C2}
+  .badge.on,body.dark .badge.on{background:rgba(204,255,0,.14);color:#CCFF00}
+  .badge.off,body.dark .badge.off{background:rgba(255,107,107,.14);color:#FF9B9B}
+  .badge.neutral,body.dark .badge.neutral{background:rgba(255,255,255,.09);color:#C9C9D4}
+  .badge.warn,body.dark .badge.warn,.badge.star,body.dark .badge.star{background:rgba(255,176,32,.15);color:#FFC65C}
+  .tag,body.dark .tag{background:rgba(255,85,0,.12);border-color:rgba(255,85,0,.42);color:#FFB38A}
+  input,select,textarea,body.dark input,body.dark select,body.dark textarea,
+  .rich-editor,body.dark .rich-editor{background:rgba(0,0,0,.42);color:#F4F4F5;border-color:var(--line);border-radius:12px}
+  input::placeholder,textarea::placeholder{color:#8E8E9B}
+  input:focus,select:focus,textarea:focus{border-color:#FF5500;box-shadow:0 0 0 3px rgba(255,85,0,.22)}
+  label{color:#D8D8E0}
+  code,body.dark code{background:rgba(0,0,0,.45);color:#CCFF00;border-color:var(--line)}
+  th,body.dark th{color:#A1A1AA}
+  td{color:var(--text)}
+  .conv:hover td{background:rgba(255,255,255,.045)}
+  .step{background:rgba(255,255,255,.04);border-color:var(--line)}
+  .banner{background:rgba(255,176,32,.12);border-color:rgba(255,176,32,.45);color:#FFD58A}
+  .banner.ok{background:rgba(204,255,0,.10);border-color:rgba(204,255,0,.42);color:#E4FF8A}
+  .banner.err{background:rgba(255,107,107,.12);border-color:rgba(255,107,107,.45);color:#FFC2C2}
+  .info-btn{border-color:#FF5500;color:#FFB38A}
+  .info-btn:hover,.info-btn:focus-visible{background:#FF5500;color:#140800}
+  #toast{background:#14141A;color:#F4F4F5;border:1px solid rgba(204,255,0,.45)}
+  .alert-card{border-left:5px solid #FF5500}
+  .bell-item{color:var(--text)} .bell-item b{color:var(--ink)}
+  .bell-item:hover{background:rgba(255,255,255,.05)}
+  .bell-item.unread{background:rgba(255,85,0,.12)}
+  .bar{background:linear-gradient(180deg,#CCFF00,#FF5500)}
+  .chat{background:var(--panel);color:var(--text);border-color:var(--line)}
+  .chat-head{border-bottom-color:var(--line)}
+  .msg.bot{background:rgba(255,255,255,.08);color:#F4F4F5}
+  .msg.user{background:#FF5500;color:#140800;font-weight:600}
+  .quick button,body.dark .quick button{background:rgba(255,255,255,.05);border-color:rgba(204,255,0,.5);color:#E4FF8A}
+  .quick button:hover{background:rgba(204,255,0,.13)}
+  .flow-canvas,body.dark .flow-canvas{background:radial-gradient(circle,rgba(255,255,255,.20) 1px,transparent 1px);
+    background-size:22px 22px;background-color:rgba(10,10,13,.82)}
+  .flow-node{background:rgba(24,24,30,.94);border-color:var(--line);color:var(--text)}
+  .flow-node.selected{border-color:#FF5500}
+  .flow-node .connect{background:#14141A;border-color:#FF5500;color:#FFB38A}
+  .flow-node .connect.armed{background:#CCFF00;color:#0a0a0a;border-color:#CCFF00}
+  .flow-palette button,body.dark .flow-palette button{background:rgba(255,255,255,.05);
+    border-color:var(--line);color:#EDEDF0}
+  .flow-palette button:hover{border-color:rgba(204,255,0,.55);color:#E4FF8A}
+  .rich-toolbar,body.dark .rich-toolbar{background:rgba(255,255,255,.05);border-color:var(--line)}
+  .rich-pop{background:#17171E;color:var(--text);border-color:var(--line)}
+  .rich-pop button{color:var(--text)}
+  .upload-box,body.dark .upload-box{background:rgba(255,255,255,.04);border-color:var(--line)}
+  ::-webkit-scrollbar-thumb{background:linear-gradient(180deg,#FF5500,#CCFF00)}
+  html{scrollbar-color:#FF5500 transparent}
+  @media (max-width:900px){
+    .sidebar{background:rgba(8,8,11,.97)!important}
+    .main .topbar{padding-left:12px;padding-right:12px}
   }
 </style>
 </head>
@@ -10200,7 +10331,8 @@ const PAGE = `<!doctype html>
           <div><b><em data-count="98">0</em>%</b><span>Respondidas</span></div>
           <div><b><span data-count="42">0</span>ms</b><span>Resposta IA</span></div>
         </div>
-        <div class="hero-msgs">
+        <div class="hero-msgs" id="heroMsgs">
+          <div class="hero-typing" id="heroTyping" aria-hidden="true"><i></i><i></i><i></i></div>
           <div class="hero-step hero-client">Oi! Vi o post de vocês. Ainda tem disponível? 🙋</div>
           <div class="hero-step hero-agent"><small>Agente de IA</small>Oi, Maria! Tem sim 😊 Quer que eu já reserve o seu?</div>
           <div class="hero-step hero-client">Quero! Como faço para pagar?</div>
@@ -13802,7 +13934,8 @@ async function viewUsage(el){
     var planCell=u.unlimited?'Sem limite de plano'
       :(!u.aiIncluded?esc(u.planName||w.planName||'—')+' · IA com chave própria'
       :esc(u.planName||'—')+'<br>'+fmtNum(u.usedTokens)+' / '+fmtNum(u.monthlyTokens)+' tokens ('+(u.tokensPct||0)+'%)'
-        +'<br>'+fmtNum(u.usedImages)+' / '+fmtNum(u.monthlyImages)+' imagens ('+(u.imagesPct||0)+'%)');
+        +'<br><span class="muted">restam '+fmtNum(u.remainingTokens)+' · entrada '+fmtNum(u.platformInputTokens)+' + saída '+fmtNum(u.platformOutputTokens)+'</span>'
+        +'<br>'+fmtNum(u.usedImages)+' / '+fmtNum(u.monthlyImages)+' imagens ('+(u.imagesPct||0)+'%) · restam '+fmtNum(u.remainingImages));
     html+='<tr><td><strong>'+esc(w.name)+'</strong></td><td>'+planCell+'</td>'
       +'<td>'+fmtNum(s.totalTokens)+' <span class="muted">('+fmtNum(s.inputTokens)+' / '+fmtNum(s.outputTokens)+')</span></td>'
       +'<td>'+fmtNum(s.images)+'</td><td>'+fmtNum(s.whatsappSent)+' / '+fmtNum(s.whatsappReceived)
@@ -13878,7 +14011,8 @@ async function viewSubscription(el){
           ?'<p><strong>'+fmtNum(d.aiUsage.usedTokens)+'</strong> de '+fmtNum(d.aiUsage.monthlyTokens)+' tokens ('+d.aiUsage.tokensPct+'%)'
             +' · <strong>'+fmtNum(d.aiUsage.usedImages)+'</strong> de '+fmtNum(d.aiUsage.monthlyImages)+' imagens ('+d.aiUsage.imagesPct+'%)</p>'
             +'<div style="height:10px;background:var(--line);border-radius:99px;overflow:hidden"><div style="height:100%;width:'+d.aiUsage.tokensPct+'%;background:var(--accent)"></div></div>'
-            +'<p class="muted" style="line-height:1.6">Ao atingir o limite, a IA integrada pausa até o mês seguinte. Para continuar, faça upgrade ou cadastre sua própria chave em Integrações — ela nunca é bloqueada.</p>'
+            +'<p class="muted" style="line-height:1.6">Restam <strong>'+fmtNum(d.aiUsage.remainingTokens)+' tokens</strong> e <strong>'+fmtNum(d.aiUsage.remainingImages)+' imagens</strong> neste mês ('+esc(d.aiUsage.month||'')+'). Contagem real da API: '+fmtNum(d.aiUsage.platformInputTokens)+' tokens de entrada + '+fmtNum(d.aiUsage.platformOutputTokens)+' de saída em '+fmtNum(d.aiUsage.platformAiCalls)+' respostas/legendas da IA integrada. Não é um custo fixo por mensagem: cada resposta consome conforme o tamanho da conversa e da base da empresa.</p>'
+            +'<p class="muted" style="line-height:1.6">Ao atingir o limite, a IA integrada pausa até o mês seguinte. Para continuar, faça upgrade ou cadastre sua própria chave em Integrações — ela nunca é bloqueada'+(d.aiUsage.ownTokens?' (chave própria neste mês: '+fmtNum(d.aiUsage.ownTokens)+' tokens, fora do limite do plano)':'')+'.</p>'
           :'<p class="muted" style="line-height:1.6">Seu plano usa a sua própria chave de IA (sem limite da plataforma). Nos planos IA e Pro a IA já vem integrada.</p>')
         +'</div>'
       :'')
@@ -15019,7 +15153,7 @@ boot();
 <script>
 /* Homepage: reveal on scroll, spotlight e contadores (personalizar: seletores/delays) */
 (function(){
-  var els=document.querySelectorAll('#login .hero-copy,#login .hero-chat,#login .landing-section,#login .example,#login .benefit,#login .pain,#login .plan-card,#login .lp-bento-card,#login .lp-step,#login .demo-legend>div,#login .lp-svc,#login .final-cta');
+  var els=document.querySelectorAll('#login .landing-section,#login .example,#login .benefit,#login .pain,#login .plan-card,#login .lp-bento-card,#login .lp-step,#login .demo-legend>div,#login .lp-svc,#login .final-cta');
   els.forEach(function(el,i){el.classList.add('lp-reveal');el.style.transitionDelay=((i%4)*90)+'ms';});
   if('IntersectionObserver' in window){
     var io=new IntersectionObserver(function(es){es.forEach(function(e){
@@ -15037,6 +15171,42 @@ boot();
       el.textContent=Math.round(target*k).toLocaleString('pt-BR');
       if(k<1)requestAnimationFrame(tick);}
     requestAnimationFrame(tick);});
+  /* Demonstração do hero: sequência automática em loop (mobile e desktop),
+     sem depender de hover/scroll. Sem JS ou com movimento reduzido, a
+     conversa inteira fica visível. */
+  var msgs=document.getElementById('heroMsgs');
+  var typing=document.getElementById('heroTyping');
+  var steps=msgs?Array.prototype.slice.call(msgs.querySelectorAll('.hero-step')):[];
+  var reduced=false;
+  try{reduced=window.matchMedia('(prefers-reduced-motion: reduce)').matches;}catch(e){}
+  if(msgs&&steps.length&&!reduced){
+    msgs.classList.add('js-anim');
+    var timers=[];
+    function clearTimers(){timers.forEach(function(t){clearTimeout(t)});timers=[];}
+    function play(){
+      clearTimers();
+      steps.forEach(function(st){st.classList.remove('show');});
+      if(typing)typing.classList.remove('on');
+      var at=350;
+      steps.forEach(function(st,i){
+        if(i>0){
+          timers.push(setTimeout(function(){if(typing)typing.classList.add('on');},at));
+          at+=750;
+        }
+        timers.push(setTimeout(function(){
+          if(typing)typing.classList.remove('on');
+          st.classList.add('show');
+        },at));
+        at+=1450;
+      });
+      timers.push(setTimeout(play,at+2600));
+    }
+    play();
+    document.addEventListener('visibilitychange',function(){
+      if(document.hidden){clearTimers();}
+      else{play();}
+    });
+  }
 })();
 </script>
 </body>
