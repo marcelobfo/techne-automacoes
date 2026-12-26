@@ -2093,6 +2093,8 @@ async function aiReply(workspace, userText, extraInstructions = '', conv = null)
     'Responda de forma curta, simpática e em português, ajudando a pessoa e ' +
     'convidando para continuar a conversa. Não invente preços nem prazos.';
   instructions += '\nESCOPO FIXO DO ATENDIMENTO: você atende clientes desta empresa somente sobre seus produtos, serviços, preços, horários, pedidos, agendamentos e suporte. Não atue como assistente pessoal ou de uso geral. Para assuntos fora desse escopo, responda brevemente que só pode ajudar com o atendimento da empresa e ofereça encaminhar para a equipe.';
+  const _depts=departmentsOf(workspace).filter(d=>d.active!==false);
+  instructions += '\nTRANSFERÊNCIA PARA HUMANO: se o cliente pedir uma pessoa, estiver insatisfeito, ou o assunto exigir decisão humana, responda avisando que vai transferir e termine a resposta com o marcador [TRANSFERIR' + (_depts.length ? ':nome do setor' : '') + '] (o marcador não é mostrado ao cliente).' + (_depts.length ? ' Setores disponíveis: ' + _depts.map(d=>d.name+(d.description?' ('+d.description+')':'')).join('; ') + '. Use exatamente o nome de um setor no marcador.' : '');
   const kbText = [ai.knowledge || '']
     .concat((Array.isArray(ai.knowledgeFiles) ? ai.knowledgeFiles : []).map((f) => f.text || ''))
     .join('\n\n');
@@ -6984,6 +6986,80 @@ async function handleApi(req, res, url) {
     return sendJson(res, 404, { ok: false, error: 'Rota não encontrada.' });
   }
 
+
+  /* ---------- equipe: usuários, perfis e setores do cliente ---------- */
+  if (resource === 'team') {
+    const isManager = user.role === 'admin' || clientRoleOf(user) === 'owner';
+    if (req.method === 'GET' && !parts[2]) {
+      return sendJson(res, 200, {
+        departments: departmentsOf(workspace).map(publicDepartment),
+        users: workspaceUsers(workspace).map(publicUser),
+        canManage: isManager,
+        me: { id: user.id, departmentId: user.departmentId || '', clientRole: user.role==='admin'?'admin':clientRoleOf(user) },
+      });
+    }
+    if (!isManager) return sendJson(res, 403, { ok:false, error:'Gestão de equipe e setores fica com o dono da conta.' });
+    if (req.method === 'POST' && parts[2] === 'departments') {
+      const body = await readBody(req);
+      const name = String(body.name||'').trim().slice(0,60);
+      if (name.length < 2) return sendJson(res,400,{ok:false,error:'Informe o nome do setor.'});
+      if (departmentsOf(workspace).some(d=>normalize(d.name)===normalize(name)))
+        return sendJson(res,409,{ok:false,error:'Já existe um setor com esse nome.'});
+      const dept={id:uid('dept'),name,description:String(body.description||'').trim().slice(0,200),active:true,createdAt:now()};
+      departmentsOf(workspace).push(dept);
+      audit(user,'team.department_created','Setor "'+name+'" criado em "'+workspace.name+'".',workspace.id);
+      saveDb(); return sendJson(res,201,{ok:true,department:publicDepartment(dept)});
+    }
+    if (req.method === 'PATCH' && parts[2] === 'departments' && parts[3]) {
+      const dept=departmentsOf(workspace).find(d=>d.id===parts[3]);
+      if(!dept) return sendJson(res,404,{ok:false,error:'Setor não encontrado.'});
+      const body=await readBody(req);
+      if(typeof body.name==='string'&&body.name.trim().length>=2) dept.name=body.name.trim().slice(0,60);
+      if(typeof body.description==='string') dept.description=body.description.trim().slice(0,200);
+      if(typeof body.active==='boolean') dept.active=body.active;
+      for(const u of db.users||[]) if(u.workspaceId===workspace.id&&u.departmentId===dept.id) u.departmentName=dept.active?dept.name:'';
+      audit(user,'team.department_updated','Setor "'+dept.name+'" atualizado em "'+workspace.name+'".',workspace.id);
+      saveDb(); return sendJson(res,200,{ok:true,department:publicDepartment(dept)});
+    }
+    if (req.method === 'POST' && parts[2] === 'users' && !parts[3]) {
+      const body=await readBody(req); const valid=validateNewUser(body);
+      if(valid.error) return sendJson(res,400,{ok:false,error:valid.error});
+      const dept=body.departmentId?departmentById(workspace,body.departmentId):null;
+      if(body.departmentId&&!dept) return sendJson(res,400,{ok:false,error:'Setor não encontrado.'});
+      const {salt,passwordHash}=hashPassword(valid.password);
+      const nu={id:uid('user'),workspaceId:workspace.id,role:'client',
+        clientRole:['owner','attendant','viewer'].includes(body.clientRole)?body.clientRole:'attendant',
+        departmentId:dept?dept.id:'',departmentName:dept?dept.name:'',
+        name:valid.name,email:valid.email,salt,passwordHash,active:true,mustChangePassword:true,createdAt:now(),lastLoginAt:null};
+      db.users.push(nu);
+      audit(user,'team.user_created','Usuário '+valid.email+' criado em "'+workspace.name+'"'+(dept?' no setor '+dept.name:'')+'.',workspace.id);
+      saveDb(); return sendJson(res,201,{ok:true,user:publicUser(nu)});
+    }
+    if (req.method === 'PATCH' && parts[2] === 'users' && parts[3]) {
+      const target=(db.users||[]).find(u=>u.id===parts[3]&&u.workspaceId===workspace.id);
+      if(!target) return sendJson(res,404,{ok:false,error:'Usuário não encontrado neste espaço.'});
+      const body=await readBody(req);
+      if(body.clientRole!=null){
+        if(!['owner','attendant','viewer'].includes(body.clientRole)) return sendJson(res,400,{ok:false,error:'Perfil inválido.'});
+        if(target.id===user.id&&body.clientRole!=='owner'&&user.role!=='admin')
+          return sendJson(res,400,{ok:false,error:'Você não pode rebaixar o próprio perfil de dono.'});
+        target.clientRole=body.clientRole;
+      }
+      if(body.departmentId!==undefined){
+        const dept=body.departmentId?departmentById(workspace,body.departmentId):null;
+        if(body.departmentId&&!dept) return sendJson(res,400,{ok:false,error:'Setor não encontrado.'});
+        target.departmentId=dept?dept.id:''; target.departmentName=dept?dept.name:'';
+      }
+      if(typeof body.active==='boolean'&&target.id!==user.id){
+        target.active=body.active;
+        if(!body.active) for(const rec of db.sessions||[]) if(rec.userId===target.id&&!rec.revokedAt) rec.revokedAt=now();
+      }
+      audit(user,'team.user_updated','Usuário '+target.email+' atualizado em "'+workspace.name+'".',workspace.id);
+      saveDb(); return sendJson(res,200,{ok:true,user:publicUser(target)});
+    }
+    return sendJson(res,404,{ok:false,error:'Rota não encontrada.'});
+  }
+
   if (resource === 'events' && req.method === 'GET') {
     if (!Array.isArray(db.events)) db.events = [];
     const since = url.searchParams.get('since') || '';
@@ -8462,19 +8538,94 @@ async function handleApi(req, res, url) {
       return sendJson(res, 200, { ok: true, order });
     }
   }
+
+  if (resource === 'conversations' && parts[2] && ['accept','release','transfer','handback'].includes(parts[3]) && req.method === 'POST') {
+    const conv = db.conversations.find((c) => c.id === parts[2]);
+    if (!inScope(conv, workspace)) return sendJson(res, 404, { ok: false, error: 'Conversa não encontrada.' });
+    const body = await readBody(req).catch(()=>({}));
+    expireAssignment(conv);
+    const a = conv.assignment || {};
+    const isManager = user.role==='admin' || clientRoleOf(user)==='owner';
+    if (parts[3] === 'accept') {
+      const r = acceptConversation(user, workspace, conv);
+      if (!r.ok) return sendJson(res, r.status||400, { ok:false, error:r.error, conversation:publicConversation(conv,true,workspace) });
+      audit(user,'conversation.accepted',user.name+' assumiu conversa em "'+workspace.name+'".',workspace.id);
+      saveDb(); return sendJson(res,200,{ok:true,conversation:publicConversation(conv,true,workspace)});
+    }
+    if (a.status==='assigned' && a.assignedUserId!==user.id && !isManager)
+      return sendJson(res,409,{ok:false,error:'Esta conversa está com '+(a.assignedUserName||'outra pessoa')+'. Só ela (ou o dono da conta) pode liberar ou transferir.'});
+    if (parts[3] === 'release') {
+      const dept = a.departmentId ? departmentById(workspace,a.departmentId) : null;
+      queueConversation(workspace, conv, dept, 'Liberada por '+user.name+' e voltou para a fila.');
+      audit(user,'conversation.released',user.name+' liberou conversa para a fila em "'+workspace.name+'".',workspace.id);
+      saveDb(); return sendJson(res,200,{ok:true,conversation:publicConversation(conv,true,workspace)});
+    }
+    if (parts[3] === 'handback') {
+      conv.assignment=null; conv.humanTakeover=false; conv.updatedAt=now();
+      recordEvent(workspace.id,'handback','🤖 Conversa devolvida à automação',(conv.username?'@'+conv.username:'Conversa'),conv.channel,{conversationId:conv.id,section:'inbox'});
+      audit(user,'conversation.handback',user.name+' devolveu conversa à automação em "'+workspace.name+'".',workspace.id);
+      saveDb(); return sendJson(res,200,{ok:true,conversation:publicConversation(conv,true,workspace)});
+    }
+    if (parts[3] === 'transfer') {
+      if (body.userId) {
+        const target=workspaceUsers(workspace).find(u=>u.id===body.userId);
+        if(!target||clientRoleOf(target)==='viewer') return sendJson(res,400,{ok:false,error:'Pessoa não encontrada ou sem perfil de atendimento.'});
+        conv.assignment={status:'assigned',departmentId:target.departmentId||a.departmentId||'',
+          departmentName:target.departmentName||a.departmentName||'',assignedUserId:target.id,assignedUserName:target.name,
+          assignedAt:now(),expiresAt:new Date(Date.now()+ASSIGNMENT_TTL_MS).toISOString(),queueSince:a.queueSince||null,
+          reason:'Transferida por '+user.name+' para '+target.name+'.',
+          history:[...(a.history||[]),{at:now(),action:'transferred',by:user.name,to:target.name}].slice(-20)};
+        conv.humanTakeover=true; conv.updatedAt=now();
+        recordEvent(workspace.id,'handoff','🙋 Conversa transferida para '+target.name,
+          (conv.username?'@'+conv.username+' · ':'')+'transferida por '+user.name,conv.channel,
+          {conversationId:conv.id,section:'inbox',departmentId:conv.assignment.departmentId,targetUserIds:[target.id]});
+      } else {
+        const dept=body.departmentId?departmentById(workspace,body.departmentId):null;
+        if(body.departmentId&&!dept) return sendJson(res,400,{ok:false,error:'Setor não encontrado.'});
+        queueConversation(workspace,conv,dept,'Transferida por '+user.name+(dept?' para o setor '+dept.name:' para a fila geral')+'.');
+      }
+      audit(user,'conversation.transferred',user.name+' transferiu conversa em "'+workspace.name+'".',workspace.id);
+      saveDb(); return sendJson(res,200,{ok:true,conversation:publicConversation(conv,true,workspace)});
+    }
+  }
   if (resource === 'conversations' && parts[2] && parts[3] === 'reply' && req.method === 'POST') {
     const conv = db.conversations.find((c) => c.id === parts[2]);
     if (!inScope(conv, workspace)) return sendJson(res, 404, { ok: false, error: 'Conversa não encontrada.' });
     const body = await readBody(req);
-    const text = String(body.text || '').trim().slice(0, 1000);
+    const text = String(body.text || '').trim().slice(0, 4096);
     if (!text) return sendJson(res, 400, { ok: false, error: 'Escreva a mensagem.' });
-    const sent = await sendChannelMessage(workspace, conv, text);
+    expireAssignment(conv);
+    const asg = conv.assignment || {};
+    if (true) {
+      if (asg.status === 'assigned' && asg.assignedUserId !== user.id)
+        return sendJson(res, 409, { ok:false, error:'Esta conversa está com '+(asg.assignedUserName||'outra pessoa')+'. Você pode acompanhar, mas só quem assumiu responde.' });
+      if (asg.status !== 'assigned') {
+        const r = acceptConversation(user, workspace, conv);
+        if (!r.ok) return sendJson(res, r.status||403, { ok:false, error:r.error });
+      }
+    }
+    let sent;
+    const chosenKey = String(body.accountKey || '');
+    if (chosenKey && chosenKey !== conversationAccountKey(conv, workspace)) {
+      const acct = channelAccounts(workspace).find(x=>x.key===chosenKey&&!x.paused);
+      if (!acct) return sendJson(res,400,{ok:false,error:'Canal/conta escolhido não está conectado.'});
+      if (acct.channel !== conv.channel)
+        return sendJson(res,400,{ok:false,error:'Esta conversa é do '+(conv.channel==='whatsapp'?'WhatsApp':conv.channel)+'; escolha uma conta desse canal para responder nela.'});
+      const prevKey = conv.accountKey, prevLabel = conv.accountLabel;
+      conv.accountKey = chosenKey; conv.accountLabel = accountLabelOf(workspace, chosenKey);
+      sent = await sendChannelMessage(workspace, conv, text);
+      if (!sent.ok) { conv.accountKey = prevKey; conv.accountLabel = prevLabel; }
+    } else {
+      sent = await sendChannelMessage(workspace, conv, text);
+    }
+    if (sent.ok && conv.assignment) conv.assignment.expiresAt = new Date(Date.now()+ASSIGNMENT_TTL_MS).toISOString();
     if (!sent.ok) {
       audit(user, 'conversation.reply_failed', `Resposta manual não enviada (${conv.channel}) em "${workspace.name}": ${sent.error}`, workspace.id);
       saveDb();
       return sendJson(res, sent.httpStatus || 400, { ok: false, error: sent.error || 'Não foi possível enviar. Tente de novo em instantes.' });
     }
     pushMessage(conv, 'bot', text);
+    if (conv.messages.length) { conv.messages[conv.messages.length-1].byUserName = user.name; conv.messages[conv.messages.length-1].accountLabel = conv.accountLabel || accountLabelOf(workspace, conversationAccountKey(conv,workspace)); }
     audit(user, 'conversation.reply', `Resposta manual enviada (${conv.channel}) em "${workspace.name}".`, workspace.id);
     saveDb();
     return sendJson(res, 200, { ok: true, conversation: publicConversation(conv, true, workspace) });
@@ -8484,6 +8635,9 @@ async function handleApi(req, res, url) {
     if (!inScope(conv, workspace)) return sendJson(res, 404, { ok: false, error: 'Conversa não encontrada.' });
     const body = await readBody(req);
     if (body.humanTakeover != null && Boolean(body.humanTakeover) !== Boolean(conv.humanTakeover)) {
+      if (body.humanTakeover) { const r=acceptConversation(user,workspace,conv);
+        if(!r.ok) return sendJson(res,r.status||409,{ok:false,error:r.error,conversation:publicConversation(conv,true,workspace)}); }
+      else { conv.assignment=null; }
       conv.humanTakeover = Boolean(body.humanTakeover);
       recordEvent(workspace.id, conv.humanTakeover ? 'takeover' : 'handback',
         conv.humanTakeover ? '🙋 Conversa assumida por humano' : '🤖 Conversa devolvida à automação',
@@ -8514,7 +8668,10 @@ async function handleApi(req, res, url) {
         ((c.messages[c.messages.length - 1] || {}).text || '')).includes(q)));
     return sendJson(res, 200, { accounts, selectedAccount: account,
       totalUnread: all.reduce((sum, c) => sum + (c.unread || 0), 0),
-      conversations: list.map((c) => publicConversation(c, false, workspace)) });
+      conversations: list.map((c) => publicConversation(c, false, workspace)),
+      departments: departmentsOf(workspace).filter(d=>d.active!==false).map(publicDepartment),
+      team: workspaceUsers(workspace).map(publicUser),
+      queueCount: all.filter(c=>{expireAssignment(c);return c.assignment&&c.assignment.status==='queued'}).length });
   }
 
   /* ---------- simulador (dentro do workspace) ---------- */
@@ -10986,7 +11143,7 @@ var state={section:'dashboard',me:null,workspaceId:null,campaigns:[],editing:nul
   uploadingMedia:false,events:[],unreadEvents:0,eventsSince:null,eventsTimer:null,alertCards:[],scheduleSort:'data'};
 var SECTIONS=[
   ['dashboard','Dashboard','▦'],['campaigns','Campanhas e fluxos','⚡'],
-  ['inbox','Caixa de entrada','✉'],['leads','Leads','◎'],['meetings','Reuniões','📅'],['sales','Vendas','🛒'],
+  ['inbox','Caixa de entrada','✉'],['team','Equipe e setores','👥'],['leads','Leads','◎'],['meetings','Reuniões','📅'],['sales','Vendas','🛒'],
   ['simulator','Simulador','◐'],['instagram','Instagram','⬢'],
   ['schedules','Agendamentos','▤'],['prospecting','Prospecção','◎'],['broadcasts','Disparos','➤'],['contacts','Contatos','☎'],
   ['integrations','Integrações','⇄'],
@@ -11711,7 +11868,7 @@ async function enableBrowserNotifications(){
 function renderChrome(){
   var isAdmin=state.me.user.role==='admin';
   var clientRole=state.me.user.clientRole||'owner';
-  var roleSections={attendant:['dashboard','inbox','leads','simulator','settings'],
+  var roleSections={attendant:['dashboard','inbox','team','leads','simulator','settings'],
     viewer:['dashboard','campaigns','inbox','leads','schedules','subscription','settings']};
   document.getElementById('nav').innerHTML=SECTIONS
     .filter(function(s){return !s[3]||isAdmin})
@@ -11771,6 +11928,7 @@ async function render(){
     if(state.section==='dashboard')await viewDashboard(el);
     else if(state.section==='campaigns')await viewCampaigns(el);
     else if(state.section==='inbox')await viewInbox(el);
+    else if(state.section==='team')await viewTeam(el);
     else if(state.section==='leads')await viewLeads(el);
     else if(state.section==='meetings')await viewMeetings(el);
     else if(state.section==='sales')await viewSales(el);
@@ -12276,7 +12434,7 @@ async function viewInbox(el){
   if(state.inboxAccount)qs.push('account='+encodeURIComponent(state.inboxAccount));
   if(state.inboxSearch)qs.push('q='+encodeURIComponent(state.inboxSearch));
   var d=await api(scoped('/api/conversations'+(qs.length?'?'+qs.join('&'):'')));
-  state.channelAccounts=d.accounts||[];
+  state.channelAccounts=d.accounts||[];state.teamUsers=d.team||[];state.departments=d.departments||[];startInboxPolling();
   try{var ig=await api(scoped('/api/integrations'));state.quickReplies=ig.integrations.quickReplies||[]}catch(e){state.quickReplies=state.quickReplies||[]}
   var selected=(d.accounts||[]).find(function(a){return a.key===state.inboxAccount});
   var title=selected?('Caixa de entrada — '+accountDisplay(selected)):'Caixa de entrada — Todas as contas';
@@ -12306,13 +12464,14 @@ async function viewInbox(el){
           +esc(accountDisplay(a))+(a.unread?' · '+a.unread:'')+'</button>';
       }).join('')+'</div>':'<p class="muted" style="margin:10px 0 0">Nenhuma conta de WhatsApp/Instagram conectada ainda.</p>')
     +'</div>'
+    +(d.queueCount?'<div class="banner" style="margin-bottom:14px">🙋 <strong>'+d.queueCount+' conversa(s) aguardando atendimento</strong> na fila. Abra e clique em <strong>Aceitar conversa</strong> para atender com exclusividade.</div>':'')
     +'<div class="card">'
     +(d.conversations.length
       ? '<div style="overflow-x:auto"><table><tr><th>Contato</th><th>Conta</th><th>Última mensagem</th><th>Tags</th><th>Atualizada</th></tr>'
         +d.conversations.map(function(c){
           return '<tr class="conv" onclick="openConversation(\\''+c.id+'\\')"><td><strong>'+(c.channel==='instagram'?'@':'')+esc(c.username||'desconhecido')+'</strong>'
             +(c.unread?' <span class="badge warn">'+c.unread+' nova(s)</span>':'')
-            +(c.humanTakeover?' <span class="badge warn">humano</span>':'')+(c.goalReached?' <span class="badge ok">meta ✓</span>':'')+'</td>'
+            +(c.assignment&&c.assignment.status==='queued'?' <span class="badge warn">🙋 fila'+(c.assignment.departmentName?' · '+esc(c.assignment.departmentName):'')+' — aceitar</span>':c.assignment&&c.assignment.status==='assigned'?' <span class="badge ok">com '+esc(c.assignment.assignedUserName||'atendente')+'</span>':c.humanTakeover?' <span class="badge warn">humano</span>':'')+(c.goalReached?' <span class="badge ok">meta ✓</span>':'')+'</td>'
             +'<td><span class="badge neutral">'+esc(c.accountLabel||channelLabel(c.channel))+'</span></td>'
             +'<td>'+esc(c.lastMessage?c.lastMessage.text:'')+'</td>'
             +'<td>'+(c.tags||[]).map(function(t){return '<span class="tag">'+esc(t)+'</span>'}).join('')+'</td>'
@@ -12361,6 +12520,177 @@ async function toggleTakeover(id,on){
     toast(on?'Conversa assumida: automação pausada nela.':'Conversa devolvida à automação.');render();
     setTimeout(function(){openConversation(id)},350);}catch(e){toast(e.message)}
 }
+
+/* ===== Equipe, setores, fila e atendimento exclusivo (UI) ===== */
+function assignmentBadge(c){
+ var a=c.assignment; if(!a) return c.humanTakeover?'<span class="badge warn">atendimento humano</span>':'';
+ if(a.status==='queued') return '<span class="badge warn">🙋 Na fila'+(a.departmentName?' · '+esc(a.departmentName):' geral')+'</span>';
+ if(a.status==='assigned') return '<span class="badge ok">Atendendo: '+esc(a.assignedUserName||'')+(a.departmentName?' · '+esc(a.departmentName):'')+'</span>';
+ return '';
+}
+function startInboxPolling(){
+ if(state.inboxTimer) return;
+ state.inboxTimer=setInterval(async function(){
+  if(state.section!=='inbox'||document.hidden) return;
+  var draft=document.getElementById('convReply');
+  if(draft&&document.activeElement===draft&&draft.value.trim()) return; // não interrompe quem está escrevendo
+  try{
+   if(state.openConvId){ await openConversation(state.openConvId,true); }
+  }catch(e){}
+ },6000);
+}
+async function viewTeam(el){
+ var d=await api(scoped('/api/team')); state.teamUsers=d.users||[]; state.departments=d.departments||[];
+ var roleLabel={owner:'Dono',attendant:'Atendente',viewer:'Somente leitura',admin:'Super admin'};
+ el.innerHTML='<h1>Equipe e <span class="grad">setores</span></h1>'
+  +'<p class="subtitle">Cadastre quem atende, o perfil de cada pessoa e o setor dela. Quando o agente transferir uma conversa, ela entra na fila do setor e quem aceitar atende com exclusividade.</p>'
+  +(d.canManage?'<div class="card" style="margin-bottom:16px"><h2>Novo setor</h2><div class="row">'
+    +'<div><label>Nome do setor</label><input id="deptName" placeholder="ex.: Comercial, Financeiro, Suporte"></div>'
+    +'<div><label>Quando o agente deve transferir para cá?</label><input id="deptDesc" placeholder="ex.: preços, propostas e fechamento"></div></div>'
+    +'<button class="btn" onclick="createDepartment()">+ Criar setor</button></div>':'')
+  +'<div class="card" style="margin-bottom:16px"><h2>Setores</h2>'
+  +(d.departments.length?d.departments.map(function(dep){
+     var members=d.users.filter(function(u){return u.departmentId===dep.id&&u.active!==false});
+     return '<p style="margin:8px 0"><span class="badge neutral">'+esc(dep.name)+'</span> '
+      +'<span class="muted">'+esc(dep.description||'')+' · '+members.length+' pessoa(s)'
+      +(members.length?': '+members.map(function(u){return esc(u.name)}).join(', '):' — fila deste setor fica visível para toda a equipe')+'</span></p>'}).join('')
+    :'<p class="muted">Nenhum setor ainda. Sem setores, a transferência do agente cai na fila geral.</p>')
+  +'</div>'
+  +(d.canManage?'<div class="card" style="margin-bottom:16px"><h2>Adicionar pessoa à equipe</h2><div class="row">'
+    +'<div><label>Nome</label><input id="teamName"></div><div><label>E-mail de acesso</label><input id="teamEmail" type="email"></div></div>'
+    +'<div class="row"><div><label>Senha temporária</label><input id="teamPassword" type="text" placeholder="Mínimo 10 caracteres, com letra e número"></div>'
+    +'<div><label>Perfil</label><select id="teamRole"><option value="attendant">Atendente (inbox e leads)</option><option value="owner">Dono</option><option value="viewer">Somente leitura</option></select></div>'
+    +'<div><label>Setor</label><select id="teamDept"><option value="">Sem setor (fila geral)</option>'
+    +d.departments.filter(function(x){return x.active!==false}).map(function(x){return '<option value="'+x.id+'">'+esc(x.name)+'</option>'}).join('')
+    +'</select></div></div><p class="muted">A pessoa troca a senha no primeiro acesso. Passe a temporária por um canal seguro.</p>'
+    +'<button class="btn" onclick="addTeamUser()">+ Adicionar à equipe</button></div>':'')
+  +'<div class="card"><h2>Pessoas</h2><div style="overflow-x:auto"><table><tr><th>Nome</th><th>Perfil</th><th>Setor</th><th>Status</th></tr>'
+  +d.users.map(function(u){
+    return '<tr><td><strong>'+esc(u.name)+'</strong><br><span class="muted">'+esc(u.email)+'</span></td>'
+     +'<td>'+(d.canManage&&u.clientRole!=='admin'
+       ?'<select data-uid="'+u.id+'" onchange="setTeamUser(this,\\'clientRole\\')" style="width:auto">'+['owner','attendant','viewer'].map(function(r){return '<option value="'+r+'"'+(u.clientRole===r?' selected':'')+'>'+roleLabel[r]+'</option>'}).join('')+'</select>'
+       :'<span class="badge neutral">'+esc(roleLabel[u.clientRole]||u.clientRole)+'</span>')+'</td>'
+     +'<td>'+(d.canManage
+       ?'<select data-uid="'+u.id+'" onchange="setTeamUser(this,\\'departmentId\\')" style="width:auto"><option value="">Sem setor</option>'+d.departments.filter(function(x){return x.active!==false}).map(function(x){return '<option value="'+x.id+'"'+(u.departmentId===x.id?' selected':'')+'>'+esc(x.name)+'</option>'}).join('')+'</select>'
+       :esc(u.departmentName||'—'))+'</td>'
+     +'<td>'+(u.active===false?'<span class="badge off">desativado</span>':'<span class="badge on">ativo</span>')
+     +(d.canManage&&u.id!==state.me.user.id?' <button class="btn ghost small" data-uid="'+u.id+'" data-active="'+(u.active===false?'1':'0')+'" onclick="toggleTeamUser(this)">'+(u.active===false?'Reativar':'Desativar')+'</button>':'')
+     +'</td></tr>'}).join('')
+  +'</table></div></div>';
+}
+async function createDepartment(){
+ try{await api(scoped('/api/team/departments'),{method:'POST',body:JSON.stringify({
+  name:document.getElementById('deptName').value,description:document.getElementById('deptDesc').value})});
+  toast('Setor criado.');render();}catch(e){toast(e.message)}
+}
+async function addTeamUser(){
+ try{await api(scoped('/api/team/users'),{method:'POST',body:JSON.stringify({
+  name:document.getElementById('teamName').value,email:document.getElementById('teamEmail').value,
+  password:document.getElementById('teamPassword').value,clientRole:document.getElementById('teamRole').value,
+  departmentId:document.getElementById('teamDept').value})});
+  toast('Pessoa adicionada à equipe.');render();}catch(e){toast(e.message)}
+}
+async function setTeamUser(sel,field){
+ var body={};body[field]=sel.value;
+ try{await api(scoped('/api/team/users/'+sel.dataset.uid),{method:'PATCH',body:JSON.stringify(body)});
+  toast('Equipe atualizada.');render();}catch(e){toast(e.message);render()}
+}
+async function toggleTeamUser(btn){
+ try{await api(scoped('/api/team/users/'+btn.dataset.uid),{method:'PATCH',body:JSON.stringify({active:btn.dataset.active==='1'})});
+  toast('Usuário atualizado.');render();}catch(e){toast(e.message)}
+}
+async function convAction(id,action,body){
+ try{var d=await api(scoped('/api/conversations/'+id+'/'+action),{method:'POST',body:JSON.stringify(body||{})});
+  toast({accept:'Conversa aceita: você está atendendo com exclusividade.',release:'Conversa liberada para a fila.',
+   handback:'Conversa devolvida à automação.',transfer:'Conversa transferida.'}[action]||'Feito.');
+  await openConversation(id,true); pollEvents(false);
+ }catch(e){toast(e.message); openConversation(id,true).catch(function(){})}
+}
+function wrapComposer(before,after){
+ var el=document.getElementById('convReply'); if(!el) return;
+ var start=el.selectionStart||0,end=el.selectionEnd||0;
+ var sel=el.value.slice(start,end)||'texto';
+ el.value=el.value.slice(0,start)+before+sel+after+el.value.slice(end);
+ el.focus(); el.setSelectionRange(start+before.length,start+before.length+sel.length);
+}
+function insertComposer(text){
+ var el=document.getElementById('convReply'); if(!el) return;
+ var start=el.selectionStart||el.value.length;
+ el.value=el.value.slice(0,start)+text+el.value.slice(el.selectionEnd||start);
+ el.focus();
+}
+async function openConversation(id,silent){
+ state.openConvId=id;
+ var draftEl=document.getElementById('convReply');
+ var draft=draftEl?draftEl.value:'';
+ var d=await api(scoped('/api/conversations/'+id));var c=d.conversation;
+ var qr=state.quickReplies||[];
+ var a=c.assignment||{}; var me=state.me.user;
+ var mine=a.status==='assigned'&&a.assignedUserId===me.id;
+ var others=a.status==='assigned'&&a.assignedUserId!==me.id;
+ var accounts=(state.channelAccounts||[]).filter(function(x){return x.channel===c.channel&&!x.paused});
+ var team=state.teamUsers||[]; var depts=state.departments||[];
+ var controls='';
+ if(a.status==='queued'||(!a.status&&!c.humanTakeover))
+   controls='<button class="btn small" onclick="convAction(\\''+c.id+'\\',\\'accept\\')">🙋 Aceitar conversa</button>';
+ if(mine||(a.status==='assigned'&&(me.role==='admin'||me.clientRole==='owner')))
+   controls+=' <button class="btn ghost small" onclick="convAction(\\''+c.id+'\\',\\'release\\')">Liberar para a fila</button>'
+    +' <button class="btn ghost small" onclick="convAction(\\''+c.id+'\\',\\'handback\\')">Devolver à automação</button>';
+ if(!others&&(a.status==='assigned'||a.status==='queued'))
+   controls+=' <select id="transferTarget" style="width:auto;padding:7px 9px" aria-label="Transferir para">'
+    +'<option value="">Transferir para…</option>'
+    +depts.map(function(x){return '<option value="dept:'+x.id+'">Setor '+esc(x.name)+'</option>'}).join('')
+    +team.filter(function(u){return u.active!==false&&u.clientRole!=='viewer'&&u.id!==me.id})
+      .map(function(u){return '<option value="user:'+u.id+'">'+esc(u.name)+(u.departmentName?' ('+esc(u.departmentName)+')':'')+'</option>'}).join('')
+    +'</select> <button class="btn ghost small" onclick="transferConversation(\\''+c.id+'\\')">Transferir</button>';
+ document.getElementById('convDetail').innerHTML='<div class="card"><div class="row"><div><h2>@'+esc(c.username||'desconhecido')
+  +' <span class="badge neutral">'+esc(c.accountLabel||channelLabel(c.channel))+'</span> '+assignmentBadge(c)
+  +(c.goalReached?' <span class="badge ok">meta atingida ✓</span>':'')+'</h2>'
+  +(a.reason?'<p class="muted" style="margin:4px 0">'+esc(a.reason)+'</p>':'')
+  +(others?'<p class="warn">👀 '+esc(a.assignedUserName||'Outra pessoa')+' está atendendo. Você acompanha em tempo real; só quem assumiu responde.</p>':'')
+  +'</div><div style="flex:0 0 auto;display:flex;gap:7px;flex-wrap:wrap;align-items:center">'+controls+'</div></div>'
+  +'<div id="convMsgs" style="display:flex;flex-direction:column;gap:8px;max-height:460px;overflow-y:auto;padding:6px 2px">'
+  +c.messages.map(function(m){
+    var mineMsg=m.from==='bot';
+    return '<div style="align-self:'+(mineMsg?'flex-end':'flex-start')+';max-width:82%;padding:10px 13px;border-radius:14px;white-space:pre-wrap;word-break:break-word;'
+     +(mineMsg?'background:rgba(204,255,0,.13);color:#F4F4F5;border:1px solid rgba(204,255,0,.40);border-bottom-right-radius:4px':'background:rgba(255,255,255,.06);color:#F4F4F5;border:1px solid var(--line);border-bottom-left-radius:4px')+'">'
+     +esc(m.text)+'<div style="font-size:11px;opacity:.65;margin-top:4px">'+(m.byUserName?esc(m.byUserName)+' · ':'')+fmtDate(m.at)+'</div></div>'}).join('')
+  +'</div>'
+  +(qr.length?'<div style="display:flex;gap:7px;flex-wrap:wrap;margin:12px 0 4px">'
+    +qr.map(function(q,i){return '<button class="btn ghost small" onclick="useQuickReply('+i+')">'+esc(q.slice(0,42))+'</button>'}).join('')+'</div>':'')
+  +'<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:12px;align-items:center">'
+  +'<button class="btn ghost small" title="Negrito (WhatsApp)" onclick="wrapComposer(\\'*\\',\\'*\\')"><b>B</b></button>'
+  +'<button class="btn ghost small" title="Itálico (WhatsApp)" onclick="wrapComposer(\\'_\\',\\'_\\')"><i>I</i></button>'
+  +'<button class="btn ghost small" title="Tachado (WhatsApp)" onclick="wrapComposer(\\'~\\',\\'~\\')"><s>S</s></button>'
+  +'<button class="btn ghost small" title="Monoespaçado (WhatsApp)" onclick="wrapComposer(String.fromCharCode(96,96,96),String.fromCharCode(96,96,96))">Mono</button>'
+  +['😀','😊','🙏','👍','✅','🎉','❤️','📅','💰','👋'].map(function(e){
+     return '<button class="btn ghost small" onclick="insertComposer(\\''+e+'\\')" aria-label="Inserir '+e+'">'+e+'</button>'}).join('')
+  +(accounts.length>1?'<label style="margin:0 0 0 8px">Responder por</label><select id="convAccount" style="width:auto;padding:7px 9px">'
+     +accounts.map(function(x){return '<option value="'+esc(x.key)+'"'+(x.key===c.accountKey?' selected':'')+'>'+esc(accountDisplay(x))+'</option>'}).join('')+'</select>'
+    :'<span class="muted" style="margin-left:8px">Respondendo por '+esc(c.accountLabel||channelLabel(c.channel))+'</span>')
+  +'</div>'
+  +'<div style="display:flex;gap:9px;margin-top:10px;flex-wrap:wrap;align-items:flex-end">'
+  +'<textarea id="convReply" rows="4" maxlength="4096" placeholder="'+(others?'Aguardando '+esc(a.assignedUserName||'quem assumiu')+' responder…':'Responder como '+esc(me.name)+' por '+esc(c.accountLabel||channelLabel(c.channel))+'… (Ctrl+Enter envia)')+'" '
+  +'style="flex:1;min-width:min(320px,100%);resize:vertical" '+(others?'disabled':'')
+  +' onkeydown="if(event.key===\\'Enter\\'&&(event.ctrlKey||event.metaKey))sendConvReply(\\''+c.id+'\\')">'+esc(draft)+'</textarea>'
+  +'<button class="btn" '+(others?'disabled':'')+' onclick="sendConvReply(\\''+c.id+'\\')">Enviar</button></div>'
+  +'<p class="muted" style="margin:8px 0 0">Aceitar pausa a IA e os fluxos nesta conversa e garante exclusividade por 30 minutos de inatividade. Liberar volta para a fila do setor; devolver reativa a automação. A conversa atualiza sozinha a cada poucos segundos.</p></div>';
+ var box=document.getElementById('convMsgs'); if(box) box.scrollTop=box.scrollHeight;
+ if(!silent) document.getElementById('convDetail').scrollIntoView({behavior:'smooth'});
+}
+function transferConversation(id){
+ var sel=document.getElementById('transferTarget'); if(!sel||!sel.value){toast('Escolha o setor ou a pessoa.');return}
+ var parts=sel.value.split(':');
+ convAction(id,'transfer',parts[0]==='dept'?{departmentId:parts[1]}:{userId:parts[1]});
+}
+async function sendConvReply(id){
+ var el=document.getElementById('convReply');var text=el.value.trim();if(!text)return;
+ var acct=document.getElementById('convAccount');
+ try{await api(scoped('/api/conversations/'+id+'/reply'),{method:'POST',
+   body:JSON.stringify({text:text,accountKey:acct?acct.value:''})});
+  el.value='';toast('Mensagem enviada.');openConversation(id,true);}catch(e){toast(e.message)}
+}
+
 var LEAD_STAGES=[['novo','Novo','#FF7A1A'],['em_atendimento','Em atendimento','#FFB020'],
   ['qualificado','Qualificado','#E4FF8A'],['agendado','Agendado','#CCFF00'],
   ['ganho','Ganho','#8AFFC1'],['perdido','Perdido','#FF9B9B']];
