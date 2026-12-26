@@ -905,7 +905,8 @@ function recordEvent(workspaceId, type, title, detail, channel, ref = {}) {
     detail: String(detail || '').slice(0, 220),
     channel: channel || '',
     conversationId: ref.conversationId || '', leadId: ref.leadId || '', orderId: ref.orderId || '',
-    section: ref.section || 'inbox',
+    section: ref.section || 'inbox', departmentId: ref.departmentId || '',
+    targetUserIds: Array.isArray(ref.targetUserIds) ? ref.targetUserIds : [],
     at: now(), readBy: [],
   };
   db.events.unshift(ev);
@@ -915,7 +916,8 @@ function recordEvent(workspaceId, type, title, detail, channel, ref = {}) {
 function publicEvent(ev, userId) {
   return { id: ev.id, type: ev.type, title: ev.title, detail: ev.detail, channel: ev.channel,
     conversationId: ev.conversationId || '', leadId: ev.leadId || '', orderId: ev.orderId || '',
-    section: ev.section || 'inbox', at: ev.at, read: (ev.readBy || []).includes(userId) };
+    section: ev.section || 'inbox', departmentId: ev.departmentId || '',
+    targetUserIds: ev.targetUserIds || [], at: ev.at, read: (ev.readBy || []).includes(userId) };
 }
 
 function publicWorkspace(ws) {
@@ -961,6 +963,7 @@ function publicUser(user) {
     id: user.id, name: user.name, email: user.email, role: user.role,
     clientRole: user.role === 'admin' ? 'admin' : clientRoleOf(user),
     workspaceId: user.workspaceId, active: user.active !== false,
+    departmentId: user.departmentId || '', departmentName: user.departmentName || '',
     mustChangePassword: Boolean(user.mustChangePassword),
     totpEnabled: Boolean(user.totp && user.totp.enabled),
     mustSetup2fa: mustSetup2fa(user),
@@ -1876,7 +1879,15 @@ async function processAiMeeting(workspace,conv,replyText,userText){
   return text;
 }
 async function processAiActions(workspace,conv,replyText,userText){
-  const afterSale=await processAiSale(workspace,conv,replyText);
+  let text=String(replyText||'');
+  const m=/\[TRANSFERIR(?::\s*([^\]]+))?\]/i.exec(text);
+  if(m){ text=text.replace(m[0],'').trim();
+    const dept=m[1]?findDepartment(workspace,m[1].trim()):null;
+    queueConversation(workspace,conv,dept,'Agente transferiu para atendimento humano'+(dept?' do setor '+dept.name:'')+'.');
+    if(!text) text=dept?('Vou te passar para o setor '+dept.name+'. Um momento, por favor. 🙋'):'Vou te passar para uma pessoa da nossa equipe. Um momento, por favor. 🙋';
+    saveDb(); return text;
+  }
+  const afterSale=await processAiSale(workspace,conv,text);
   return processAiMeeting(workspace,conv,afterSale,userText);
 }
 function meetingReminderVars(m){
@@ -2761,6 +2772,18 @@ async function handleUserMessage(workspace, { userId, username, channel, trigger
     saveDb();
     return { conversation: conv, replies: [{ text: OPT_OUT_CONFIRMATION, buttons: [] }] };
   }
+  expireAssignment(conv);
+  if (!conv.humanTakeover && channel !== 'simulador') {
+    const handoff = detectHandoffRequest(workspace, text);
+    if (handoff) {
+      queueConversation(workspace, conv, handoff.department, handoff.reason);
+      const msg = handoff.department
+        ? 'Claro! Vou te passar para o setor ' + handoff.department.name + '. Um momento, por favor. 🙋'
+        : 'Claro! Vou te passar para uma pessoa da nossa equipe. Um momento, por favor. 🙋';
+      pushMessage(conv, 'bot', msg); saveDb();
+      return { conversation: conv, replies: [{ text: msg, buttons: [] }] };
+    }
+  }
   if (conv.humanTakeover) { saveDb(); return { conversation: conv, replies: [] }; }
   if (channel !== 'simulador' && automationsBlocked(workspace)) {
     saveDb(); return { conversation: conv, replies: [] };
@@ -3356,10 +3379,12 @@ function publicBaseUrl(req) {
 
 
 /* ===== Compactação de mídia e limpeza pós-publicação =====
- * Imagem: no máximo 1080x1350 sem distorcer/cortar, JPEG qualidade alta.
- * Vídeo: H.264 CRF 22, no máximo 1080x1920, AAC 128k, faststart.
- * Se o resultado não ficar menor (e já estiver no formato/tamanho),
- * mantém o original. Sem ffmpeg, upload segue como antes. */
+ * Imagem do feed: no máximo 1080x1350 sem distorcer/cortar, JPEG alta.
+ * Imagem de Story (purpose=story): até 1080x1920 (9:16), nunca cortada
+ * para 4:5. Vídeo: H.264 CRF 22, no máximo 1080x1920, AAC 128k,
+ * faststart. Se o resultado não ficar menor (e já estiver no
+ * formato/tamanho), mantém o original. Sem ffmpeg, upload segue como
+ * antes (Story valida formato/tamanho depois e recusa se não couber). */
 let ffmpegChecked = null;
 function runTool(cmd, args, timeoutMs) {
   return new Promise((resolve) => {
@@ -3401,16 +3426,17 @@ async function makeThumb(sourcePath, kind) {
   await fs.promises.chmod(thumbPath, 0o644).catch(() => {});
   return thumbName;
 }
-async function compressMediaFile(tmpPath, detected, originalSize) {
+async function compressMediaFile(tmpPath, detected, originalSize, purpose) {
   const fallback = { path: tmpPath, ext: detected.ext, contentType: detected.contentType,
-    size: originalSize, compressed: false, note: '' };
+    size: originalSize, compressed: false, note: '', width: 0, height: 0, duration: 0 };
   if (!(await ffmpegAvailable())) return { ...fallback, note: 'ffmpeg indisponível' };
   const info = await probeMedia(tmpPath);
+  const maxImageHeight = purpose === 'story' ? 1920 : 1350;
   const outPath = tmpPath + '.opt' + (detected.kind === 'video' ? '.mp4' : '.jpg');
   let args;
   if (detected.kind === 'image') {
     args = ['-y', '-i', tmpPath,
-      '-vf', "scale='min(1080,iw)':'min(1350,ih)':force_original_aspect_ratio=decrease:flags=lanczos,scale=trunc(iw/2)*2:trunc(ih/2)*2",
+      '-vf', "scale='min(1080,iw)':'min(" + maxImageHeight + ",ih)':force_original_aspect_ratio=decrease:flags=lanczos,scale=trunc(iw/2)*2:trunc(ih/2)*2",
       '-frames:v', '1', '-q:v', '3', '-pix_fmt', 'yuvj420p', outPath];
   } else {
     args = ['-y', '-i', tmpPath,
@@ -3424,19 +3450,28 @@ async function compressMediaFile(tmpPath, detected, originalSize) {
   if (!r.ok || !fs.existsSync(outPath) || fs.statSync(outPath).size === 0) {
     await fs.promises.unlink(outPath).catch(() => {});
     console.log('[media] compactação falhou, mantendo original.');
-    return { ...fallback, note: 'compactação falhou' };
+    return { ...fallback, note: 'compactação falhou',
+      width: info.width, height: info.height, duration: info.duration };
   }
   const outSize = fs.statSync(outPath).size;
   const within = detected.kind === 'image'
-    ? (info.width <= 1080 && info.height <= 1350)
+    ? (info.width <= 1080 && info.height <= maxImageHeight &&
+       (purpose !== 'story' || detected.ext === '.jpg'))
     : (info.width <= 1080 && info.height <= 1920 && info.codec === 'h264' && detected.ext === '.mp4');
-  if (outSize >= originalSize && within) {
+  /* Story em PNG precisa virar JPEG mesmo se o PNG for menor: a Meta só
+   * aceita JPEG no Story, então o convertido vence o "já otimizado". */
+  const mustConvert = purpose === 'story' && detected.kind === 'image' && detected.ext !== '.jpg';
+  if (outSize >= originalSize && within && !mustConvert) {
     await fs.promises.unlink(outPath).catch(() => {});
-    return { ...fallback, note: 'original já otimizado' };
+    return { ...fallback, note: 'original já otimizado',
+      width: info.width, height: info.height, duration: info.duration };
   }
+  const outInfo = await probeMedia(outPath);
   return { path: outPath, ext: detected.kind === 'video' ? '.mp4' : '.jpg',
     contentType: detected.kind === 'video' ? MEDIA_CONTENT_TYPES.mp4 : MEDIA_CONTENT_TYPES.jpg,
-    size: outSize, compressed: outSize < originalSize, note: '' };
+    size: outSize, compressed: outSize < originalSize, note: '',
+    width: outInfo.width || info.width, height: outInfo.height || info.height,
+    duration: outInfo.duration || info.duration };
 }
 function localMediaFileName(value) {
   const m = /\/media\/([a-f0-9]{48}\.(?:mp4|mov|jpg|png))(?:\?|$)/.exec(String(value || ''));
@@ -3494,8 +3529,17 @@ async function cleanupScheduleMedia(schedule, reason) {
   }
 }
 
+const STORY_IMAGE_MAX_BYTES = 8 * 1024 * 1024;   // limite da Meta p/ imagem de Story
+const STORY_VIDEO_MAX_BYTES = 100 * 1024 * 1024; // limite da Meta p/ vídeo de Story
+const STORY_VIDEO_MIN_SECONDS = 3;
+const STORY_VIDEO_MAX_SECONDS = 60;
 async function handleMediaUpload(req, res, url, user, workspace) {
   const expect = url.searchParams.get('expect') || '';
+  const purpose = url.searchParams.get('purpose') || '';
+  if (purpose && purpose !== 'story') {
+    req.resume();
+    return sendJson(res, 400, { ok: false, error: 'Destino de mídia inválido.' });
+  }
   if (expect && expect !== 'video' && expect !== 'image') {
     req.resume();
     return sendJson(res, 400, { ok: false, error: 'Tipo de mídia inválido.' });
@@ -3554,11 +3598,50 @@ async function handleMediaUpload(req, res, url, user, workspace) {
   if (expect && detected.kind !== expect) {
     await discard();
     return sendJson(res, 400, { ok: false,
-      error: expect === 'video'
-        ? 'Para Reel, envie um vídeo em MP4 ou MOV.'
-        : 'Para post, envie uma imagem em JPG ou PNG.' });
+      error: purpose === 'story'
+        ? 'Para Story, envie uma imagem em JPG/PNG ou um vídeo em MP4/MOV.'
+        : expect === 'video'
+          ? 'Para Reel, envie um vídeo em MP4 ou MOV.'
+          : 'Para post, envie uma imagem em JPG ou PNG.' });
   }
-  const optimized = await compressMediaFile(tmpPath, detected, total);
+  const optimized = await compressMediaFile(tmpPath, detected, total, purpose);
+  if (purpose === 'story') {
+    const discardOptimized = async () => {
+      if (optimized.path !== tmpPath) await fs.promises.unlink(optimized.path).catch(() => {});
+      await discard();
+    };
+    if (detected.kind === 'image') {
+      if (optimized.ext !== '.jpg') {
+        await discardOptimized();
+        return sendJson(res, 400, { ok: false,
+          error: 'A imagem do Story precisa ser JPEG. Envie em JPG (PNG só entra se a ' +
+            'conversão automática estiver disponível no servidor).' });
+      }
+      if (optimized.size > STORY_IMAGE_MAX_BYTES) {
+        await discardOptimized();
+        return sendJson(res, 413, { ok: false,
+          error: 'A imagem do Story ficou com ' + formatMediaSize(optimized.size) +
+            ' depois de otimizar e o Instagram aceita no máximo 8 MB. Envie uma imagem menor (ideal: 1080x1920).' });
+      }
+    } else {
+      if (optimized.size > STORY_VIDEO_MAX_BYTES) {
+        await discardOptimized();
+        return sendJson(res, 413, { ok: false,
+          error: 'O vídeo do Story ficou com ' + formatMediaSize(optimized.size) +
+            ' e o Instagram aceita no máximo 100 MB. Envie um vídeo menor.' });
+      }
+      /* Duração só barra quando dá para medir; sem ffprobe o arquivo
+       * segue e a Meta valida na publicação. */
+      if (optimized.duration > 0 &&
+          (optimized.duration < STORY_VIDEO_MIN_SECONDS ||
+           optimized.duration > STORY_VIDEO_MAX_SECONDS + 0.5)) {
+        await discardOptimized();
+        return sendJson(res, 400, { ok: false,
+          error: 'O vídeo do Story tem ' + Math.round(optimized.duration) +
+            's e o Instagram aceita de 3 a 60 segundos. Corte o vídeo e envie de novo.' });
+      }
+    }
+  }
   const thumbName = await makeThumb(optimized.path, detected.kind);
   let fileName;
   let finalPath;
@@ -3579,7 +3662,9 @@ async function handleMediaUpload(req, res, url, user, workspace) {
   db.media.unshift({
     id: uid('media'), workspaceId: workspace.id, fileName,
     kind: detected.kind, contentType: optimized.contentType, size: optimized.size,
-    originalSize: total, compressed: optimized.compressed,
+    originalSize: total, compressed: optimized.compressed, purpose: purpose || '',
+    width: optimized.width || 0, height: optimized.height || 0,
+    durationSeconds: optimized.duration || 0,
     thumbFileName: thumbName || '', createdAt: now(), createdBy: user.id,
   });
   // Auditoria sem nome original e sem o nome aleatório (a URL é a chave).
@@ -3592,7 +3677,9 @@ async function handleMediaUpload(req, res, url, user, workspace) {
   return sendJson(res, 201, {
     ok: true, url: publicBaseUrl(req) + mediaPath, path: mediaPath,
     kind: detected.kind, contentType: optimized.contentType, size: optimized.size,
-    originalSize: total, compressed: optimized.compressed,
+    originalSize: total, compressed: optimized.compressed, purpose: purpose || '',
+    width: optimized.width || 0, height: optimized.height || 0,
+    durationSeconds: optimized.duration || 0,
     thumbUrl: thumbName ? publicBaseUrl(req) + '/media/' + thumbName : '',
   });
 }
@@ -3659,7 +3746,7 @@ function handlePublicMedia(req, res, url) {
 /* 6.5 Agendamento de postagens no Instagram                           */
 /* ================================================================== */
 
-const SCHEDULE_TYPES = ['reel', 'post', 'carrossel'];
+const SCHEDULE_TYPES = ['reel', 'post', 'carrossel', 'story'];
 const SCHEDULE_POLL_MS = Number(process.env.SCHEDULE_POLL_MS || 5000);
 const SCHEDULE_POLL_MAX = Number(process.env.SCHEDULE_POLL_MAX || 24);
 
@@ -3714,6 +3801,50 @@ function sanitizeSchedule(input, workspaceId, existing) {
   if (!mediaUrl) {
     return { error: 'Envie o arquivo ou cole o link público da mídia começando com https://.' };
   }
+  /* Story: imagem JPEG até 8 MB ou vídeo MP4/MOV de 3 a 60s até 100 MB,
+   * 9:16 recomendado (1080x1920). A API não aceita legenda pública,
+   * sticker de link/enquete/localização nem cross-post no Facebook. */
+  let mediaKind = '';
+  let mediaSizeBytes = null;
+  let mediaDurationSeconds = null;
+  if (type === 'story') {
+    const pathname = (() => { try { return new URL(mediaUrl).pathname.toLowerCase(); } catch { return ''; } })();
+    const declared = ['image', 'video'].includes(input.mediaKind) ? input.mediaKind : '';
+    if (/\.(mp4|mov)$/.test(pathname)) mediaKind = 'video';
+    else if (/\.(jpe?g)$/.test(pathname)) mediaKind = 'image';
+    else if (/\.png$/.test(pathname)) {
+      return { error: 'A imagem do Story precisa ser JPEG: esse link é PNG. ' +
+        'Envie o arquivo pelo botão de upload (a plataforma converte) ou cole um link .jpg.' };
+    } else if (declared) mediaKind = declared;
+    else {
+      return { error: 'Não deu para saber se a mídia do Story é imagem ou vídeo pelo link. ' +
+        'Envie o arquivo pelo botão de upload ou cole um link terminando em .jpg, .mp4 ou .mov.' };
+    }
+    if (declared && declared !== mediaKind) {
+      return { error: 'A mídia do Story não combina com o tipo informado. Envie o arquivo de novo.' };
+    }
+    const sizeRaw = Number(input.mediaSizeBytes);
+    if (Number.isFinite(sizeRaw) && sizeRaw > 0) {
+      mediaSizeBytes = Math.round(sizeRaw);
+      const limit = mediaKind === 'image' ? STORY_IMAGE_MAX_BYTES : STORY_VIDEO_MAX_BYTES;
+      if (mediaSizeBytes > limit) {
+        return { error: mediaKind === 'image'
+          ? 'A imagem do Story tem ' + formatMediaSize(mediaSizeBytes) +
+            ' e o Instagram aceita no máximo 8 MB. Envie uma imagem menor (ideal: 1080x1920).'
+          : 'O vídeo do Story tem ' + formatMediaSize(mediaSizeBytes) +
+            ' e o Instagram aceita no máximo 100 MB. Envie um vídeo menor.' };
+      }
+    }
+    const durRaw = Number(input.mediaDurationSeconds);
+    if (mediaKind === 'video' && Number.isFinite(durRaw) && durRaw > 0) {
+      mediaDurationSeconds = Math.round(durRaw * 10) / 10;
+      if (mediaDurationSeconds < STORY_VIDEO_MIN_SECONDS ||
+          mediaDurationSeconds > STORY_VIDEO_MAX_SECONDS + 0.5) {
+        return { error: 'O vídeo do Story tem ' + Math.round(mediaDurationSeconds) +
+          's e o Instagram aceita de 3 a 60 segundos. Corte o vídeo e envie de novo.' };
+      }
+    }
+  }
   /* Capa do Reel (opcional): imagem própria (cover_url) ou o segundo do
    * vídeo que vira capa (thumb_offset). Só vale para Reel. */
   let coverUrl = '';
@@ -3749,10 +3880,12 @@ function sanitizeSchedule(input, workspaceId, existing) {
         (existing ? (existing.thumbUrl || '') : ''),
       mediaCleanedAt: existing ? (existing.mediaCleanedAt || null) : null,
       mediaBytesFreed: existing ? (existing.mediaBytesFreed || 0) : 0,
-      caption: String(input.caption || '').slice(0, 2200),
+      caption: type === 'story' ? '' : String(input.caption || '').slice(0, 2200),
+      mediaKind, mediaSizeBytes, mediaDurationSeconds,
       instagramAccountId: String(input.instagramAccountId || (existing ? existing.instagramAccountId : '') || '').slice(0, 64),
-      facebookPageId: String(input.facebookPageId || (existing ? existing.facebookPageId : '') || '').slice(0, 64),
-      crossPostFacebook: input.crossPostFacebook !== false,
+      facebookPageId: type === 'story' ? ''
+        : String(input.facebookPageId || (existing ? existing.facebookPageId : '') || '').slice(0, 64),
+      crossPostFacebook: type === 'story' ? false : input.crossPostFacebook !== false,
       scheduledAt: when.toISOString(),
       status: 'agendado',
       containerId: null, childContainerIds: [], mediaId: null, error: '',
@@ -3780,6 +3913,31 @@ function publishErrorMessage(data, status) {
   }
   if (err.code === 190) {
     return 'O token da conta conectada expirou ou foi revogado. Reconecte o Instagram e tente de novo. Detalhe: ' +
+      graphErrorDetail(data, status);
+  }
+  if ([4, 17, 32, 613].includes(err.code) || /rate limit|too many/i.test(msg)) {
+    return 'A Meta limitou as publicações por enquanto (limite de chamadas). ' +
+      'Espere alguns minutos e tente publicar de novo. Detalhe: ' + graphErrorDetail(data, status);
+  }
+  if (/aspect ratio/i.test(msg)) {
+    return 'A Meta recusou a proporção da mídia. Para Story, use 9:16 (1080x1920); ' +
+      'para post, até 4:5. Detalhe: ' + graphErrorDetail(data, status);
+  }
+  if (/duration|too long|too short/i.test(msg)) {
+    return 'A Meta recusou a duração do vídeo. Story aceita de 3 a 60 segundos. ' +
+      'Detalhe: ' + graphErrorDetail(data, status);
+  }
+  if (/file size|too large|exceeds/i.test(msg)) {
+    return 'A Meta recusou o tamanho do arquivo. Story: imagem JPEG até 8 MB, ' +
+      'vídeo até 100 MB. Detalhe: ' + graphErrorDetail(data, status);
+  }
+  if (/format|codec|not supported|invalid.*(image|video|media)/i.test(msg)) {
+    return 'A Meta recusou o formato da mídia. Story: imagem JPEG ou vídeo MP4/MOV. ' +
+      'Detalhe: ' + graphErrorDetail(data, status);
+  }
+  if (err.code === 100) {
+    return 'A Meta recusou um parâmetro da publicação (código 100). Confira se a mídia ' +
+      'está em URL pública https e no formato do tipo escolhido. Detalhe: ' +
       graphErrorDetail(data, status);
   }
   return 'A Meta recusou a publicação (' + graphErrorDetail(data, status) + '). ' +
@@ -3908,7 +4066,14 @@ async function publishSchedule(schedule, actor) {
     const plainCaption = stripRichMarkup(schedule.caption);
     const slides = schedule.type === 'carrossel' ? scheduleSlides(schedule) : [];
     let form;
-    if (schedule.type === 'reel') {
+    if (schedule.type === 'story') {
+      /* Story: sem caption (a API não tem legenda pública confiável),
+       * sem sticker e sem cross-post. mediaKind salvo; URL como reserva. */
+      const kind = schedule.mediaKind || (isVideoUrl(schedule.mediaUrl) ? 'video' : 'image');
+      form = kind === 'video'
+        ? { media_type: 'STORIES', video_url: schedule.mediaUrl }
+        : { media_type: 'STORIES', image_url: schedule.mediaUrl };
+    } else if (schedule.type === 'reel') {
       form = { media_type: 'REELS', video_url: schedule.mediaUrl, caption: plainCaption, share_to_feed: 'true' };
       /* Capa própria tem prioridade; sem capa, vale o segundo escolhido
        * (a Meta espera thumb_offset em milissegundos). */
@@ -3950,7 +4115,8 @@ async function publishSchedule(schedule, actor) {
     schedule.containerId = String(created.data.id);
     schedule.updatedAt = now();
     saveDb();
-    const waitError = await waitContainer(schedule.containerId, 'a mídia');
+    const waitError = await waitContainer(schedule.containerId,
+      schedule.type === 'story' ? 'o Story' : 'a mídia');
     if (waitError) return fail(waitError);
     const published = await graphFetch(`/${encodeURIComponent(ig.accountId)}/media_publish`, {
       method: 'POST', token: ig.accessToken, form: { creation_id: schedule.containerId },
@@ -3958,7 +4124,7 @@ async function publishSchedule(schedule, actor) {
     if (!published.ok || !published.data.id) return fail(publishErrorMessage(published.data, published.status));
     schedule.status = 'publicado';
     schedule.mediaId = String(published.data.id);
-    if (schedule.crossPostFacebook !== false && !schedule.facebookPostId) {
+    if (schedule.type !== 'story' && schedule.crossPostFacebook !== false && !schedule.facebookPostId) {
       try {
         const fb = await publishToFacebookPage(workspace, schedule);
         if (fb.ok) { schedule.facebookPostId = fb.id; schedule.facebookPage = fb.pageName; schedule.facebookError = ''; }
@@ -3985,7 +4151,8 @@ async function publishSchedule(schedule, actor) {
 const METRICS_STALE_MS = 60 * 60 * 1000; // 1h ao abrir a tela
 function emptyMetrics() {
   return { views: null, likes: null, comments: null, shares: null, saves: null,
-    reach: null, permalink: '', updatedAt: null };
+    reach: null, replies: null, navigation: null, exits: null,
+    tapsForward: null, tapsBack: null, permalink: '', updatedAt: null };
 }
 function metricNumber(v) {
   const n = Number(v);
@@ -4009,8 +4176,15 @@ async function fetchScheduleMetrics(workspace, schedule) {
       if (basic.data.permalink) metrics.permalink = String(basic.data.permalink).slice(0, 500);
     } else lastError = graphErrorDetail(basic.data, basic.status);
     // Insights: "views" é a métrica atual; conjuntos antigos como reserva.
+    // Story tem métricas próprias (respostas, saídas, toques); o que a
+    // Meta não devolver fica null, sem inventar número.
     const isReel = schedule.type === 'reel';
-    const metricSets = [
+    const isStory = schedule.type === 'story';
+    const metricSets = isStory ? [
+      'views,reach,replies,navigation,exits,taps_forward,taps_back',
+      'impressions,reach,replies,exits,taps_forward,taps_back',
+      'reach,replies,exits,taps_forward,taps_back','reach,replies','reach',
+    ] : [
       'views,reach,saved,shares','views',
       isReel ? 'plays,reach,saved,shares' : 'impressions,reach,saved',
       isReel ? 'plays' : 'impressions','reach,saved','reach',
@@ -4031,6 +4205,11 @@ async function fetchScheduleMetrics(workspace, schedule) {
       if (byName.reach != null) metrics.reach = byName.reach;
       if (byName.saved != null) metrics.saves = byName.saved;
       if (byName.shares != null) metrics.shares = byName.shares;
+      if (byName.replies != null) metrics.replies = byName.replies;
+      if (byName.navigation != null) metrics.navigation = byName.navigation;
+      if (byName.exits != null) metrics.exits = byName.exits;
+      if (byName.taps_forward != null) metrics.tapsForward = byName.taps_forward;
+      if (byName.taps_back != null) metrics.tapsBack = byName.taps_back;
       gotSomething = true;
       if (metrics.views != null) break;
     }
@@ -4044,7 +4223,10 @@ async function fetchScheduleMetrics(workspace, schedule) {
   }
   metrics.updatedAt = now();
   schedule.metrics = metrics;
-  schedule.metricsError = metrics.views == null
+  const hasStoryMetrics = schedule.type === 'story' &&
+    [metrics.reach, metrics.replies, metrics.exits, metrics.tapsForward, metrics.tapsBack]
+      .some((v) => v != null);
+  schedule.metricsError = metrics.views == null && !hasStoryMetrics
     ? ('Views ainda não vieram da Meta (' + (lastError || 'sem permissão de insights') + '). Reconecte o Instagram aceitando as permissões e toque em Atualizar métricas.').slice(0, 400)
     : '';
   schedule.updatedAt = now();
@@ -4225,6 +4407,75 @@ function campaignDraftOf(c) {
     includeCalendarLink: Boolean(c.includeCalendarLink), updatedAt: now() };
 }
 
+/* ===== Equipe, setores e atendimento humano exclusivo ===== */
+const ASSIGNMENT_TTL_MS=30*60*1000;
+function departmentsOf(ws){ if(!Array.isArray(ws.departments)) ws.departments=[]; return ws.departments; }
+function publicDepartment(d){return {id:d.id,name:d.name,description:d.description||'',active:d.active!==false,createdAt:d.createdAt||null};}
+function departmentById(ws,id){return departmentsOf(ws).find(d=>d.id===id&&d.active!==false)||null;}
+function findDepartment(ws,name){const n=normalize(name||''); if(!n) return null;
+ return departmentsOf(ws).find(d=>d.active!==false&&(normalize(d.name)===n||n.includes(normalize(d.name))||normalize(d.name).includes(n)))||null;}
+function workspaceUsers(ws){return (db.users||[]).filter(u=>u.workspaceId===ws.id&&u.active!==false);}
+function departmentUsers(ws,deptId){return workspaceUsers(ws).filter(u=>u.departmentId===deptId&&clientRoleOf(u)!=='viewer');}
+function expireAssignment(conv){
+ const a=conv&&conv.assignment; if(!a||a.status!=='assigned'||!a.expiresAt) return false;
+ if(new Date(a.expiresAt).getTime()>Date.now()) return false;
+ conv.assignment={status:'queued',departmentId:a.departmentId||'',departmentName:a.departmentName||'',
+  assignedUserId:'',assignedUserName:'',queueSince:now(),reason:'Atendimento expirado por inatividade e voltou para a fila.',
+  history:[...(a.history||[]),{at:now(),action:'expired',by:a.assignedUserName||''}].slice(-20)};
+ conv.humanTakeover=true; conv.updatedAt=now(); return true;
+}
+function publicAssignment(conv){expireAssignment(conv); const a=conv.assignment||null; if(!a) return null;
+ return {status:a.status||'none',departmentId:a.departmentId||'',departmentName:a.departmentName||'',
+ assignedUserId:a.assignedUserId||'',assignedUserName:a.assignedUserName||'',assignedAt:a.assignedAt||null,
+ expiresAt:a.expiresAt||null,queueSince:a.queueSince||null,reason:a.reason||''};}
+function queueConversation(workspace,conv,dept,reason){
+ expireAssignment(conv);
+ const prev=conv.assignment||{};
+ conv.assignment={status:'queued',departmentId:dept?dept.id:(prev.departmentId||''),
+  departmentName:dept?dept.name:(prev.departmentName||''),assignedUserId:'',assignedUserName:'',
+  queueSince:prev.status==='queued'&&prev.queueSince?prev.queueSince:now(),reason:String(reason||'Transferido para atendimento humano.').slice(0,220),
+  history:[...(prev.history||[]),{at:now(),action:'queued',department:dept?dept.name:''}].slice(-20)};
+ conv.humanTakeover=true; conv.updatedAt=now();
+ const targets=dept?departmentUsers(workspace,dept.id):[];
+ recordEvent(workspace.id,'handoff','🙋 Conversa aguardando atendimento',
+  (conv.username?'@'+conv.username+' · ':'')+(dept?'Setor '+dept.name+(targets.length?' ('+targets.length+' pessoa(s) no setor)':' (sem ninguém no setor — fila geral)'):'Fila geral')+' · aceite para atender',
+  conv.channel,{conversationId:conv.id,section:'inbox',departmentId:dept?dept.id:'',targetUserIds:targets.map(u=>u.id)});
+ return conv.assignment;
+}
+function canAccept(user,workspace,conv){
+ expireAssignment(conv); const a=conv.assignment||{};
+ if(user.role==='admin'||clientRoleOf(user)==='owner') return {ok:true};
+ if(clientRoleOf(user)==='viewer') return {ok:false,error:'Seu acesso é somente leitura.'};
+ if(a.departmentId&&user.departmentId&&a.departmentId!==user.departmentId)
+   return {ok:false,error:'Esta conversa está na fila do setor '+(a.departmentName||'')+'. Peça a transferência ou fale com o dono da conta.'};
+ return {ok:true};
+}
+function acceptConversation(user,workspace,conv){
+ expireAssignment(conv); const a=conv.assignment||{};
+ if(a.status==='assigned'&&a.assignedUserId&&a.assignedUserId!==user.id)
+   return {ok:false,status:409,error:'Esta conversa já está com '+(a.assignedUserName||'outra pessoa')+'. Você pode acompanhar, mas só quem assumiu responde.'};
+ const perm=canAccept(user,workspace,conv); if(!perm.ok) return {ok:false,status:403,error:perm.error};
+ conv.assignment={status:'assigned',departmentId:a.departmentId||user.departmentId||'',
+  departmentName:a.departmentName||(departmentById(workspace,user.departmentId)||{}).name||'',
+  assignedUserId:user.id,assignedUserName:user.name,assignedAt:a.assignedUserId===user.id?a.assignedAt||now():now(),
+  expiresAt:new Date(Date.now()+ASSIGNMENT_TTL_MS).toISOString(),queueSince:a.queueSince||null,reason:a.reason||'',
+  history:[...(a.history||[]),{at:now(),action:'accepted',by:user.name}].slice(-20)};
+ conv.humanTakeover=true; conv.updatedAt=now();
+ recordEvent(workspace.id,'takeover','🙋 Conversa assumida por '+user.name,
+  (conv.username?'@'+conv.username+' · ':'')+(conv.assignment.departmentName?'Setor '+conv.assignment.departmentName:'Atendimento humano'),
+  conv.channel,{conversationId:conv.id,section:'inbox',departmentId:conv.assignment.departmentId,targetUserIds:[user.id]});
+ return {ok:true,assignment:publicAssignment(conv)};
+}
+function detectHandoffRequest(workspace,text){
+ const t=normalize(text||'');
+ const dept=departmentsOf(workspace).filter(d=>d.active!==false).find(d=>t.includes(normalize(d.name)));
+ const asksHuman=/(falar|conversar|atendimento|transfer|passa|chama).{0,30}(humano|atendente|pessoa|setor|equipe|vendedor|suporte|financeiro|comercial)/.test(t)
+   ||/(humano|atendente) por favor/.test(t);
+ if(dept&&(asksHuman||t.includes('setor'))) return {department:dept,reason:'Cliente pediu o setor '+dept.name+'.'};
+ if(asksHuman) return {department:dept||null,reason:'Cliente pediu atendimento humano.'};
+ return null;
+}
+
 function publicConversation(conv, full, workspace) {
   const ws = workspace || db.workspaces.find((w) => w.id === conv.workspaceId);
   const key = conversationAccountKey(conv, ws);
@@ -4236,6 +4487,7 @@ function publicConversation(conv, full, workspace) {
     lastMessage: conv.messages.length ? conv.messages[conv.messages.length - 1] : null,
     campaignId: conv.state.campaignId, tags: conv.state.tags || [],
     humanTakeover: Boolean(conv.humanTakeover), goalReached: conv.goalReached || null,
+    assignment: publicAssignment(conv),
   };
   if (full) base.messages = conv.messages;
   return base;
@@ -6344,7 +6596,7 @@ async function handleApi(req, res, url) {
       const allowed = {
         dashboard: ['GET'], campaigns: ['GET'], conversations: ['GET', 'PUT', 'POST'],
         leads: ['GET', 'PUT'], contacts: ['GET'], events: ['GET', 'POST'],
-        simulator: ['POST'], integrations: ['GET'], settings: ['GET'],
+        simulator: ['POST'], integrations: ['GET'], settings: ['GET'], team: ['GET'],
         schedules: ['GET'], instagram: ['GET'], prospecting: ['GET'], meetings: ['GET','POST','PUT'],
       };
       if (!allowed[resource] || !allowed[resource].includes(req.method) ||
@@ -10292,6 +10544,71 @@ const PAGE = `<!doctype html>
     .sidebar{background:rgba(8,8,11,.97)!important}
     .main .topbar{padding-left:12px;padding-right:12px}
   }
+  /* ===== Contraste: nenhuma tela interna com card claro + texto claro =====
+     Variáveis antigas (--surface/--surface-2/--border) não existiam e o
+     fallback era fundo branco com texto quase branco (print dos Leads).
+     Agora resolvem para o glass escuro da identidade, nos dois temas. */
+  :root,body.dark,body:not(.dark){
+    --surface:rgba(24,24,30,.92);--surface-2:rgba(255,255,255,.055);
+    --border:rgba(255,255,255,.14);
+  }
+  .muted,.subtitle,.metric-label,.empty,.recent-lead span,.bar-label{color:#C9C9D4}
+  .empty h2,.recent-lead b,.bar-value{color:#FFFFFF}
+  th,body.dark th{color:#C9C9D4}
+  .step{background:rgba(255,255,255,.04);color:var(--text);border-color:var(--line)}
+  .login-card{background:rgba(18,18,22,.96);color:var(--text);border:1px solid var(--line)}
+  .login-card h2{color:#FFFFFF}
+  .conv:hover td{background:rgba(255,85,0,.08)}
+  .badge.ok,body.dark .badge.ok{background:rgba(204,255,0,.14);color:#CCFF00}
+  .tag,body.dark .tag{background:rgba(255,85,0,.16);border-color:rgba(255,85,0,.55);color:#FFC9A3}
+  .upload-bar{background:rgba(255,255,255,.12)}
+  .upload-status{color:#C9C9D4}
+  .upload-status.ok{color:#CCFF00}
+  .upload-status.err{color:#FF9B9B}
+  .sch-slide{background:rgba(255,255,255,.04)}
+  .sch-slide .sch-slide-bar{color:#C9C9D4}
+  .sch-slide .sch-slide-bar b{color:#FFFFFF}
+  .sch-slide button{color:#C9C9D4}
+  .sch-slide button:hover{color:#FFFFFF;background:rgba(255,85,0,.18)}
+  /* Prévia do Instagram continua clara de propósito (é o app deles),
+     mas todo texto dentro dela é escuro. */
+  .ig-preview .ig-when{color:#5b6b82}
+  .ig-preview .badge.neutral{background:#eef2f6;color:#334155}
+  /* Calendário de reuniões */
+  .meet-day{min-height:84px;border:1px solid var(--line);border-radius:10px;padding:6px;
+    background:rgba(255,255,255,.04);color:#F4F4F5}
+  .meet-day.today{border:2px solid #FF5500;background:rgba(255,85,0,.10)}
+  .meet-day>strong{font-size:12px;color:#FFFFFF}
+  /* ===== Kanban de Leads: preto/glass, laranja e verde-lima ===== */
+  .kanban{display:flex;gap:14px;overflow-x:auto;padding:6px 2px 18px;align-items:flex-start;
+    scroll-snap-type:x proximity;-webkit-overflow-scrolling:touch}
+  .kanban-col{flex:0 0 272px;max-width:86vw;background:rgba(16,16,21,.86);color:#EDEDF0;
+    border:1px solid rgba(255,255,255,.13);border-top:4px solid var(--stage,#FF5500);
+    border-radius:16px;padding:12px;min-height:220px;scroll-snap-align:start;
+    backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+    box-shadow:0 14px 34px rgba(0,0,0,.38)}
+  body:not(.dark) .kanban-col{background:rgba(24,24,30,.90)}
+  .kanban-col-head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px}
+  .kanban-col-title{display:flex;align-items:center;gap:8px;color:#FFFFFF;font-weight:850;font-size:15px}
+  .kanban-dot{width:10px;height:10px;border-radius:50%;background:var(--stage,#FF5500);flex:none;
+    box-shadow:0 0 0 3px rgba(255,255,255,.08)}
+  .kanban-count{background:rgba(255,85,0,.20);color:#FFD9BE;border:1px solid rgba(255,85,0,.60);
+    border-radius:999px;padding:2px 10px;font-size:12.5px;font-weight:850;min-width:30px;text-align:center}
+  .kanban-card{background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.15);
+    color:#EDEDF0;border-radius:12px;padding:12px;margin-bottom:10px;cursor:grab;
+    box-shadow:0 6px 18px rgba(0,0,0,.32);overflow-wrap:anywhere}
+  .kanban-card:hover{border-color:rgba(255,85,0,.65)}
+  .kanban-card-name{font-weight:850;color:#FFFFFF;margin-bottom:5px;line-height:1.35}
+  .kanban-card .muted{color:#C9C9D4}
+  .kanban-phone{font-size:13.5px;font-weight:750;color:#D8FF7A;margin-top:6px}
+  .kanban-email{font-size:13.5px;font-weight:650;color:#FFC9A3;overflow-wrap:anywhere}
+  .kanban-empty{color:#C9C9D4;font-size:13px;text-align:center;padding:18px 8px;
+    border:1px dashed rgba(255,255,255,.28);border-radius:12px}
+  @media (max-width:640px){
+    .kanban{gap:10px;padding-bottom:14px}
+    .kanban-col{flex-basis:82vw;padding:11px}
+    .kanban-card{padding:11px}
+  }
 </style>
 </head>
 <body>
@@ -10691,7 +11008,7 @@ var HELP_TEXTS={
 'instagram':{t:'Conectar o Instagram',h:'<p>Clique em <strong>Conectar Instagram</strong> e entre com a conta do Facebook que administra a Página vinculada ao Instagram profissional da empresa.</p><p>Autorize as permissões pedidas: são elas que permitem responder directs e comentários e publicar os posts agendados, tudo pela API oficial da Meta.</p><p>Se aparecer mais de uma conta, escolha a da empresa. Para trocar de conta depois, use <strong>Reconectar</strong>.</p>'},
 'instagram-manual':{t:'Conexão manual (contingência)',h:'<p>Use só se o login oficial ainda não estiver liberado.</p><ol><li>No painel da Meta, gere um token de acesso da conta profissional.</li><li>Cole aqui o ID da conta, o @ e o token.</li><li>Salve: o token fica guardado sem exibição e usado só neste espaço.</li></ol>'},
 'instagram-webhook':{t:'Webhook da Meta',h:'<p>No app da Meta, cadastre a URL do webhook mostrada nesta tela e assine os campos:</p><ul><li><code>messages</code></li><li><code>messaging_postbacks</code></li><li><code>comments</code></li></ul><p>Os eventos são roteados automaticamente para o cliente dono da conta, e cada conta conectada é assinada nos webhooks pela plataforma.</p><p>Login unificado com a configuração personalizada do app. Permissões: <code>instagram_basic</code>, <code>instagram_manage_messages</code>, <code>instagram_manage_comments</code>, <code>instagram_content_publish</code> e permissões de Página.</p>'},
-'agendamentos':{t:'Agendamentos',h:'<p>Programe Reels, posts e carrosséis: a plataforma publica sozinha no Instagram conectado, no horário escolhido, e também na Página do Facebook vinculada se a opção estiver marcada.</p><p>Envie o arquivo do seu aparelho ou cole um link público. Na prévia você vê como o post vai ficar.</p><p><strong>Carrossel:</strong> envie de 2 a 10 imagens de uma vez (ou cole um link por linha). A ordem dos slides é a ordem da lista; use as setas nas miniaturas para trocar.</p><p><strong>Capa do Reel:</strong> opcional. Envie uma imagem de capa ou informe em qual segundo do vídeo fica a capa. Se os dois forem preenchidos, vale a imagem de capa.</p><p>Depois de publicado, as métricas (visualizações, curtidas, comentários) aparecem aqui para você saber o que mais rendeu.</p>'},
+'agendamentos':{t:'Agendamentos',h:'<p>Programe Reels, posts e carrosséis: a plataforma publica sozinha no Instagram conectado, no horário escolhido, e também na Página do Facebook vinculada se a opção estiver marcada.</p><p>Envie o arquivo do seu aparelho ou cole um link público. Na prévia você vê como o post vai ficar.</p><p><strong>Carrossel:</strong> envie de 2 a 10 imagens de uma vez (ou cole um link por linha). A ordem dos slides é a ordem da lista; use as setas nas miniaturas para trocar.</p><p><strong>Capa do Reel:</strong> opcional. Envie uma imagem de capa ou informe em qual segundo do vídeo fica a capa. Se os dois forem preenchidos, vale a imagem de capa.</p><p><strong>Story:</strong> imagem JPEG até 8 MB ou vídeo MP4/MOV de 3 a 60 segundos até 100 MB, de preferência em pé 9:16 (1080x1920). Pela API do Instagram o Story sai sem legenda, sem sticker de link, enquete ou localização e não vai para a Página do Facebook. Ele some em 24h, como qualquer Story.</p><p>Depois de publicado, as métricas (visualizações, curtidas, comentários; no Story, alcance e respostas quando a Meta devolver) aparecem aqui para você saber o que mais rendeu.</p>'},
 'criativo-post':{t:'Criar post com IA',h:'<p>Descreva o post do seu negócio (ex.: “sexta da pizza, foto apetitosa, promoção de hoje”) e a IA cria a imagem e a legenda já com o nome da empresa.</p><p>Você pode gerar um post só ou uma sequência de vários dias. Confira a prévia, ajuste a legenda se quiser e agende.</p>'},
 'webhook':{t:'Webhook de saída',h:'<p>Avisamos outra ferramenta (POST JSON) quando um lead é criado/atualizado ou uma conversa começa.</p><ol><li>Cole a URL de destino da ferramenta.</li><li>Marque os eventos que quer receber.</li><li>Salve e clique em <strong>Enviar teste</strong> para conferir a chegada.</li></ol>'},
 'whatsapp':{t:'WhatsApp (Meta Cloud API)',h:'<p><strong>Conectar WhatsApp</strong> abre a janela oficial da Meta: entre com o Facebook da empresa, escolha ou crie a conta WhatsApp Business e o número. A plataforma guarda a conexão com segurança, sem você copiar token. A configuração manual continua como alternativa.</p><p>Envie mensagem para os leads direto da tela de Leads, pelo número oficial da empresa. Texto livre só dentro da janela de 24h desde a última mensagem do cliente; fora dela, use um template aprovado.</p><p>Onde pegar os dados: no app da Meta, em WhatsApp → Configuração da API, ficam o <strong>Phone number ID</strong> e o <strong>ID da conta (WABA)</strong>. O token permanente é gerado em Configurações do negócio → Usuários do sistema, com as permissões de mensagens e gerenciamento do WhatsApp.</p><p>Você pode cadastrar vários números: com o canal WhatsApp ligado no agente de IA, ele responde em todos eles.</p>'},
@@ -11674,7 +11991,7 @@ function stepFields(step,i){
       +'</select>'
       +(state.waTemplatesError?'<p class="warn">'+esc(state.waTemplatesError)+'</p>':'')
       +(!tpls.length&&state.waTemplatesLoaded?'<p class="muted">Nenhum modelo aprovado ainda. Crie em Disparos → Ver templates (modelos padrão Techne, Biblioteca Meta ou criar novo).</p>':'')
-      +(sel?'<div style="background:#e7f6ec;border-radius:12px;padding:12px 14px;margin:10px 0;line-height:1.55;color:#1c2733">'+esc(((sel.components||[]).filter(function(c){return c.type==='BODY'})[0]||{}).text||'')+'</div>':'')
+      +(sel?'<div style="background:rgba(204,255,0,.10);border:1px solid rgba(204,255,0,.38);border-radius:12px;padding:12px 14px;margin:10px 0;line-height:1.55;color:#EDEDF0">'+esc(((sel.components||[]).filter(function(c){return c.type==='BODY'})[0]||{}).text||'')+'</div>':'')
       +'<label>Variáveis do modelo (uma por linha, na ordem {{1}}, {{2}}...)</label>'
       +'<textarea rows="4" oninput="state.editing.steps['+i+'].params=this.value.split(String.fromCharCode(10))" placeholder="{nome}">'
       +esc((step.params&&step.params.length?step.params:['{nome}']).join(String.fromCharCode(10)))+'</textarea>'
@@ -12021,7 +12338,7 @@ async function openConversation(id){
     +c.messages.map(function(m){
       var mine=m.from==='bot';
       return '<div style="align-self:'+(mine?'flex-end':'flex-start')+';max-width:82%;padding:10px 13px;border-radius:14px;'
-        +(mine?'background:#dcfce7;color:#14532d;border-bottom-right-radius:4px':'background:var(--panel,#f1f5f9);color:var(--text);border:1px solid var(--line);border-bottom-left-radius:4px')+'">'
+        +(mine?'background:rgba(204,255,0,.13);color:#F4F4F5;border:1px solid rgba(204,255,0,.40);border-bottom-right-radius:4px':'background:rgba(255,255,255,.06);color:#F4F4F5;border:1px solid var(--line);border-bottom-left-radius:4px')+'">'
         +esc(m.text)+'<div style="font-size:11px;opacity:.65;margin-top:4px">'+fmtDate(m.at)+'</div></div>'}).join('')
     +'</div>'
     +(qr.length?'<div style="display:flex;gap:7px;flex-wrap:wrap;margin:12px 0 4px">'
@@ -12044,9 +12361,9 @@ async function toggleTakeover(id,on){
     toast(on?'Conversa assumida: automação pausada nela.':'Conversa devolvida à automação.');render();
     setTimeout(function(){openConversation(id)},350);}catch(e){toast(e.message)}
 }
-var LEAD_STAGES=[['novo','Novo','#0e7490'],['em_atendimento','Em atendimento','#7c3aed'],
-  ['qualificado','Qualificado','#b45309'],['agendado','Agendado','#15803d'],
-  ['ganho','Ganho','#166534'],['perdido','Perdido','#b91c1c']];
+var LEAD_STAGES=[['novo','Novo','#FF7A1A'],['em_atendimento','Em atendimento','#FFB020'],
+  ['qualificado','Qualificado','#E4FF8A'],['agendado','Agendado','#CCFF00'],
+  ['ganho','Ganho','#8AFFC1'],['perdido','Perdido','#FF9B9B']];
 function channelLabel(c){
   return {whatsapp:'🟢 WhatsApp',instagram:'📷 Instagram',direct:'📷 Instagram direct',
     comment:'📷 Comentário Instagram',messenger:'💬 Messenger Facebook',simulator:'🧪 Simulador'}[c]||('🌐 '+(c||'Site'));
@@ -12060,7 +12377,7 @@ function meetingBadge(st){
   return '<span class="badge '+cls+'">'+esc(meetingStatusLabel(st))+'</span>';
 }
 
-var MEETING_COLORS=['#0e7490','#1d4ed8','#15803d','#b45309','#be185d','#6d28d9','#0f766e','#9a3412'];
+var MEETING_COLORS=['#0e7490','#1d4ed8','#15803d','#92400e','#be185d','#6d28d9','#0f766e','#9a3412'];
 function meetingDayKey(m){return new Date(m.startsAt).toLocaleDateString('en-CA',{timeZone:'America/Sao_Paulo'})}
 function meetingColorFor(m,all){
   var day=(all||state.meetings||[]).filter(function(x){return meetingDayKey(x)===meetingDayKey(m)&&x.status!=='cancelada'})
@@ -12072,7 +12389,7 @@ function openMeeting(id){
   var m=(state.meetings||[]).find(function(x){return x.id===id});if(!m)return;
   var color=meetingColorFor(m);
   var box=document.getElementById('meetingModal');if(!box)return;
-  box.innerHTML='<div class="modal-overlay" onclick="if(event.target===this)closeMeeting()">'
+  box.innerHTML='<div class="modal-overlay open" onclick="if(event.target===this)closeMeeting()">'
     +'<div class="login-card" role="dialog" aria-modal="true" style="width:min(560px,94vw);max-height:90vh;overflow-y:auto;padding:0;overflow-x:hidden">'
     +'<div style="background:'+color+';color:#fff;padding:18px 20px;display:flex;justify-content:space-between;gap:12px;align-items:flex-start">'
     +'<div><div style="font-size:12px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;opacity:.92">Reunião</div>'
@@ -12085,7 +12402,7 @@ function openMeetingDay(key){
   var day=(state.meetings||[]).filter(function(m){return meetingDayKey(m)===key&&m.status!=='cancelada'})
     .sort(function(a,b){return String(a.startsAt).localeCompare(String(b.startsAt))});
   var box=document.getElementById('meetingModal');if(!box||!day.length)return;
-  box.innerHTML='<div class="modal-overlay" onclick="if(event.target===this)closeMeeting()">'
+  box.innerHTML='<div class="modal-overlay open" onclick="if(event.target===this)closeMeeting()">'
     +'<div class="login-card" role="dialog" aria-modal="true" style="width:min(560px,94vw);max-height:90vh;overflow-y:auto">'
     +'<button class="modal-close" onclick="closeMeeting()" aria-label="Fechar">×</button>'
     +'<h2 style="margin-top:0">Reuniões do dia</h2>'
@@ -12128,7 +12445,7 @@ function meetingCard(m,color,inModal){
     +'<div class="muted" style="margin-top:4px">📅 '+esc(m.whenLabel||fmtDate(m.startsAt))+' · '+esc(m.name||'Lead')
     +(m.channel?' · '+esc(channelLabel(m.channel)):'')+' · '+(m.origin==='ia'?'agendada pela IA':'manual')+'</div>'
     +(m.phone?'<div class="muted">📱 '+esc(m.phone)+'</div>':'')+(m.email?'<div class="muted">✉ '+esc(m.email)+'</div>':'')
-    +(m.conflictWith?'<div style="color:#b45309;font-weight:700;margin-top:4px">⚠ Conflita com outra reunião neste horário.</div>':'')
+    +(m.conflictWith?'<div style="color:#FFC65C;font-weight:700;margin-top:4px">⚠ Conflita com outra reunião neste horário.</div>':'')
     +meetingRoomHtml(m)+meetingReminderHtml(m)
     +'</div><div>'+meetingBadge(m.status)+'</div></div>'
     +'<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">'
@@ -12196,8 +12513,8 @@ async function viewMeetings(el){
       return meetingDayKey(m)===key&&m.status!=='cancelada';})
       .sort(function(a,b){return String(a.startsAt).localeCompare(String(b.startsAt))});
     var isToday=key===new Date().toLocaleDateString('en-CA',{timeZone:'America/Sao_Paulo'});
-    cells+='<div style="min-height:84px;border:'+(isToday?'2px solid #0e7490':'1px solid var(--border,#e2e8f0)')+';border-radius:10px;padding:6px;background:var(--surface,#fff)">'
-      +'<strong style="font-size:12px">'+day+'</strong>'
+    cells+='<div class="meet-day'+(isToday?' today':'')+'">'
+      +'<strong>'+day+'</strong>'
       +dayMeetings.slice(0,4).map(function(m){
         var color=meetingColorFor(m,d.meetings);
         return '<button type="button" data-meeting-id="'+esc(m.id)+'" onclick="openMeeting(this.dataset.meetingId)" '
@@ -12284,7 +12601,7 @@ async function meetingAction(id,action){
 function leadMeetingsHtml(meetings){
   if(!meetings||!meetings.length)return '<h3 style="margin:20px 0 8px">Reuniões agendadas</h3><p class="muted">Nenhuma reunião registrada para este lead.</p>';
   return '<h3 style="margin:20px 0 8px">Reuniões agendadas</h3>'+meetings.map(function(m){
-    return '<div style="border:1px solid var(--border,#e2e8f0);border-radius:12px;padding:12px;margin-bottom:10px">'
+    return '<div style="border:1px solid var(--line);border-radius:12px;padding:12px;margin-bottom:10px;background:rgba(255,255,255,.04);color:#EDEDF0">'
       +'<strong>'+esc(m.title||('Reunião com '+(m.name||'lead')))+'</strong> '+meetingBadge(m.status)
       +'<div class="muted" style="margin:4px 0">📅 '+esc(m.whenLabel||fmtDate(m.startsAt))+' · '+(m.origin==='ia'?'agendada pela IA':'manual')+'</div>'
       +meetingRoomHtml(m)+meetingReminderHtml(m)
@@ -12308,30 +12625,29 @@ async function viewLeads(el){
       +'<p>Quando alguém conversar no WhatsApp, Instagram ou Messenger, ou um fluxo coletar dados, o lead aparece aqui.</p></div></div>';
     el.innerHTML=html;return;
   }
-  html+='<div style="display:flex;gap:14px;overflow-x:auto;padding:6px 2px 18px;align-items:flex-start">';
+  html+='<div class="kanban">';
   LEAD_STAGES.forEach(function(st){
     var cards=d.leads.filter(function(l){return (l.stage||'novo')===st[0]});
-    html+='<div data-stage="'+st[0]+'" ondragover="event.preventDefault();this.style.outline=\\'2px dashed '+st[2]+'\\'" '
-      +'ondragleave="this.style.outline=\\'\\'" ondrop="dropLead(event,\\''+st[0]+'\\')" '
-      +'style="flex:0 0 270px;background:var(--surface-2,#eef1f5);border-radius:14px;padding:12px;min-height:220px">'
-      +'<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">'
-      +'<strong style="color:'+st[2]+'">'+st[1]+'</strong>'
-      +'<span class="badge neutral">'+cards.length+'</span></div>';
+    html+='<div class="kanban-col" data-stage="'+st[0]+'" style="--stage:'+st[2]+'" '
+      +'ondragover="event.preventDefault();this.style.outline=\\'2px dashed '+st[2]+'\\'" '
+      +'ondragleave="this.style.outline=\\'\\'" ondrop="dropLead(event,\\''+st[0]+'\\')">'
+      +'<div class="kanban-col-head">'
+      +'<span class="kanban-col-title"><span class="kanban-dot"></span>'+st[1]+'</span>'
+      +'<span class="kanban-count">'+cards.length+'</span></div>';
     cards.forEach(function(l){
-      html+='<div draggable="true" ondragstart="event.dataTransfer.setData(\\'text/plain\\',\\''+l.id+'\\')" '
-        +'onclick="openLead(\\''+l.id+'\\')" '
-        +'style="background:var(--surface,#fff);border:1px solid var(--border,#e2e8f0);border-radius:12px;padding:12px;margin-bottom:10px;cursor:grab;box-shadow:0 1px 3px rgba(15,23,42,.08)">'
-        +'<div style="font-weight:800;margin-bottom:4px">'+esc(l.nome||l.username||'Sem nome')+'</div>'
+      html+='<div class="kanban-card" draggable="true" ondragstart="event.dataTransfer.setData(\\'text/plain\\',\\''+l.id+'\\')" '
+        +'onclick="openLead(\\''+l.id+'\\')">'
+        +'<div class="kanban-card-name">'+esc(l.nome||l.username||'Sem nome')+'</div>'
         +'<div style="font-size:12.5px;margin-bottom:6px"><span class="tag">'+esc(channelLabel(l.channel))+'</span>'
         +(l.optOut?' <span class="badge off">Opt-out</span>':'')+'</div>'
         +(l.interesse?'<div class="muted" style="font-size:13px;line-height:1.45">'+esc(String(l.interesse).slice(0,90))+'</div>':'')
-        +(l.whatsapp?'<div style="font-size:13px;margin-top:6px">📱 '+esc(l.whatsapp)+'</div>':'')
-        +(l.email?'<div style="font-size:13px">✉ '+esc(l.email)+'</div>':'')
+        +(l.whatsapp?'<div class="kanban-phone">📱 '+esc(l.whatsapp)+'</div>':'')
+        +(l.email?'<div class="kanban-email">✉ '+esc(l.email)+'</div>':'')
         +'<div style="margin-top:6px">'+(l.tags||[]).map(function(t){return '<span class="tag">'+esc(t)+'</span>'}).join('')+'</div>'
         +'<div class="muted" style="font-size:11.5px;margin-top:8px">'+fmtDate(l.createdAt)+'</div>'
         +'</div>';
     });
-    if(!cards.length)html+='<div class="muted" style="font-size:13px;text-align:center;padding:18px 0">Solte cards aqui</div>';
+    if(!cards.length)html+='<div class="kanban-empty">Nenhum lead aqui.<br>Solte cards nesta coluna.</div>';
     html+='</div>';
   });
   html+='</div><div id="leadModal"></div>';
@@ -12380,8 +12696,9 @@ function openLead(id){
     +'<button class="btn danger small" onclick="deleteLead(\\''+l.id+'\\')">Excluir lead e conversa</button></div>'
     +(msgs.length?'<h3 style="margin:20px 0 8px">Histórico da conversa</h3><div style="display:flex;flex-direction:column;gap:8px;max-height:320px;overflow:auto">'
       +msgs.map(function(m){return '<div style="align-self:'+(m.from==='user'?'flex-start':'flex-end')
-        +';max-width:85%;background:'+(m.from==='user'?'var(--surface-2,#eef1f5)':'#dcfce7')
-        +';color:#14213d;border-radius:12px;padding:9px 12px;font-size:13.5px;line-height:1.45">'
+        +';max-width:85%;background:'+(m.from==='user'?'rgba(255,255,255,.07)':'rgba(204,255,0,.13)')
+        +';color:#F4F4F5;border:1px solid '+(m.from==='user'?'rgba(255,255,255,.14)':'rgba(204,255,0,.40)')
+        +';border-radius:12px;padding:9px 12px;font-size:13.5px;line-height:1.45">'
         +esc(m.text)+'<div style="font-size:11px;opacity:.65;margin-top:4px">'+fmtDate(m.at)+'</div></div>'}).join('')
       +'</div>':'')
     +'</div></div>';
@@ -12564,7 +12881,11 @@ function intStatus(ok,label){
   return '<span class="badge '+(ok?'on':'neutral')+'">● '+(ok?(label||'Configurado'):'Não configurado')+'</span>';
 }
 
-var SCHEDULE_LABELS={reel:'Reel',post:'Post (imagem)',carrossel:'Carrossel (2 a 10 imagens)'};
+var SCHEDULE_LABELS={reel:'Reel',post:'Post (imagem)',carrossel:'Carrossel (2 a 10 imagens)',story:'Story (imagem ou vídeo 9:16)'};
+function scheduleMediaKind(sch){
+  if(sch.mediaKind==='video'||sch.mediaKind==='image')return sch.mediaKind;
+  return /\\.(mp4|mov)(\\?|$)/i.test(String(sch.mediaUrl||''))?'video':'image';
+}
 var SCHEDULE_STATUS={agendado:['Agendado','neutral'],publicando:['Publicando…','neutral'],
   publicado:['Publicado','on'],erro:['Erro','off'],cancelado:['Cancelado','off']};
 function toLocalInput(iso){
@@ -12579,7 +12900,7 @@ function igIcon(path){
 function igPreview(sch){
   var user=(state.igUsername||'').replace(/^@/,'')
     || String(state.me.workspace.name||'suaempresa').toLowerCase().replace(/[^a-z0-9._]/g,'');
-  var typeLabel=sch.type==='reel'?'Reel':(sch.type==='carrossel'?'Carrossel':'Post');
+  var typeLabel=sch.type==='reel'?'Reel':(sch.type==='carrossel'?'Carrossel':(sch.type==='story'?'Story':'Post'));
   var slides=(sch.type==='carrossel'&&Array.isArray(sch.mediaUrls))
     ?sch.mediaUrls.filter(function(u){return String(u||'').trim()})
     :(sch.mediaUrl?[sch.mediaUrl]:[]);
@@ -12587,7 +12908,7 @@ function igPreview(sch){
   var media;
   if(!url){
     media='<div class="ig-placeholder" style="display:grid">Envie o arquivo ao lado<br>ou cole o link para ver a prévia aqui.</div>';
-  }else if(sch.type==='reel'&&!(sch.mediaCleanedAt&&sch.thumbUrl)){
+  }else if((sch.type==='reel'||(sch.type==='story'&&scheduleMediaKind(sch)==='video'))&&!(sch.mediaCleanedAt&&sch.thumbUrl)){
     media='<video src="'+esc(url)+'"'+(sch.coverUrl?' poster="'+esc(sch.coverUrl)+'"':'')
       +' controls playsinline preload="metadata" '
       +'onerror="this.style.display=\\'none\\';this.nextElementSibling.style.display=\\'grid\\'"></video>'
@@ -12606,29 +12927,33 @@ function igPreview(sch){
   return '<div class="ig-preview">'
     +'<div class="ig-head">'+avatar
     +'<div><div class="ig-user">'+esc(user)+'</div>'
-    +'<div class="ig-sub">'+(sch.type==='reel'?'Vídeo · Reel':'Publicação do feed')+'</div></div>'
+    +'<div class="ig-sub">'+(sch.type==='reel'?'Vídeo · Reel':(sch.type==='story'?'Story · some em 24h':'Publicação do feed'))+'</div></div>'
     +'<span class="badge neutral ig-type">'+typeLabel+'</span></div>'
-    +'<div class="ig-media'+(sch.type==='reel'?' reel':'')+'">'+media
+    +'<div class="ig-media'+((sch.type==='reel'||sch.type==='story')?' reel':'')+'">'+media
     +(sch.type==='carrossel'&&slides.length>1
       ?'<span class="ig-count">1/'+slides.length+'</span><span class="ig-dots">'
         +slides.map(function(_,i){return '<span'+(i===0?' class="on"':'')+'></span>'}).join('')+'</span>'
       :'')
     +'</div>'
-    +'<div class="ig-actions">'
+    +(sch.type==='story'
+      ?'<div class="ig-caption">Story sem legenda, link ou enquete (limite da API do Instagram).</div>'
+      :'<div class="ig-actions">'
     +igIcon('<path d="M12 20.7C6.4 17 3 13.6 3 9.9 3 7.2 5 5 7.6 5c1.7 0 3.4.9 4.4 2.4C13 5.9 14.7 5 16.4 5 19 5 21 7.2 21 9.9c0 3.7-3.4 7.1-9 10.8z"/>')
     +igIcon('<path d="M21 11.5a8.5 8.5 0 0 1-8.5 8.5c-1.5 0-3-.4-4.2-1.1L3 20l1.1-5.3A8.5 8.5 0 1 1 21 11.5z"/>')
     +igIcon('<path d="M22 2 11 13"/><path d="M22 2 15 22l-4-9-9-4z"/>')
     +'<span class="spacer"></span>'
     +igIcon('<path d="M6 3h12v18l-6-4.5L6 21z"/>')
     +'</div>'
-    +'<div class="ig-caption"><b>'+esc(user)+'</b> '+esc(richStrip(sch.caption||'')||'Sua legenda aparece aqui…')+'</div>'
+    +'<div class="ig-caption"><b>'+esc(user)+'</b> '+esc(richStrip(sch.caption||'')||'Sua legenda aparece aqui…')+'</div>')
     +(when?'<div class="ig-when">Programado para '+esc(when)+'</div>':'')
     +'</div>';
 }
 function uploadAccept(type){
+  if(type==='story')return 'image/jpeg,image/png,video/mp4,video/quicktime,.jpg,.jpeg,.png,.mp4,.mov';
   return type==='reel'?'video/mp4,video/quicktime,.mp4,.mov':'image/jpeg,image/png,.jpg,.jpeg,.png';
 }
 function uploadHint(type){
+  if(type==='story')return 'Story em pé 9:16 (ideal 1080x1920): imagem JPG/PNG (sai em JPEG até 8 MB) ou vídeo MP4/MOV de 3 a 60 segundos até 100 MB. Ao terminar o envio, a prévia atualiza sozinha.';
   if(type==='reel')return 'Vídeo do Reel em MP4 ou MOV, até 100 MB. Ao terminar o envio, a prévia atualiza sozinha.';
   if(type==='carrossel')return 'Imagens do carrossel em JPG ou PNG (de 2 a 10). Selecione várias de uma vez; a ordem de seleção é a ordem dos slides.';
   return 'Imagem do post em JPG ou PNG, até 100 MB. Ao terminar o envio, a prévia atualiza sozinha.';
@@ -12716,16 +13041,19 @@ async function uploadCarouselMedia(input){
 function uploadScheduleMedia(input,target){
   var file=input.files&&input.files[0];if(!file||state.uploadingMedia)return;
   var type=document.getElementById('schType').value;
-  var expect=target==='cover'?'image':(type==='reel'?'video':'image');
+  var isStory=target!=='cover'&&type==='story';
+  var expect=target==='cover'?'image':(type==='reel'?'video':(isStory?'':'image'));
   var statusId=target==='cover'?'schCoverStatus':'schUploadStatus';
   var name=String(file.name||'').toLowerCase();
-  var okExt=expect==='video'
-    ?(name.endsWith('.mp4')||name.endsWith('.mov'))
-    :(name.endsWith('.jpg')||name.endsWith('.jpeg')||name.endsWith('.png'));
+  var isVideoFile=name.endsWith('.mp4')||name.endsWith('.mov');
+  var isImageFile=name.endsWith('.jpg')||name.endsWith('.jpeg')||name.endsWith('.png');
+  var okExt=isStory?(isVideoFile||isImageFile):(expect==='video'?isVideoFile:isImageFile);
   if(!okExt){
-    setUploadStatus(expect==='video'
-      ?'Para Reel, escolha um vídeo MP4 ou MOV.'
-      :'Para post, escolha uma imagem JPG ou PNG.','err',statusId);
+    setUploadStatus(isStory
+      ?'Para Story, escolha uma imagem JPG/PNG ou um vídeo MP4/MOV.'
+      :expect==='video'
+        ?'Para Reel, escolha um vídeo MP4 ou MOV.'
+        :'Para post, escolha uma imagem JPG ou PNG.','err',statusId);
     input.value='';return;
   }
   if(file.size>100*1024*1024){
@@ -12746,7 +13074,7 @@ function uploadScheduleMedia(input,target){
     input.value='';
   }
   var xhr=new XMLHttpRequest();
-  xhr.open('POST',scoped('/api/media/upload?expect='+expect));
+  xhr.open('POST',scoped('/api/media/upload?expect='+expect+(isStory?'&purpose=story':'')));
   xhr.setRequestHeader('Content-Type',file.type||'application/octet-stream');
   xhr.upload.onprogress=function(ev){
     if(ev.lengthComputable){
@@ -12765,6 +13093,9 @@ function uploadScheduleMedia(input,target){
         if(target==='cover'){state.editingSchedule.coverUrl=data.url;
           if(data.thumbUrl)state.editingSchedule.thumbUrl=data.thumbUrl;}
         else{state.editingSchedule.mediaUrl=data.url;
+          state.editingSchedule.mediaKind=data.kind||(isVideoFile?'video':'image');
+          state.editingSchedule.mediaSizeBytes=data.size||null;
+          state.editingSchedule.mediaDurationSeconds=data.durationSeconds||null;
           if(data.thumbUrl)state.editingSchedule.thumbUrl=data.thumbUrl;}
       }
       if(fill)fill.style.width='100%';
@@ -12802,12 +13133,21 @@ function updateSchedulePreview(){
   if(carousel)carousel.style.display=type==='carrossel'?'':'none';
   var cover=document.getElementById('schCoverBox');
   if(cover)cover.style.display=type==='reel'?'':'none';
+  var captionBox=document.getElementById('schCaptionBox');
+  if(captionBox)captionBox.style.display=type==='story'?'none':'';
+  var crossLabel=document.getElementById('schCrossFbLabel');
+  if(crossLabel)crossLabel.style.display=type==='story'?'none':'flex';
+  var fbBox=document.getElementById('schFbPageBox');
+  if(fbBox)fbBox.style.display=type==='story'?'none':'';
+  var storyNote=document.getElementById('schStoryNote');
+  if(storyNote)storyNote.style.display=type==='story'?'':'none';
   if(type==='carrossel')renderSlideThumbs();
   var slides=slideUrlsFromEditor();
   var coverInput=document.getElementById('schCover');
   box.innerHTML=igPreview({
     type:type,
     mediaUrl:type==='carrossel'?(slides[0]||''):document.getElementById('schMedia').value,
+    mediaKind:(state.editingSchedule&&state.editingSchedule.mediaKind)||'',
     mediaUrls:slides,
     coverUrl:coverInput?coverInput.value.trim():'',
     caption:document.getElementById('schCaption').value,
@@ -12833,12 +13173,16 @@ function postMetricsHtml(sch,isTop){
     return '<div class="muted" style="font-size:12.5px;margin-top:8px">Métricas ainda não buscadas — clique em Atualizar métricas.</div>'
       +(sch.metricsError?'<div class="warn" style="font-size:12.5px;margin-top:4px;max-width:340px">'+esc(friendly(sch.metricsError))+'</div>':'');
   }
-  var parts=['<span>👁 <b>'+fmtNum(m.views)+'</b> views</span>',
-    '<span>❤ <b>'+fmtNum(m.likes)+'</b></span>',
-    '<span>💬 <b>'+fmtNum(m.comments)+'</b></span>'];
+  var parts=['<span>👁 <b>'+fmtNum(m.views)+'</b> views</span>'];
+  if(sch.type!=='story'||m.likes!=null)parts.push('<span>❤ <b>'+fmtNum(m.likes)+'</b></span>');
+  if(sch.type!=='story'||m.comments!=null)parts.push('<span>💬 <b>'+fmtNum(m.comments)+'</b></span>');
   if(m.shares!=null)parts.push('<span>↗ <b>'+fmtNum(m.shares)+'</b> compartilhamentos</span>');
   if(m.saves!=null)parts.push('<span>🔖 <b>'+fmtNum(m.saves)+'</b> salvos</span>');
   if(m.reach!=null)parts.push('<span>Alcance <b>'+fmtNum(m.reach)+'</b></span>');
+  if(m.replies!=null)parts.push('<span>Respostas <b>'+fmtNum(m.replies)+'</b></span>');
+  if(m.exits!=null)parts.push('<span>Saídas <b>'+fmtNum(m.exits)+'</b></span>');
+  if(m.tapsForward!=null)parts.push('<span>Toques p/ avançar <b>'+fmtNum(m.tapsForward)+'</b></span>');
+  if(m.tapsBack!=null)parts.push('<span>Toques p/ voltar <b>'+fmtNum(m.tapsBack)+'</b></span>');
   return '<div class="post-metrics">'+parts.join('')+'</div>'
     +'<div class="muted" style="font-size:12px;margin-top:4px">métricas atualizadas em '+esc(fmtDate(m.updatedAt))
     +(m.permalink?' · <a href="'+esc(m.permalink)+'" target="_blank" rel="noopener">ver no Instagram</a>':'')+'</div>'
@@ -12898,7 +13242,9 @@ async function viewSchedules(el){
     var isTop=sch.id===topId;
     return '<tr'+(isTop?' class="top-post"':'')+'><td><strong>'+esc(SCHEDULE_LABELS[sch.type]||sch.type)+'</strong>'
       +(isTop?' <span class="badge star">⭐ Mais destaque</span>':'')
-      +'<div class="muted" style="font-size:13px;max-width:340px">'+esc((sch.caption||'').slice(0,110))+'</div>'
+      +'<div class="muted" style="font-size:13px;max-width:340px">'+esc(sch.type==='story'
+        ?('Story de '+(scheduleMediaKind(sch)==='video'?'vídeo':'imagem')+' · some em 24h · sem legenda/link pela API')
+        :(sch.caption||'').slice(0,110))+'</div>'
       +postMetricsHtml(sch,isTop)
       +(sch.type==='carrossel'&&Array.isArray(sch.mediaUrls)&&sch.mediaUrls.length>1
         ?'<div class="muted" style="font-size:12.5px">'+sch.mediaUrls.length+' slides</div>':'')
@@ -12912,7 +13258,7 @@ async function viewSchedules(el){
       +'<td style="white-space:nowrap">'+actions+'</td></tr>';
   }).join('');
   el.innerHTML='<h1>Agendamentos '+infoBtn('agendamentos')+'</h1>'
-    +'<p class="subtitle">Programe Reels e posts do Instagram conectado e a plataforma publica sozinha no horário.</p>'
+    +'<p class="subtitle">Programe Reels, posts, carrosséis e Stories do Instagram conectado e a plataforma publica sozinha no horário.</p>'
     +(isAdmin()
       ? '<div class="banner">Para publicar, a conta precisa estar conectada em <strong>Instagram</strong> e o app precisa da '
         +'permissão de publicação da Meta (<strong>instagram_content_publish</strong>, liberada após o App Review). '
@@ -13020,9 +13366,14 @@ function viewScheduleEditor(el){
     +'<label>Conta do Instagram</label><select id="schIgAccount">'
     +((state.igAccounts&&state.igAccounts.length)?state.igAccounts.map(function(a){return '<option value="'+esc(a.accountId)+'"'+((sch.instagramAccountId?String(sch.instagramAccountId)===String(a.accountId):a.primary)?' selected':'')+(a.paused?' disabled':'')+'>@'+esc(a.username||a.accountId)+(a.primary?' (principal)':'')+(a.paused?' — pausada pelo plano':'')+'</option>'}).join(''):'<option value="">Conta principal conectada</option>')
     +'</select>'
+    +'<div id="schFbPageBox"'+(sch.type==='story'?' style="display:none"':'')+'>'
     +'<label>Página do Facebook (publicação cruzada)</label><select id="schFbPage"><option value="">Página principal/vinculada</option>'
     +((state.fbPages||[]).map(function(pg){return '<option value="'+esc(pg.id)+'"'+(String(sch.facebookPageId||'')===String(pg.id)?' selected':'')+(pg.paused?' disabled':'')+'>'+esc(pg.name||pg.id)+(pg.primary?' (principal)':'')+(pg.paused?' — pausada pelo plano':'')+'</option>'}).join(''))
-    +'</select>'
+    +'</select></div>'
+    +'<div id="schStoryNote" class="banner"'+(sch.type==='story'?'':' style="display:none"')+'>'
+    +'Story pela API do Instagram: sai <strong>sem legenda</strong>, sem sticker de link, enquete ou localização, '
+    +'e <strong>não vai para a Página do Facebook</strong>. Imagem JPEG até 8 MB ou vídeo MP4/MOV de 3 a 60s até 100 MB, '
+    +'de preferência em pé 9:16 (1080x1920). Some em 24h.</div>'
     +'<div id="schSingleBox"'+(sch.type==='carrossel'?' style="display:none"':'')+'>'
     +'<label>Enviar arquivo</label>'
     +'<div class="upload-box">'
@@ -13059,11 +13410,12 @@ function viewScheduleEditor(el){
     +'<input id="schThumb" type="number" min="0" step="0.1" inputmode="decimal" placeholder="Ex.: 2" value="'
     +(sch.thumbOffsetSeconds!=null?esc(sch.thumbOffsetSeconds):'')+'">'
     +'</div>'
+    +'<div id="schCaptionBox"'+(sch.type==='story'?' style="display:none"':'')+'>'
     +'<label>Legenda</label><textarea id="schCaption" rows="5" maxlength="2200" data-rich placeholder="Escreva a legenda com hashtags… ou descreva o post e clique em Gerar legenda com IA" oninput="updateSchedulePreview()">'+esc(sch.caption||'')+'</textarea>'
     +'<p class="muted" style="margin:0 0 4px">No Instagram a legenda sai em texto puro: emojis e quebras de linha são mantidos, negrito/itálico não aparecem lá.</p>'
-    +'<label style="display:flex;gap:9px;align-items:center;margin:12px 0;cursor:pointer"><input type="checkbox" id="schCrossFb" style="width:auto;margin:0"'+(sch.crossPostFacebook!==false?' checked':'')+'> Publicar também na Página do Facebook vinculada</label>'
+    +'<label id="schCrossFbLabel" style="display:'+(sch.type==='story'?'none':'flex')+';gap:9px;align-items:center;margin:12px 0;cursor:pointer"><input type="checkbox" id="schCrossFb" style="width:auto;margin:0"'+(sch.crossPostFacebook!==false?' checked':'')+'> Publicar também na Página do Facebook vinculada</label>'
     +'<div style="margin:8px 0 4px"><button class="btn ghost small" id="aiCaptionBtn" onclick="generateAiCaption()">✦ Gerar legenda com IA</button>'
-    +'<span id="aiCaptionMsg" class="muted" style="margin-left:9px"></span></div>'
+    +'<span id="aiCaptionMsg" class="muted" style="margin-left:9px"></span></div></div>'
     +'<label>Data e hora da publicação</label>'
     +'<input type="datetime-local" id="schWhen" value="'+toLocalInput(sch.scheduledAt)+'" onchange="updateSchedulePreview()">'
     +'<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:6px">'
@@ -13086,31 +13438,39 @@ async function saveSchedule(){
     toast('O carrossel aceita no máximo 10 slides e você colocou '+slides.length+'. Tire os excedentes para salvar.');return;
   }
   var thumbRaw=document.getElementById('schThumb').value.trim();
+  var mediaUrlValue=type==='carrossel'?(slides[0]||''):document.getElementById('schMedia').value.trim();
+  if(type==='story'&&/\\.png(\\?|$)/i.test(mediaUrlValue)){
+    toast('A imagem do Story precisa ser JPEG: esse link é PNG. Envie o arquivo pelo botão de upload (a plataforma converte) ou cole um link .jpg.');return;
+  }
   var body={type:type,
-    mediaUrl:type==='carrossel'?(slides[0]||''):document.getElementById('schMedia').value.trim(),
+    mediaUrl:mediaUrlValue,
     mediaUrls:type==='carrossel'?slides:[],
+    mediaKind:type==='story'?(sch.mediaKind||scheduleMediaKind({mediaUrl:mediaUrlValue})):'',
+    mediaSizeBytes:type==='story'?(sch.mediaSizeBytes||null):null,
+    mediaDurationSeconds:type==='story'?(sch.mediaDurationSeconds||null):null,
     coverUrl:type==='reel'?document.getElementById('schCover').value.trim():'',
     thumbOffsetSeconds:type==='reel'&&thumbRaw!==''?thumbRaw:null,
-    caption:document.getElementById('schCaption').value,
+    caption:type==='story'?'':document.getElementById('schCaption').value,
     thumbUrl:sch.thumbUrl||'',
-    crossPostFacebook:document.getElementById('schCrossFb').checked,
-    instagramAccountId:document.getElementById('schIgAccount').value,facebookPageId:document.getElementById('schFbPage').value,
+    crossPostFacebook:type==='story'?false:document.getElementById('schCrossFb').checked,
+    instagramAccountId:document.getElementById('schIgAccount').value,
+    facebookPageId:type==='story'?'':document.getElementById('schFbPage').value,
     scheduledAt:when?new Date(when).toISOString():''};
   try{
     if(sch.id)await api(scoped('/api/schedules/'+sch.id),{method:'PUT',body:JSON.stringify(body)});
     else await api(scoped('/api/schedules'),{method:'POST',body:JSON.stringify(body)});
-    state.editingSchedule=null;toast('Pronto! Post programado para '+fmtDate(body.scheduledAt)+'.');render();
+    state.editingSchedule=null;toast('Pronto! '+(body.type==='story'?'Story programado':'Post programado')+' para '+fmtDate(body.scheduledAt)+'.');render();
   }catch(e){toast(e.message)}
 }
 async function publishScheduleNow(id){
-  if(!confirm('Publicar este post agora no seu Instagram?'))return;
+  if(!confirm('Publicar agora no seu Instagram?'))return;
   try{await api(scoped('/api/schedules/'+id+'/publish-now'),{method:'POST',body:'{}'});
-    toast('Post publicado no seu Instagram.');}
+    toast('Publicado no seu Instagram.');}
   catch(e){toast(e.message)}
   render();
 }
 async function cancelSchedule(id){
-  try{await api(scoped('/api/schedules/'+id+'/cancel'),{method:'POST',body:'{}'});toast('Agendamento cancelado. O post não vai sair.');}
+  try{await api(scoped('/api/schedules/'+id+'/cancel'),{method:'POST',body:'{}'});toast('Agendamento cancelado. Não vai sair.');}
   catch(e){toast(e.message)}
   render();
 }
@@ -14423,7 +14783,7 @@ async function openTemplates(){
         +'<div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap">'
         +'<strong>'+esc(t.name)+'</strong>'
         +'<span class="badge '+(approved?'on':'neutral')+'">● '+esc(t.status)+' · '+esc(t.category)+'</span></div>'
-        +'<div style="background:#e7f6ec;border-radius:12px;padding:12px 14px;margin:10px 0;line-height:1.55;color:#1c2733">'
+        +'<div style="background:rgba(204,255,0,.10);border:1px solid rgba(204,255,0,.38);border-radius:12px;padding:12px 14px;margin:10px 0;line-height:1.55;color:#EDEDF0">'
         +esc(body?body.text:'').replace(/\{\{1\}\}/g,'<strong>Maria</strong>')
         +(btns&&btns.buttons?btns.buttons.map(function(b){
             return '<div style="text-align:center;border-top:1px solid #cfe6d6;margin-top:10px;padding-top:8px;color:#0e7490;font-weight:800">'+esc(b.text)+'</div>';
@@ -14489,7 +14849,7 @@ async function loadTemplateLibrary(){
       return '<div class="card" style="box-shadow:none;margin-bottom:10px;padding:16px">'
       +'<div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap"><strong>'+esc(t.name)+'</strong>'
       +'<span class="badge neutral">'+esc(t.category)+' · '+esc(t.language)+'</span></div>'
-      +'<div style="background:#e7f6ec;border-radius:12px;padding:12px 14px;margin:10px 0;line-height:1.55;color:#1c2733;white-space:pre-wrap">'
+      +'<div style="background:rgba(204,255,0,.10);border:1px solid rgba(204,255,0,.38);border-radius:12px;padding:12px 14px;margin:10px 0;line-height:1.55;color:#EDEDF0;white-space:pre-wrap">'
       +(t.header?'<strong>'+esc(t.header)+'</strong><br>':'')+body
       +(t.footer?'<br><span style="color:#667">'+esc(t.footer)+'</span>':'')
       +((t.buttons||[]).map(function(b){return '<div style="text-align:center;border-top:1px solid #cfe6d6;margin-top:10px;padding-top:8px;color:#0e7490;font-weight:800">'+esc(b.text||b.type)+'</div>'}).join(''))
