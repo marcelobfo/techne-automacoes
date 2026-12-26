@@ -811,6 +811,7 @@ function currentUser(req) {
   if (user.role !== 'admin') {
     const ws = db.workspaces.find((w) => w.id === user.workspaceId);
     if (!ws || !ws.active) return null;
+    if (userPlanPaused(user)) return null;
   }
   ensureStateShape();
   let rec = null;
@@ -2093,7 +2094,7 @@ async function aiReply(workspace, userText, extraInstructions = '', conv = null)
     'Responda de forma curta, simpática e em português, ajudando a pessoa e ' +
     'convidando para continuar a conversa. Não invente preços nem prazos.';
   instructions += '\nESCOPO FIXO DO ATENDIMENTO: você atende clientes desta empresa somente sobre seus produtos, serviços, preços, horários, pedidos, agendamentos e suporte. Não atue como assistente pessoal ou de uso geral. Para assuntos fora desse escopo, responda brevemente que só pode ajudar com o atendimento da empresa e ofereça encaminhar para a equipe.';
-  const _depts=departmentsOf(workspace).filter(d=>d.active!==false);
+  const _depts=activeDepartments(workspace);
   instructions += '\nTRANSFERÊNCIA PARA HUMANO: se o cliente pedir uma pessoa, estiver insatisfeito, ou o assunto exigir decisão humana, responda avisando que vai transferir e termine a resposta com o marcador [TRANSFERIR' + (_depts.length ? ':nome do setor' : '') + '] (o marcador não é mostrado ao cliente).' + (_depts.length ? ' Setores disponíveis: ' + _depts.map(d=>d.name+(d.description?' ('+d.description+')':'')).join('; ') + '. Use exatamente o nome de um setor no marcador.' : '');
   const kbText = [ai.knowledge || '']
     .concat((Array.isArray(ai.knowledgeFiles) ? ai.knowledgeFiles : []).map((f) => f.text || ''))
@@ -4412,12 +4413,13 @@ function campaignDraftOf(c) {
 /* ===== Equipe, setores e atendimento humano exclusivo ===== */
 const ASSIGNMENT_TTL_MS=30*60*1000;
 function departmentsOf(ws){ if(!Array.isArray(ws.departments)) ws.departments=[]; return ws.departments; }
-function publicDepartment(d){return {id:d.id,name:d.name,description:d.description||'',active:d.active!==false,createdAt:d.createdAt||null};}
-function departmentById(ws,id){return departmentsOf(ws).find(d=>d.id===id&&d.active!==false)||null;}
+function publicDepartment(d,paused){return {id:d.id,name:d.name,description:d.description||'',active:d.active!==false,planPaused:Boolean(paused),createdAt:d.createdAt||null};}
+function activeDepartments(ws){const paused=new Set(teamUsageStatus(ws).pausedDepartmentIds);return departmentsOf(ws).filter(d=>d.active!==false&&!paused.has(d.id));}
+function departmentById(ws,id){return activeDepartments(ws).find(d=>d.id===id)||null;}
 function findDepartment(ws,name){const n=normalize(name||''); if(!n) return null;
- return departmentsOf(ws).find(d=>d.active!==false&&(normalize(d.name)===n||n.includes(normalize(d.name))||normalize(d.name).includes(n)))||null;}
+ return activeDepartments(ws).find(d=>normalize(d.name)===n||n.includes(normalize(d.name))||normalize(d.name).includes(n))||null;}
 function workspaceUsers(ws){return (db.users||[]).filter(u=>u.workspaceId===ws.id&&u.active!==false);}
-function departmentUsers(ws,deptId){return workspaceUsers(ws).filter(u=>u.departmentId===deptId&&clientRoleOf(u)!=='viewer');}
+function departmentUsers(ws,deptId){const paused=new Set(teamUsageStatus(ws).pausedUserIds);return workspaceUsers(ws).filter(u=>u.departmentId===deptId&&clientRoleOf(u)!=='viewer'&&!paused.has(u.id));}
 function expireAssignment(conv){
  const a=conv&&conv.assignment; if(!a||a.status!=='assigned'||!a.expiresAt) return false;
  if(new Date(a.expiresAt).getTime()>Date.now()) return false;
@@ -4470,7 +4472,7 @@ function acceptConversation(user,workspace,conv){
 }
 function detectHandoffRequest(workspace,text){
  const t=normalize(text||'');
- const dept=departmentsOf(workspace).filter(d=>d.active!==false).find(d=>t.includes(normalize(d.name)));
+ const dept=activeDepartments(workspace).find(d=>t.includes(normalize(d.name)));
  const asksHuman=/(falar|conversar|atendimento|transfer|passa|chama).{0,30}(humano|atendente|pessoa|setor|equipe|vendedor|suporte|financeiro|comercial)/.test(t)
    ||/(humano|atendente) por favor/.test(t);
  if(dept&&(asksHuman||t.includes('setor'))) return {department:dept,reason:'Cliente pediu o setor '+dept.name+'.'};
@@ -4734,8 +4736,8 @@ const DEFAULT_PLAN_CATALOG = [
   { id: 'essencial', name: 'Essencial', value: 149, featured: false,
     description: 'Automação completa para atender e vender, com a sua própria chave de IA.',
     aiIncluded: false, aiPosts: false, monthlyTokens: 0, monthlyImages: 0,
-    maxInstagramAccounts: 1, maxWhatsappAccounts: 1, maxFacebookPages: 1,
-    features: ['Instagram e WhatsApp oficiais (API da Meta)',
+    maxInstagramAccounts: 1, maxWhatsappAccounts: 1, maxFacebookPages: 1, maxUsers: 1, maxDepartments: 1,
+    features: ['1 usuário da equipe', 'Instagram e WhatsApp oficiais (API da Meta)',
       'Contatos ilimitados, sem custo por contato',
       'Fluxos automáticos com editor visual arrasta e solta',
       'Agendamento de posts, Reels e carrosséis',
@@ -4745,8 +4747,8 @@ const DEFAULT_PLAN_CATALOG = [
   { id: 'ia', name: 'IA', value: 249, featured: true,
     description: 'Tudo do Essencial com a IA já integrada, sem configurar chave.',
     aiIncluded: true, aiPosts: true, monthlyTokens: 1000000, monthlyImages: 30,
-    maxInstagramAccounts: 1, maxWhatsappAccounts: 1, maxFacebookPages: 1,
-    features: ['Tudo do plano Essencial',
+    maxInstagramAccounts: 1, maxWhatsappAccounts: 1, maxFacebookPages: 1, maxUsers: 3, maxDepartments: 3,
+    features: ['Tudo do plano Essencial', 'Até 3 usuários da equipe, com setores',
       'Contatos ilimitados, sem custo por contato',
       'Agente de IA integrada (sem configurar chave)',
       '1.000.000 de tokens de IA por mês inclusos',
@@ -4756,8 +4758,8 @@ const DEFAULT_PLAN_CATALOG = [
   { id: 'pro', name: 'Pro', value: 499, featured: false,
     description: 'Para quem vende muito: até 3 contas de cada canal, limites maiores de IA e suporte prioritário.',
     aiIncluded: true, aiPosts: true, monthlyTokens: 3000000, monthlyImages: 100,
-    maxInstagramAccounts: 3, maxWhatsappAccounts: 3, maxFacebookPages: 3,
-    features: ['Tudo do plano IA',
+    maxInstagramAccounts: 3, maxWhatsappAccounts: 3, maxFacebookPages: 3, maxUsers: 10, maxDepartments: 10,
+    features: ['Tudo do plano IA', 'Até 10 usuários da equipe, com setores',
       'Até 3 contas de Instagram, WhatsApp e Facebook no mesmo espaço',
       'Contatos ilimitados, sem custo por contato',
       '3.000.000 de tokens de IA por mês inclusos',
@@ -4767,11 +4769,15 @@ const DEFAULT_PLAN_CATALOG = [
 ];
 function sanitizePlan(p, i) {
   const base = DEFAULT_PLAN_CATALOG[i] || {};
+  const planId = slugify(String(p.id || base.id || ('plano-' + (i + 1)))).slice(0, 40);
+  const presetTeam = { essencial: 1, ia: 3, pro: 10 };
+  const clampTeam = (v, fallback) => Math.min(100, Math.max(1,
+    Math.floor(Number(v) || Number(fallback) || 1)));
   const features = Array.isArray(p.features)
     ? p.features.map((f) => String(f || '').trim().slice(0, 140)).filter(Boolean).slice(0, 12)
     : (base.features || []);
   return {
-    id: slugify(String(p.id || base.id || ('plano-' + (i + 1)))).slice(0, 40),
+    id: planId,
     name: String(p.name || base.name || '').trim().slice(0, 80),
     value: Math.max(1, Number(p.value) || Number(base.value) || 1),
     description: String(p.description != null ? p.description : (base.description || '')).trim().slice(0, 240),
@@ -4783,6 +4789,8 @@ function sanitizePlan(p, i) {
     maxInstagramAccounts: Math.min(10, Math.max(1, Math.floor(Number(p.maxInstagramAccounts) || Number(base.maxInstagramAccounts) || 1))),
     maxWhatsappAccounts: Math.min(10, Math.max(1, Math.floor(Number(p.maxWhatsappAccounts) || Number(base.maxWhatsappAccounts) || 1))),
     maxFacebookPages: Math.min(10, Math.max(1, Math.floor(Number(p.maxFacebookPages) || Number(base.maxFacebookPages) || 1))),
+    maxUsers: clampTeam(p.maxUsers, presetTeam[planId] || base.maxUsers),
+    maxDepartments: clampTeam(p.maxDepartments, presetTeam[planId] || base.maxDepartments),
     features,
   };
 }
@@ -4799,6 +4807,10 @@ function planCatalog() {
     pro: { aiIncluded: true, aiPosts: true, monthlyTokens: 3000000, monthlyImages: 100 } };
   for (const plan of catalog) {
     if (presetAi[plan.id]) Object.assign(plan, presetAi[plan.id]);
+    plan.features = plan.features.filter((f) => !/usu[aá]rios? da equipe/i.test(f));
+    plan.features.splice(Math.min(2, plan.features.length), 0,
+      plan.maxUsers === 1 ? '1 usuário da equipe'
+        : 'Até ' + plan.maxUsers + ' usuários da equipe, com setores');
     if (plan.id === 'pro') {
       if (Number(plan.value) === 399) plan.value = 499;
       const feat = 'Até 3 contas de Instagram, WhatsApp e Facebook no mesmo espaço';
@@ -4980,6 +4992,62 @@ function aiUsageStatus(workspace) {
     ownTokens: sum.ownTokens, ownImages: sum.ownImages,
     ownInputTokens: sum.ownInputTokens, ownOutputTokens: sum.ownOutputTokens, ownAiCalls: sum.ownAiCalls,
   };
+}
+/* Limite de equipe por plano: Essencial 1, IA 3, Pro 10 usuários e setores
+ * (pré-registrado, editável no Financeiro). Sem assinatura, assinatura
+ * legada e espaço da Techne: sem limite, para não travar operação atual.
+ * Downgrade não apaga ninguém: excedentes ficam pausados pelo plano
+ * (dono primeiro, depois os mais antigos seguem ativos) até upgrade ou
+ * desativação de alguém. */
+function orderedTeamUsers(workspace) {
+  return (db.users || []).filter((u) => u.workspaceId === workspace.id &&
+      u.role === 'client' && u.active !== false)
+    .sort((a, b) => (Number(clientRoleOf(b) === 'owner') - Number(clientRoleOf(a) === 'owner')) ||
+      String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+}
+function teamUsageStatus(workspace) {
+  const users = orderedTeamUsers(workspace);
+  const inactiveUsers = (db.users || []).filter((u) => u.workspaceId === workspace.id &&
+    u.role === 'client' && u.active === false).length;
+  const depts = departmentsOf(workspace).filter((d) => d.active !== false)
+    .sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+  const base = { usedUsers: users.length, inactiveUsers, usedDepartments: depts.length,
+    pausedUserIds: [], pausedDepartmentIds: [] };
+  if (!workspace || workspace.id === TECHNE_WORKSPACE_ID) {
+    return { ...base, unlimited: true, planId: null, planName: null,
+      maxUsers: null, maxDepartments: null, remainingUsers: null, remainingDepartments: null };
+  }
+  const sub = workspaceSubscription(workspace);
+  const plan = sub ? workspacePlan(workspace) : null;
+  if (!sub || !plan) {
+    return { ...base, unlimited: true, legacy: Boolean(sub && !plan),
+      planId: null, planName: null, maxUsers: null, maxDepartments: null,
+      remainingUsers: null, remainingDepartments: null };
+  }
+  return { ...base, unlimited: false, legacy: false, planId: plan.id, planName: plan.name,
+    maxUsers: plan.maxUsers, maxDepartments: plan.maxDepartments,
+    remainingUsers: Math.max(0, plan.maxUsers - users.length),
+    remainingDepartments: Math.max(0, plan.maxDepartments - depts.length),
+    overUsers: Math.max(0, users.length - plan.maxUsers),
+    overDepartments: Math.max(0, depts.length - plan.maxDepartments),
+    pausedUserIds: users.slice(plan.maxUsers).map((u) => u.id),
+    pausedDepartmentIds: depts.slice(plan.maxDepartments).map((d) => d.id) };
+}
+function userPlanPaused(user) {
+  if (!user || user.role === 'admin') return false;
+  const ws = (db.workspaces || []).find((w) => w.id === user.workspaceId);
+  return Boolean(ws && teamUsageStatus(ws).pausedUserIds.includes(user.id));
+}
+function teamLimitMessage(workspace, kind) {
+  const t = teamUsageStatus(workspace);
+  if (kind === 'department') {
+    return 'Seu plano ' + (t.planName || '') + ' permite até ' + t.maxDepartments +
+      ' setor(es) ativo(s) e você já usa ' + t.usedDepartments +
+      '. Desative um setor ou faça upgrade em Minha assinatura (IA: até 3 usuários/setores; Pro: até 10).';
+  }
+  return 'Seu plano ' + (t.planName || '') + ' permite até ' + t.maxUsers +
+    ' usuário(s) ativo(s) da equipe e você já usa ' + t.usedUsers +
+    '. Desative alguém em Equipe e setores ou faça upgrade em Minha assinatura (IA: até 3 usuários; Pro: até 10).';
 }
 function asaasBase() {
   // Override existe só para testes locais com mock.
@@ -6331,6 +6399,13 @@ async function handleApi(req, res, url) {
       saveDb();
       return sendJson(res, 401, genericError);
     }
+    if (userPlanPaused(user)) {
+      recordAccess(req, { email, userId: user.id, ok: false, reason: 'usuario_pausado_plano' });
+      audit(user, 'auth.login_plan_paused', `Login recusado para ${email}: usuário excedente pausado pelo plano.`);
+      saveDb();
+      return sendJson(res, 403, { ok: false,
+        error: 'Seu usuário está pausado porque a equipe passou do limite do plano atual. Peça ao dono da conta para fazer upgrade ou desativar outro usuário em Equipe e setores.' });
+    }
     if (user.totp && user.totp.enabled) {
       const code = String(body.totp || body.code || '').trim();
       if (!code) {
@@ -6991,9 +7066,14 @@ async function handleApi(req, res, url) {
   if (resource === 'team') {
     const isManager = user.role === 'admin' || clientRoleOf(user) === 'owner';
     if (req.method === 'GET' && !parts[2]) {
+      const teamUsage = teamUsageStatus(workspace);
+      const pausedUsers = new Set(teamUsage.pausedUserIds);
+      const pausedDepts = new Set(teamUsage.pausedDepartmentIds);
       return sendJson(res, 200, {
-        departments: departmentsOf(workspace).map(publicDepartment),
-        users: workspaceUsers(workspace).map(publicUser),
+        departments: departmentsOf(workspace).map((d) => publicDepartment(d, pausedDepts.has(d.id))),
+        users: (db.users || []).filter((u) => u.workspaceId === workspace.id)
+          .map((u) => ({ ...publicUser(u), planPaused: pausedUsers.has(u.id) })),
+        teamUsage,
         canManage: isManager,
         me: { id: user.id, departmentId: user.departmentId || '', clientRole: user.role==='admin'?'admin':clientRoleOf(user) },
       });
@@ -7005,6 +7085,9 @@ async function handleApi(req, res, url) {
       if (name.length < 2) return sendJson(res,400,{ok:false,error:'Informe o nome do setor.'});
       if (departmentsOf(workspace).some(d=>normalize(d.name)===normalize(name)))
         return sendJson(res,409,{ok:false,error:'Já existe um setor com esse nome.'});
+      const deptUsage = teamUsageStatus(workspace);
+      if (!deptUsage.unlimited && deptUsage.usedDepartments >= deptUsage.maxDepartments)
+        return sendJson(res,422,{ok:false,error:teamLimitMessage(workspace,'department'),teamUsage:deptUsage});
       const dept={id:uid('dept'),name,description:String(body.description||'').trim().slice(0,200),active:true,createdAt:now()};
       departmentsOf(workspace).push(dept);
       audit(user,'team.department_created','Setor "'+name+'" criado em "'+workspace.name+'".',workspace.id);
@@ -7016,6 +7099,11 @@ async function handleApi(req, res, url) {
       const body=await readBody(req);
       if(typeof body.name==='string'&&body.name.trim().length>=2) dept.name=body.name.trim().slice(0,60);
       if(typeof body.description==='string') dept.description=body.description.trim().slice(0,200);
+      if(body.active===true&&dept.active===false){
+        const du=teamUsageStatus(workspace);
+        if(!du.unlimited&&du.usedDepartments>=du.maxDepartments)
+          return sendJson(res,422,{ok:false,error:teamLimitMessage(workspace,'department'),teamUsage:du});
+      }
       if(typeof body.active==='boolean') dept.active=body.active;
       for(const u of db.users||[]) if(u.workspaceId===workspace.id&&u.departmentId===dept.id) u.departmentName=dept.active?dept.name:'';
       audit(user,'team.department_updated','Setor "'+dept.name+'" atualizado em "'+workspace.name+'".',workspace.id);
@@ -7025,7 +7113,10 @@ async function handleApi(req, res, url) {
       const body=await readBody(req); const valid=validateNewUser(body);
       if(valid.error) return sendJson(res,400,{ok:false,error:valid.error});
       const dept=body.departmentId?departmentById(workspace,body.departmentId):null;
-      if(body.departmentId&&!dept) return sendJson(res,400,{ok:false,error:'Setor não encontrado.'});
+      if(body.departmentId&&!dept) return sendJson(res,400,{ok:false,error:'Setor não encontrado ou pausado pelo plano.'});
+      const userUsage=teamUsageStatus(workspace);
+      if(!userUsage.unlimited&&userUsage.usedUsers>=userUsage.maxUsers)
+        return sendJson(res,422,{ok:false,error:teamLimitMessage(workspace,'user'),teamUsage:userUsage});
       const {salt,passwordHash}=hashPassword(valid.password);
       const nu={id:uid('user'),workspaceId:workspace.id,role:'client',
         clientRole:['owner','attendant','viewer'].includes(body.clientRole)?body.clientRole:'attendant',
@@ -7047,8 +7138,13 @@ async function handleApi(req, res, url) {
       }
       if(body.departmentId!==undefined){
         const dept=body.departmentId?departmentById(workspace,body.departmentId):null;
-        if(body.departmentId&&!dept) return sendJson(res,400,{ok:false,error:'Setor não encontrado.'});
+        if(body.departmentId&&!dept) return sendJson(res,400,{ok:false,error:'Setor não encontrado ou pausado pelo plano.'});
         target.departmentId=dept?dept.id:''; target.departmentName=dept?dept.name:'';
+      }
+      if(body.active===true&&target.active===false){
+        const ru=teamUsageStatus(workspace);
+        if(!ru.unlimited&&ru.usedUsers>=ru.maxUsers)
+          return sendJson(res,422,{ok:false,error:teamLimitMessage(workspace,'user'),teamUsage:ru});
       }
       if(typeof body.active==='boolean'&&target.id!==user.id){
         target.active=body.active;
@@ -7788,6 +7884,7 @@ async function handleApi(req, res, url) {
           planId: sub.planId || null,
           nextDueDate: sub.nextDueDate || '', lastPaymentStatus: sub.lastPaymentStatus || '' } : null,
         aiUsage: aiUsageStatus(workspace),
+        teamUsage: teamUsageStatus(workspace),
         billingBlock: workspaceBlockInfo(workspace),
         manualUnlockUntil: workspace.manualUnlockUntil || null,
         plans,
@@ -7827,7 +7924,11 @@ async function handleApi(req, res, url) {
       sub.updatedAt = now();
       audit(user, 'billing.plan_changed', `"${workspace.name}" mudou para o plano ${plan.name}.`, workspace.id);
       saveDb();
-      return sendJson(res, 200, { ok: true, message: `Plano alterado para ${plan.name}. O novo valor vale já na próxima fatura.` });
+      const tu = teamUsageStatus(workspace);
+      const excess = (tu.overUsers || 0) + (tu.overDepartments || 0);
+      return sendJson(res, 200, { ok: true, teamUsage: tu,
+        message: `Plano alterado para ${plan.name}. O novo valor vale já na próxima fatura.` +
+          (excess ? ` Atenção: a equipe passou do limite do novo plano (${tu.usedUsers}/${tu.maxUsers} usuários, ${tu.usedDepartments}/${tu.maxDepartments} setores); excedentes ficaram pausados pelo plano, sem apagar ninguém.` : '') });
     }
     return sendJson(res, 404, { ok: false, error: 'Rota não encontrada.' });
   }
@@ -8096,6 +8197,11 @@ async function handleApi(req, res, url) {
         req._parsedBodyRole = rawBody.clientRole;
         const valid = validateNewUser(rawBody);
         if (valid.error) return sendJson(res, 400, { ok: false, error: valid.error });
+        if (!ws.isAdminWorkspace) {
+          const au = teamUsageStatus(ws);
+          if (!au.unlimited && au.usedUsers >= au.maxUsers)
+            return sendJson(res, 422, { ok: false, error: teamLimitMessage(ws, 'user'), teamUsage: au });
+        }
         const { salt, passwordHash } = hashPassword(valid.password);
         const bodyRole = req._parsedBodyRole;
         const newUser = {
@@ -8121,6 +8227,14 @@ async function handleApi(req, res, url) {
         }
         target.clientRole = body.clientRole;
         audit(user, 'admin.user_role', `Papel de ${target.email} alterado para ${body.clientRole}.`, target.workspaceId);
+      }
+      if (body.active === true && target.active === false && target.role !== 'admin') {
+        const tws = db.workspaces.find((w) => w.id === target.workspaceId);
+        if (tws) {
+          const tu = teamUsageStatus(tws);
+          if (!tu.unlimited && tu.usedUsers >= tu.maxUsers)
+            return sendJson(res, 422, { ok: false, error: teamLimitMessage(tws, 'user'), teamUsage: tu });
+        }
       }
       if (typeof body.active === 'boolean' && target.id !== user.id) {
         target.active = body.active;
@@ -8669,7 +8783,7 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { accounts, selectedAccount: account,
       totalUnread: all.reduce((sum, c) => sum + (c.unread || 0), 0),
       conversations: list.map((c) => publicConversation(c, false, workspace)),
-      departments: departmentsOf(workspace).filter(d=>d.active!==false).map(publicDepartment),
+      departments: activeDepartments(workspace).map((d) => publicDepartment(d)),
       team: workspaceUsers(workspace).map(publicUser),
       queueCount: all.filter(c=>{expireAssignment(c);return c.assignment&&c.assignment.status==='queued'}).length });
   }
@@ -9438,7 +9552,9 @@ function handleSeoRoute(req, res, url) {
       'ilimitados e sem custo por contato em todos eles:',
       ...planCatalog().map((pl) => '- ' + pl.name + ': R$ ' + pl.value + '/mês — ' + pl.description +
         (pl.aiIncluded ? ' IA integrada com até ' + pl.monthlyTokens.toLocaleString('pt-BR') +
-          ' tokens e ' + pl.monthlyImages + ' imagens de IA por mês.' : ' IA com a chave do próprio cliente.')),
+          ' tokens e ' + pl.monthlyImages + ' imagens de IA por mês.' : ' IA com a chave do próprio cliente.') +
+        ' Equipe: ' + (pl.maxUsers === 1 ? '1 usuário' : 'até ' + pl.maxUsers + ' usuários') +
+        ' e até ' + pl.maxDepartments + ' setor(es).'),
       'Pagamento por cartão de crédito (renova sozinho), Pix ou boleto.',
       'Cadastro: ' + SITE_URL + '/cadastro',
       '',
@@ -10962,6 +11078,7 @@ const PAGE = `<!doctype html>
           <div class="plan-price"><span class="cur">R$</span><span class="val" data-plan-price>149</span><span class="per">/mês</span></div>
           <p class="plan-note">por empresa · sem fidelidade · cancele quando quiser</p>
           <ul class="plan-list">
+            <li><strong data-plan-users>1 usuário da equipe</strong></li>
             <li>Instagram e WhatsApp oficiais (API da Meta)</li>
             <li><strong>Contatos ilimitados, sem custo por contato</strong></li>
             <li>Fluxos automáticos com editor visual arrasta e solta</li>
@@ -10983,6 +11100,7 @@ const PAGE = `<!doctype html>
           <p class="plan-note">por empresa · sem fidelidade · cancele quando quiser</p>
           <ul class="plan-list">
             <li>Tudo do plano Essencial</li>
+            <li><strong data-plan-users>Até 3 usuários da equipe, com setores</strong></li>
             <li><strong>Contatos ilimitados, sem custo por contato</strong></li>
             <li>Agente de IA integrada, sem configurar chave</li>
             <li>1.000.000 de tokens de IA por mês inclusos</li>
@@ -11001,6 +11119,7 @@ const PAGE = `<!doctype html>
           <p class="plan-note">por empresa · sem fidelidade · cancele quando quiser</p>
           <ul class="plan-list">
             <li>Tudo do plano IA</li>
+            <li><strong data-plan-users>Até 10 usuários da equipe, com setores</strong></li>
             <li><strong>Contatos ilimitados, sem custo por contato</strong></li>
             <li>3.000.000 de tokens de IA por mês inclusos</li>
             <li>100 imagens de criativos com IA por mês</li>
@@ -11024,7 +11143,7 @@ const PAGE = `<!doctype html>
         <details><summary>Funciona para o meu tipo de negócio?</summary>
           <p>Loja, clínica, prestador de serviço, infoproduto, restaurante: se o seu cliente chama no direct ou comenta nos posts, a automação trabalha por você.</p></details>
         <details><summary>Quanto custa?</summary>
-          <p>São três planos por empresa, sem fidelidade: <strong>Essencial R$ 149/mês</strong> (automação completa, IA com a sua chave), <strong>IA R$ 249/mês</strong> (IA integrada com 1.000.000 de tokens e 30 imagens por mês) e <strong>Pro R$ 499/mês</strong> (até 3 contas de Instagram, WhatsApp e Facebook, limites maiores e suporte prioritário). Todos com contatos ilimitados, sem custo por contato. Pagamento por cartão de crédito, Pix ou boleto.</p></details>
+          <p>São três planos por empresa, sem fidelidade: <strong>Essencial R$ 149/mês</strong> (automação completa, IA com a sua chave, 1 usuário), <strong>IA R$ 249/mês</strong> (IA integrada com 1.000.000 de tokens e 30 imagens por mês, até 3 usuários com setores) e <strong>Pro R$ 499/mês</strong> (até 3 contas de Instagram, WhatsApp e Facebook, até 10 usuários com setores, limites maiores e suporte prioritário). Todos com contatos ilimitados, sem custo por contato. Pagamento por cartão de crédito, Pix ou boleto.</p></details>
         <details><summary>Posso cancelar quando quiser?</summary>
           <p>Pode. A assinatura é mensal, sem fidelidade, e o cancelamento é feito por você mesmo dentro da plataforma.</p></details>
         <details><summary>E se eu atendo vários clientes?</summary>
@@ -11180,7 +11299,7 @@ var HELP_TEXTS={
 'activecampaign':{t:'ActiveCampaign',h:'<p>Lead novo vira contato com tag, pronto para as automações.</p><p>Onde pegar: ActiveCampaign → Settings → Developer. Lá estão a URL da conta e a chave de API. Cole aqui, confira a tag aplicada e envie um lead de teste.</p>'},
 'leadlovers':{t:'Leadlovers',h:'<p>Lead novo entra direto na máquina/funil que você escolher.</p><p>Onde pegar: Leadlovers → perfil → Preferências → Token Web API. O código da máquina aparece na URL da máquina; o da sequência é opcional. Cole aqui e envie um lead de teste.</p>'},
 'financeiro-asaas':{t:'Configuração do Asaas (assinaturas)',h:'<p>É esta chave que cobra a mensalidade dos clientes da plataforma. Pagamento confirmado ativa a conta do cliente automaticamente.</p><ol><li>No Asaas, em <strong>Integrações → API</strong>, copie a chave e cole aqui.</li><li>Crie um token de webhook aqui.</li><li>No Asaas, em <strong>Integrações → Webhooks</strong>, cadastre esta URL com o mesmo token, envio sequencial ligado:</li></ol><p><code>{url}</code></p><p>Eventos para marcar:</p><ul><li>CHECKOUT_PAID, CHECKOUT_CANCELED, CHECKOUT_EXPIRED</li><li>SUBSCRIPTION_CREATED, SUBSCRIPTION_DELETED, SUBSCRIPTION_INACTIVATED</li><li>PAYMENT_CREATED, PAYMENT_CONFIRMED, PAYMENT_RECEIVED</li><li>PAYMENT_OVERDUE, PAYMENT_REFUNDED, PAYMENT_CHARGEBACK_REQUESTED</li></ul><p>Página pública de cadastro: <code>/cadastro</code>. Use sandbox para testar e produção para dinheiro real. Se a chave já estiver no card Asaas de Integrações, selecione aquele espaço no topo e reaproveite sem colar de novo.</p>'},
-'planos-extras':{t:'Planos da plataforma',h:'<p>Os três planos vendidos no cadastro e na home: <strong>Essencial</strong> (IA só com a chave do cliente), <strong>IA</strong> (destaque, IA integrada com limite mensal de tokens e imagens) e <strong>Pro</strong> (limites maiores).</p><p>Contatos ilimitados, sem custo por contato, em todos.</p><p>Editar nome, preço ou limites vale para novos cadastros e trocas de plano; assinaturas existentes não mudam sozinhas.</p><p>Ao atingir o limite, a IA integrada pausa até o mês seguinte e o cliente é avisado para fazer upgrade ou usar a própria chave, que nunca é bloqueada.</p>'},
+'planos-extras':{t:'Planos da plataforma',h:'<p>Os três planos vendidos no cadastro e na home: <strong>Essencial</strong> (IA só com a chave do cliente), <strong>IA</strong> (destaque, IA integrada com limite mensal de tokens e imagens) e <strong>Pro</strong> (limites maiores).</p><p>Contatos ilimitados, sem custo por contato, em todos. Equipe: Essencial 1 usuário/setor, IA até 3 e Pro até 10 usuários/setores (editável nos campos do plano). Downgrade não apaga ninguém: excedentes ficam pausados até upgrade ou desativação.</p><p>Editar nome, preço ou limites vale para novos cadastros e trocas de plano; assinaturas existentes não mudam sozinhas.</p><p>Ao atingir o limite, a IA integrada pausa até o mês seguinte e o cliente é avisado para fazer upgrade ou usar a própria chave, que nunca é bloqueada.</p>'},
 'criativos-ia':{t:'Criativos com IA (token do admin)',h:'<p>Token usado para gerar os posts com IA dos clientes.</p><p>Sem token aqui, a plataforma usa o token já cadastrado no agente de IA. Gemini e OpenAI geram imagem; Claude só legenda.</p><p>No modelo, o automático escolhe o melhor disponível na sua chave.</p>'},
 'google-login':{t:'Login social (Google)',h:'<p>Permite entrar com a conta Google, sem senha da plataforma.</p><ol><li>No Google Cloud Console, crie um cliente OAuth do tipo aplicativo da Web.</li><li>Cadastre este redirecionamento autorizado:</li></ol><p><code>{url}</code></p><p>Cole aqui o Client ID e o Client Secret. Quem entra com Google e ainda não é cliente cai direto no cadastro/checkout.</p>'},
 'assinaturas':{t:'Assinaturas',h:'<p>Status de cada cliente: <strong>Aprovado/Ativo</strong>, <strong>Aguardando pagamento</strong>, <strong>Em atraso</strong> ou <strong>Desativado</strong>.</p><p>A sincronização com o Asaas é automática: pagamento confirmado ativa a conta sozinho. Se algo ficar pendente, clique em <strong>Verificar pagamento agora</strong> na linha do cliente.</p><p><strong>Liberar 7 dias</strong> destrava temporariamente; <strong>Bloquear</strong> pausa as automações na hora.</p>'},
@@ -11681,6 +11800,8 @@ document.addEventListener('keydown',function(e){if(e.key==='Escape')closeLogin()
       if(price)price.textContent=Number(pl.value).toLocaleString('pt-BR');
       var title=card.querySelector('h2');if(title)title.textContent=pl.name;
       var sub=card.querySelector('.plan-sub');if(sub&&pl.description)sub.textContent=pl.description;
+      var users=card.querySelector('[data-plan-users]');
+      if(users&&pl.maxUsers)users.textContent=pl.maxUsers===1?'1 usuário da equipe':'Até '+pl.maxUsers+' usuários da equipe, com setores';
     });
   }).catch(function(){});})();
 function applyTheme(){
@@ -12542,8 +12663,15 @@ function startInboxPolling(){
 async function viewTeam(el){
  var d=await api(scoped('/api/team')); state.teamUsers=d.users||[]; state.departments=d.departments||[];
  var roleLabel={owner:'Dono',attendant:'Atendente',viewer:'Somente leitura',admin:'Super admin'};
+ var tu=d.teamUsage||{};
+ var usageHtml=tu.unlimited
+  ?'<div class="banner">Equipe sem limite de plano nesta conta: <strong>'+tu.usedUsers+' usuário(s) ativo(s)</strong> e <strong>'+tu.usedDepartments+' setor(es) ativo(s)</strong>.</div>'
+  :'<div class="banner'+((tu.overUsers||tu.overDepartments)?' err':'')+'">Plano <strong>'+esc(tu.planName||'')+'</strong>: <strong>'+tu.usedUsers+' de '+tu.maxUsers+' usuário(s)</strong> e <strong>'+tu.usedDepartments+' de '+tu.maxDepartments+' setor(es)</strong> em uso.'
+   +((tu.overUsers||tu.overDepartments)?' Você está acima do limite: excedentes estão <strong>pausados pelo plano</strong> (não foram apagados). Faça upgrade em Minha assinatura ou desative quem não usa mais.':' Restam '+tu.remainingUsers+' usuário(s) e '+tu.remainingDepartments+' setor(es).')
+   +'</div>';
  el.innerHTML='<h1>Equipe e <span class="grad">setores</span></h1>'
   +'<p class="subtitle">Cadastre quem atende, o perfil de cada pessoa e o setor dela. Quando o agente transferir uma conversa, ela entra na fila do setor e quem aceitar atende com exclusividade.</p>'
+  +usageHtml
   +(d.canManage?'<div class="card" style="margin-bottom:16px"><h2>Novo setor</h2><div class="row">'
     +'<div><label>Nome do setor</label><input id="deptName" placeholder="ex.: Comercial, Financeiro, Suporte"></div>'
     +'<div><label>Quando o agente deve transferir para cá?</label><input id="deptDesc" placeholder="ex.: preços, propostas e fechamento"></div></div>'
@@ -12552,6 +12680,8 @@ async function viewTeam(el){
   +(d.departments.length?d.departments.map(function(dep){
      var members=d.users.filter(function(u){return u.departmentId===dep.id&&u.active!==false});
      return '<p style="margin:8px 0"><span class="badge neutral">'+esc(dep.name)+'</span> '
+      +(dep.planPaused?'<span class="badge off">pausado pelo plano</span> ':'')
+      +(dep.active===false?'<span class="badge off">desativado</span> ':'')
       +'<span class="muted">'+esc(dep.description||'')+' · '+members.length+' pessoa(s)'
       +(members.length?': '+members.map(function(u){return esc(u.name)}).join(', '):' — fila deste setor fica visível para toda a equipe')+'</span></p>'}).join('')
     :'<p class="muted">Nenhum setor ainda. Sem setores, a transferência do agente cai na fila geral.</p>')
@@ -12561,9 +12691,11 @@ async function viewTeam(el){
     +'<div class="row"><div><label>Senha temporária</label><input id="teamPassword" type="text" placeholder="Mínimo 10 caracteres, com letra e número"></div>'
     +'<div><label>Perfil</label><select id="teamRole"><option value="attendant">Atendente (inbox e leads)</option><option value="owner">Dono</option><option value="viewer">Somente leitura</option></select></div>'
     +'<div><label>Setor</label><select id="teamDept"><option value="">Sem setor (fila geral)</option>'
-    +d.departments.filter(function(x){return x.active!==false}).map(function(x){return '<option value="'+x.id+'">'+esc(x.name)+'</option>'}).join('')
+    +d.departments.filter(function(x){return x.active!==false&&!x.planPaused}).map(function(x){return '<option value="'+x.id+'">'+esc(x.name)+'</option>'}).join('')
     +'</select></div></div><p class="muted">A pessoa troca a senha no primeiro acesso. Passe a temporária por um canal seguro.</p>'
-    +'<button class="btn" onclick="addTeamUser()">+ Adicionar à equipe</button></div>':'')
+    +((!tu.unlimited&&tu.usedUsers>=tu.maxUsers)
+      ?'<p class="muted">Limite de usuários do plano atingido. Desative alguém abaixo ou faça upgrade em Minha assinatura.</p>'
+      :'<button class="btn" onclick="addTeamUser()">+ Adicionar à equipe</button>')+'</div>':'')
   +'<div class="card"><h2>Pessoas</h2><div style="overflow-x:auto"><table><tr><th>Nome</th><th>Perfil</th><th>Setor</th><th>Status</th></tr>'
   +d.users.map(function(u){
     return '<tr><td><strong>'+esc(u.name)+'</strong><br><span class="muted">'+esc(u.email)+'</span></td>'
@@ -12571,9 +12703,9 @@ async function viewTeam(el){
        ?'<select data-uid="'+u.id+'" onchange="setTeamUser(this,\\'clientRole\\')" style="width:auto">'+['owner','attendant','viewer'].map(function(r){return '<option value="'+r+'"'+(u.clientRole===r?' selected':'')+'>'+roleLabel[r]+'</option>'}).join('')+'</select>'
        :'<span class="badge neutral">'+esc(roleLabel[u.clientRole]||u.clientRole)+'</span>')+'</td>'
      +'<td>'+(d.canManage
-       ?'<select data-uid="'+u.id+'" onchange="setTeamUser(this,\\'departmentId\\')" style="width:auto"><option value="">Sem setor</option>'+d.departments.filter(function(x){return x.active!==false}).map(function(x){return '<option value="'+x.id+'"'+(u.departmentId===x.id?' selected':'')+'>'+esc(x.name)+'</option>'}).join('')+'</select>'
+       ?'<select data-uid="'+u.id+'" onchange="setTeamUser(this,\\'departmentId\\')" style="width:auto"><option value="">Sem setor</option>'+d.departments.filter(function(x){return x.active!==false&&!x.planPaused}).map(function(x){return '<option value="'+x.id+'"'+(u.departmentId===x.id?' selected':'')+'>'+esc(x.name)+'</option>'}).join('')+'</select>'
        :esc(u.departmentName||'—'))+'</td>'
-     +'<td>'+(u.active===false?'<span class="badge off">desativado</span>':'<span class="badge on">ativo</span>')
+     +'<td>'+(u.active===false?'<span class="badge off">desativado</span>':(u.planPaused?'<span class="badge off">pausado pelo plano</span>':'<span class="badge on">ativo</span>'))
      +(d.canManage&&u.id!==state.me.user.id?' <button class="btn ghost small" data-uid="'+u.id+'" data-active="'+(u.active===false?'1':'0')+'" onclick="toggleTeamUser(this)">'+(u.active===false?'Reativar':'Desativar')+'</button>':'')
      +'</td></tr>'}).join('')
   +'</table></div></div>';
@@ -14418,7 +14550,7 @@ async function viewBilling(el){
         +'<button class="btn ghost" onclick="copyBillingAsaas()">Usar a mesma chave do card Asaas</button></div>'
       : '<p class="muted" style="line-height:1.6">Dica: se você já preencheu o card Asaas em Integrações, selecione aquele espaço no topo e esta tela oferece reaproveitar a mesma chave aqui.</p>')
     +'<h3 style="margin:20px 0 6px">Planos da plataforma '+infoBtn('planos-extras')+'</h3>'
-    +'<p class="muted" style="line-height:1.6">Essencial, IA (destaque) e Pro — contatos ilimitados, sem custo por contato, em todos. Limites valem só para a IA integrada; a chave própria do cliente nunca é bloqueada.</p>'
+    +'<p class="muted" style="line-height:1.6">Essencial, IA (destaque) e Pro — contatos ilimitados, sem custo por contato, em todos. Limites de IA valem só para a IA integrada; a chave própria do cliente nunca é bloqueada. Equipe pré-registrada: Essencial 1, IA 3 e Pro 10 usuários/setores.</p>'
     +'<div id="planCatalog">'+(b.planCatalog||[]).map(function(p,i){
         return '<div class="card" style="box-shadow:none;margin-bottom:10px" data-catalog-plan="'+esc(p.id)+'">'
           +'<div class="row"><div><label>Nome</label><input data-cat-name="'+i+'" value="'+esc(p.name)+'"></div>'
@@ -14427,7 +14559,9 @@ async function viewBilling(el){
           +'<div><label>Imagens IA/mês</label><input data-cat-images="'+i+'" type="number" min="0" value="'+esc(p.monthlyImages||0)+'"></div></div>'
           +'<div class="row"><div><label>Contas Instagram</label><input data-cat-ig="'+i+'" type="number" min="1" max="10" value="'+esc(p.maxInstagramAccounts||1)+'"></div>'
           +'<div><label>Contas WhatsApp</label><input data-cat-wa="'+i+'" type="number" min="1" max="10" value="'+esc(p.maxWhatsappAccounts||1)+'"></div>'
-          +'<div><label>Páginas Facebook</label><input data-cat-fb="'+i+'" type="number" min="1" max="10" value="'+esc(p.maxFacebookPages||1)+'"></div></div>'
+          +'<div><label>Páginas Facebook</label><input data-cat-fb="'+i+'" type="number" min="1" max="10" value="'+esc(p.maxFacebookPages||1)+'"></div>'
+          +'<div><label>Usuários da equipe</label><input data-cat-users="'+i+'" type="number" min="1" max="100" value="'+esc(p.maxUsers||1)+'"></div>'
+          +'<div><label>Setores</label><input data-cat-depts="'+i+'" type="number" min="1" max="100" value="'+esc(p.maxDepartments||1)+'"></div></div>'
           +'<label>Descrição</label><input data-cat-desc="'+i+'" value="'+esc(p.description||'')+'">'
           +'<div style="display:flex;gap:16px;flex-wrap:wrap;margin-top:10px">'
           +'<label style="display:flex;gap:7px;align-items:center;cursor:pointer"><input type="checkbox" data-cat-included="'+i+'" style="width:auto;margin:0"'+(p.aiIncluded?' checked':'')+'> IA integrada</label>'
@@ -14531,6 +14665,7 @@ function collectPlanCatalog(){
       monthlyTokens:Number(q('[data-cat-tokens]').value)||0,
       monthlyImages:Number(q('[data-cat-images]').value)||0,
       maxInstagramAccounts:Number(q('[data-cat-ig]').value)||1,maxWhatsappAccounts:Number(q('[data-cat-wa]').value)||1,maxFacebookPages:Number(q('[data-cat-fb]').value)||1,
+      maxUsers:Number(q('[data-cat-users]').value)||1,maxDepartments:Number(q('[data-cat-depts]').value)||1,
       aiIncluded:q('[data-cat-included]').checked,aiPosts:q('[data-cat-posts]').checked,
       featured:q('[data-cat-featured]').checked});
   });
@@ -14706,6 +14841,15 @@ async function viewSubscription(el){
           :'<p class="muted" style="line-height:1.6">Seu plano usa a sua própria chave de IA (sem limite da plataforma). Nos planos IA e Pro a IA já vem integrada.</p>')
         +'</div>'
       :'')
+    +(d.teamUsage?'<div class="card" style="margin-bottom:16px"><h2>Equipe e setores do plano</h2>'
+      +(d.teamUsage.unlimited
+        ?'<p class="muted" style="line-height:1.6">Nesta conta a equipe não tem limite de plano: <strong>'+d.teamUsage.usedUsers+' usuário(s) ativo(s)</strong> e <strong>'+d.teamUsage.usedDepartments+' setor(es) ativo(s)</strong>.</p>'
+        :'<p><strong>'+d.teamUsage.usedUsers+' de '+d.teamUsage.maxUsers+' usuário(s)</strong> e <strong>'+d.teamUsage.usedDepartments+' de '+d.teamUsage.maxDepartments+' setor(es)</strong> em uso no plano '+esc(d.teamUsage.planName||'')+'.</p>'
+         +'<div style="height:10px;background:var(--line);border-radius:99px;overflow:hidden"><div style="height:100%;width:'+Math.min(100,Math.round(d.teamUsage.usedUsers/Math.max(1,d.teamUsage.maxUsers)*100))+'%;background:var(--accent)"></div></div>'
+         +((d.teamUsage.overUsers||d.teamUsage.overDepartments)
+           ?'<p class="muted" style="line-height:1.6">Acima do limite: excedentes estão pausados pelo plano, sem apagar ninguém. Faça upgrade ou desative usuários/setores em Equipe e setores.</p>'
+           :'<p class="muted" style="line-height:1.6">Restam '+d.teamUsage.remainingUsers+' usuário(s) e '+d.teamUsage.remainingDepartments+' setor(es). Essencial: 1 · IA: até 3 · Pro: até 10.</p>'))
+      +'</div>':'')
     +'<div class="card" style="margin-bottom:16px"><h2>Planos disponíveis</h2>'
     +'<p class="muted">Contatos ilimitados, sem custo por contato, em todos os planos.</p>'
     +'<div class="grid">'+d.plans.map(function(p){
@@ -16230,7 +16374,8 @@ select{width:100%;padding:12px;border:1px solid #cfd9e4;border-radius:10px;font-
     function showInfo(){
       var p=plans.filter(function(x){return x.id===sel.value})[0];
       document.getElementById('planInfo').textContent=p
-        ?(p.description+' Contatos ilimitados, sem custo por contato.'
+        ?(p.description+' Contatos ilimitados, sem custo por contato. Equipe: '
+          +(p.maxUsers===1?'1 usuário':'até '+p.maxUsers+' usuários com setores')+'.'
           +(p.aiIncluded?' IA integrada: '+Number(p.monthlyTokens).toLocaleString('pt-BR')+' tokens e '+p.monthlyImages+' imagens/mês.':''))
         :'';
     }
