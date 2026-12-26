@@ -257,7 +257,9 @@ function publicIntegrations(workspace) {
       accountKeys: Array.isArray(it.ai.accountKeys) ? it.ai.accountKeys : [],
       configured: Boolean(it.ai.enabled && resolveAi(workspace).apiKey) },
     messaging: { whatsappEnabled: it.messaging.whatsappEnabled !== false },
-    quickReplies: it.quickReplies || [], followUp: it.followUp, businessHours: it.businessHours,
+    quickReplies: it.quickReplies || [], followUp: it.followUp,
+    businessHours: sectorHoursConfigured(workspace) ? { ...it.businessHours, enabled:false } : it.businessHours,
+    sectorHoursActive: sectorHoursConfigured(workspace),
     asaas: { environment: it.asaas.environment || 'sandbox', hasApiKey: Boolean(it.asaas.apiKey),
       hasWebhookToken: Boolean(it.asaas.webhookToken), configured: Boolean(it.asaas.apiKey),
       webhookUrl: (process.env.APP_URL || 'https://automacoes.technedigital.com.br') + '/webhook/asaas-vendas?workspaceId=' + workspace.id },
@@ -1423,6 +1425,7 @@ function spParts(date = new Date()) {
     dateKey: get('year') + '-' + get('month') + '-' + get('day') };
 }
 function outsideBusinessHours(workspace) {
+  if (sectorHoursConfigured(workspace)) return false;
   const bh = getIntegrations(workspace).businessHours || {};
   if (!bh.enabled) return false;
   const nowSp = spParts();
@@ -1430,7 +1433,43 @@ function outsideBusinessHours(workspace) {
   if (!(bh.days || []).includes(nowSp.day)) return true;
   return nowSp.minutes < toMin(bh.start) || nowSp.minutes >= toMin(bh.end);
 }
+/* Horário por setor: o agente NUNCA para por causa dele. Setor fechado só
+ * agenda a fila humana para a abertura; informações/produtos seguem com IA. */
+function normalizeDepartmentHours(raw){
+  const h=(raw&&typeof raw==='object')?raw:{};
+  const time=(v,d)=>/^([01]\d|2[0-3]):[0-5]\d$/.test(String(v||''))?String(v):d;
+  let days=Array.isArray(h.days)?[...new Set(h.days.map(Number).filter(d=>d>=0&&d<=6))]:[1,2,3,4,5];
+  return {enabled:Boolean(h.enabled),start:time(h.start,'08:00'),end:time(h.end,'18:00'),days};
+}
+function sectorHoursConfigured(workspace){
+  return (workspace.departments||[]).some(d=>d.active!==false&&normalizeDepartmentHours(d.hours).enabled);
+}
+function departmentHoursStatus(dept,date=new Date()){
+  const hours=normalizeDepartmentHours(dept&&dept.hours);
+  if(!hours.enabled) return {configured:false,open:true,hours,nextOpenAt:null,nextOpenLabel:'sem horário definido (sempre disponível)'};
+  const toMin=v=>{const [h,m]=v.split(':').map(Number);return h*60+m;};
+  const start=toMin(hours.start),end=toMin(hours.end),nowSp=spParts(date);
+  const open=hours.days.includes(nowSp.day)&&nowSp.minutes>=start&&nowSp.minutes<end;
+  const names=['domingo','segunda-feira','terça-feira','quarta-feira','quinta-feira','sexta-feira','sábado'];
+  let nextOpenAt=null,nextOpenLabel='';
+  if(!open){
+    for(let add=0;add<8;add++){
+      const day=(nowSp.day+add)%7;
+      if(!hours.days.includes(day)) continue;
+      if(add===0&&nowSp.minutes>=start) continue;
+      const [y,mo,da]=nowSp.dateKey.split('-').map(Number);
+      const wall=new Date(Date.UTC(y,mo-1,da+add,Math.floor(start/60)+3,start%60));
+      nextOpenAt=wall.toISOString();
+      nextOpenLabel=(add===0?'hoje':add===1?'amanhã':names[day])+' às '+hours.start;
+      break;
+    }
+    if(!nextOpenLabel) nextOpenLabel='sem dia de abertura configurado';
+  }
+  return {configured:true,open,hours,nextOpenAt,nextOpenLabel,
+    label:open?('aberto agora (até '+hours.end+')'):('fechado agora · abre '+nextOpenLabel)};
+}
 function offHoursReply(workspace, conv) {
+  if (sectorHoursConfigured(workspace)) return null;
   if (!outsideBusinessHours(workspace)) return null;
   const today = spParts().dateKey;
   if (conv.offHoursSentOn === today) return null;
@@ -1884,8 +1923,11 @@ async function processAiActions(workspace,conv,replyText,userText){
   const m=/\[TRANSFERIR(?::\s*([^\]]+))?\]/i.exec(text);
   if(m){ text=text.replace(m[0],'').trim();
     const dept=m[1]?findDepartment(workspace,m[1].trim()):null;
-    queueConversation(workspace,conv,dept,'Agente transferiu para atendimento humano'+(dept?' do setor '+dept.name:'')+'.');
-    if(!text) text=dept?('Vou te passar para o setor '+dept.name+'. Um momento, por favor. 🙋'):'Vou te passar para uma pessoa da nossa equipe. Um momento, por favor. 🙋';
+    const assignment=queueConversation(workspace,conv,dept,'Agente transferiu para atendimento humano'+(dept?' do setor '+dept.name:'')+'.');
+    if(assignment.status==='scheduled'){
+      const notice='O setor '+dept.name+' está fechado agora e volta '+assignment.nextOpenLabel+'. Deixei seu atendimento na fila para a abertura, sem prometer retorno imediato. Enquanto isso, continuo por aqui e posso te ajudar com informações e produtos da empresa. 😊';
+      text=text?text+'\n\n'+notice:notice;
+    } else if(!text) text=dept?('Vou te passar para o setor '+dept.name+'. Um momento, por favor. 🙋'):'Vou te passar para uma pessoa da nossa equipe. Um momento, por favor. 🙋';
     saveDb(); return text;
   }
   const afterSale=await processAiSale(workspace,conv,text);
@@ -2095,7 +2137,7 @@ async function aiReply(workspace, userText, extraInstructions = '', conv = null)
     'convidando para continuar a conversa. Não invente preços nem prazos.';
   instructions += '\nESCOPO FIXO DO ATENDIMENTO: você atende clientes desta empresa somente sobre seus produtos, serviços, preços, horários, pedidos, agendamentos e suporte. Não atue como assistente pessoal ou de uso geral. Para assuntos fora desse escopo, responda brevemente que só pode ajudar com o atendimento da empresa e ofereça encaminhar para a equipe.';
   const _depts=activeDepartments(workspace);
-  instructions += '\nTRANSFERÊNCIA PARA HUMANO: se o cliente pedir uma pessoa, estiver insatisfeito, ou o assunto exigir decisão humana, responda avisando que vai transferir e termine a resposta com o marcador [TRANSFERIR' + (_depts.length ? ':nome do setor' : '') + '] (o marcador não é mostrado ao cliente).' + (_depts.length ? ' Setores disponíveis: ' + _depts.map(d=>d.name+(d.description?' ('+d.description+')':'')).join('; ') + '. Use exatamente o nome de um setor no marcador.' : '');
+  instructions += '\nTRANSFERÊNCIA PARA HUMANO: se o cliente pedir uma pessoa, estiver insatisfeito, ou o assunto exigir decisão humana, responda avisando que vai transferir e termine a resposta com o marcador [TRANSFERIR' + (_depts.length ? ':nome do setor' : '') + '] (o marcador não é mostrado ao cliente).' + (_depts.length ? ' Setores: ' + _depts.map(d=>{const st=departmentHoursStatus(d);return d.name+(d.description?' ('+d.description+')':'')+' — '+(st.configured?(st.open?'ABERTO agora':'FECHADO agora, abre '+st.nextOpenLabel):'sem horário definido');}).join('; ') + '. Use exatamente o nome de um setor no marcador. HORÁRIO POR SETOR: setor fechado NÃO para seu atendimento; continue ajudando com informações, produtos, preços e agendamento conforme a base. Só use o marcador quando precisar de humano daquele setor, avise quando ele volta e nunca prometa atendimento humano imediato fora do horário.' : '');
   const kbText = [ai.knowledge || '']
     .concat((Array.isArray(ai.knowledgeFiles) ? ai.knowledgeFiles : []).map((f) => f.text || ''))
     .join('\n\n');
@@ -2776,11 +2818,15 @@ async function handleUserMessage(workspace, { userId, username, channel, trigger
     return { conversation: conv, replies: [{ text: OPT_OUT_CONFIRMATION, buttons: [] }] };
   }
   expireAssignment(conv);
+  activateDueSectorQueues(workspace);
   if (!conv.humanTakeover && channel !== 'simulador') {
     const handoff = detectHandoffRequest(workspace, text);
-    if (handoff) {
-      queueConversation(workspace, conv, handoff.department, handoff.reason);
-      const msg = handoff.department
+    const alreadyScheduled=conv.assignment&&conv.assignment.status==='scheduled'&&handoff&&handoff.department&&conv.assignment.departmentId===handoff.department.id;
+    if (handoff && !alreadyScheduled) {
+      const assignment=queueConversation(workspace, conv, handoff.department, handoff.reason);
+      const msg = assignment.status==='scheduled'
+        ? 'Claro! O setor ' + handoff.department.name + ' está fechado agora e volta ' + assignment.nextOpenLabel + '. Deixei seu atendimento na fila para a abertura, sem prometer retorno imediato. Enquanto isso, continuo por aqui e posso te ajudar com informações e produtos da empresa. 😊'
+        : handoff.department
         ? 'Claro! Vou te passar para o setor ' + handoff.department.name + '. Um momento, por favor. 🙋'
         : 'Claro! Vou te passar para uma pessoa da nossa equipe. Um momento, por favor. 🙋';
       pushMessage(conv, 'bot', msg); saveDb();
@@ -4413,7 +4459,8 @@ function campaignDraftOf(c) {
 /* ===== Equipe, setores e atendimento humano exclusivo ===== */
 const ASSIGNMENT_TTL_MS=30*60*1000;
 function departmentsOf(ws){ if(!Array.isArray(ws.departments)) ws.departments=[]; return ws.departments; }
-function publicDepartment(d,paused){return {id:d.id,name:d.name,description:d.description||'',active:d.active!==false,planPaused:Boolean(paused),createdAt:d.createdAt||null};}
+function publicDepartment(d,paused){const st=departmentHoursStatus(d);return {id:d.id,name:d.name,description:d.description||'',active:d.active!==false,planPaused:Boolean(paused),createdAt:d.createdAt||null,
+ hours:st.hours,hoursStatus:{configured:st.configured,open:st.open,label:st.label||st.nextOpenLabel,nextOpenAt:st.nextOpenAt,nextOpenLabel:st.nextOpenLabel}};}
 function activeDepartments(ws){const paused=new Set(teamUsageStatus(ws).pausedDepartmentIds);return departmentsOf(ws).filter(d=>d.active!==false&&!paused.has(d.id));}
 function departmentById(ws,id){return activeDepartments(ws).find(d=>d.id===id)||null;}
 function findDepartment(ws,name){const n=normalize(name||''); if(!n) return null;
@@ -4431,21 +4478,55 @@ function expireAssignment(conv){
 function publicAssignment(conv){expireAssignment(conv); const a=conv.assignment||null; if(!a) return null;
  return {status:a.status||'none',departmentId:a.departmentId||'',departmentName:a.departmentName||'',
  assignedUserId:a.assignedUserId||'',assignedUserName:a.assignedUserName||'',assignedAt:a.assignedAt||null,
- expiresAt:a.expiresAt||null,queueSince:a.queueSince||null,reason:a.reason||''};}
+ expiresAt:a.expiresAt||null,queueSince:a.queueSince||null,reason:a.reason||'',
+ scheduledFor:a.scheduledFor||null,nextOpenLabel:a.nextOpenLabel||'',sectorOpen:a.status!=='scheduled'};}
 function queueConversation(workspace,conv,dept,reason){
  expireAssignment(conv);
  const prev=conv.assignment||{};
- conv.assignment={status:'queued',departmentId:dept?dept.id:(prev.departmentId||''),
+ const st=dept?departmentHoursStatus(dept):{configured:false,open:true};
+ const scheduled=Boolean(dept&&st.configured&&!st.open);
+ conv.assignment={status:scheduled?'scheduled':'queued',departmentId:dept?dept.id:(prev.departmentId||''),
   departmentName:dept?dept.name:(prev.departmentName||''),assignedUserId:'',assignedUserName:'',
-  queueSince:prev.status==='queued'&&prev.queueSince?prev.queueSince:now(),reason:String(reason||'Transferido para atendimento humano.').slice(0,220),
-  history:[...(prev.history||[]),{at:now(),action:'queued',department:dept?dept.name:''}].slice(-20)};
- conv.humanTakeover=true; conv.updatedAt=now();
- const targets=dept?departmentUsers(workspace,dept.id):[];
- recordEvent(workspace.id,'handoff','🙋 Conversa aguardando atendimento',
-  (conv.username?'@'+conv.username+' · ':'')+(dept?'Setor '+dept.name+(targets.length?' ('+targets.length+' pessoa(s) no setor)':' (sem ninguém no setor — fila geral)'):'Fila geral')+' · aceite para atender',
-  conv.channel,{conversationId:conv.id,section:'inbox',departmentId:dept?dept.id:'',targetUserIds:targets.map(u=>u.id)});
+  queueSince:prev.status==='queued'&&prev.queueSince?prev.queueSince:now(),
+  scheduledFor:scheduled?st.nextOpenAt:null,nextOpenLabel:scheduled?st.nextOpenLabel:'',
+  reason:String(reason||'Transferido para atendimento humano.').slice(0,220),
+  history:[...(prev.history||[]),{at:now(),action:scheduled?'scheduled':'queued',department:dept?dept.name:''}].slice(-20)};
+ /* Setor fechado: agente continua atendendo até a abertura. */
+ conv.humanTakeover=!scheduled; conv.updatedAt=now();
+ if(!scheduled){
+  const targets=dept?departmentUsers(workspace,dept.id):[];
+  recordEvent(workspace.id,'handoff','🙋 Conversa aguardando atendimento',
+   (conv.username?'@'+conv.username+' · ':'')+(dept?'Setor '+dept.name+(targets.length?' ('+targets.length+' pessoa(s) no setor)':' (sem ninguém no setor — fila geral)'):'Fila geral')+' · aceite para atender',
+   conv.channel,{conversationId:conv.id,section:'inbox',departmentId:dept?dept.id:'',targetUserIds:targets.map(u=>u.id)});
+ }
  return conv.assignment;
 }
+function activateDueSectorQueues(workspace){
+ let changed=false;
+ for(const conv of db.conversations.filter(c=>c.workspaceId===workspace.id)){
+  const a=conv.assignment||{};
+  if(a.status!=='scheduled') continue;
+  const dept=departmentById(workspace,a.departmentId);
+  if(!dept) continue;
+  const st=departmentHoursStatus(dept);
+  if(st.configured&&!st.open){
+    if(a.scheduledFor!==st.nextOpenAt||a.nextOpenLabel!==st.nextOpenLabel){
+      a.scheduledFor=st.nextOpenAt;a.nextOpenLabel=st.nextOpenLabel;changed=true;
+    }
+    continue;
+  }
+  conv.assignment={...a,status:'queued',scheduledFor:null,nextOpenLabel:'',queueSince:a.queueSince||now(),
+   history:[...(a.history||[]),{at:now(),action:'sector_opened',department:dept.name}].slice(-20)};
+  conv.humanTakeover=true;conv.updatedAt=now();changed=true;
+  const targets=departmentUsers(workspace,dept.id);
+  recordEvent(workspace.id,'handoff','🙋 Setor '+dept.name+' abriu — conversa na fila',
+   (conv.username?'@'+conv.username+' · ':'')+'Setor '+dept.name+(targets.length?' ('+targets.length+' pessoa(s) no setor)':' (sem ninguém no setor — fila geral)')+' · aceite para atender',
+   conv.channel,{conversationId:conv.id,section:'inbox',departmentId:dept.id,targetUserIds:targets.map(u=>u.id)});
+ }
+ if(changed) saveDb();
+ return changed;
+}
+function runSectorQueueScheduler(){ for(const ws of db.workspaces) activateDueSectorQueues(ws); }
 function canAccept(user,workspace,conv){
  expireAssignment(conv); const a=conv.assignment||{};
  if(user.role==='admin'||clientRoleOf(user)==='owner') return {ok:true};
@@ -4459,7 +4540,7 @@ function acceptConversation(user,workspace,conv){
  if(a.status==='assigned'&&a.assignedUserId&&a.assignedUserId!==user.id)
    return {ok:false,status:409,error:'Esta conversa já está com '+(a.assignedUserName||'outra pessoa')+'. Você pode acompanhar, mas só quem assumiu responde.'};
  const perm=canAccept(user,workspace,conv); if(!perm.ok) return {ok:false,status:403,error:perm.error};
- conv.assignment={status:'assigned',departmentId:a.departmentId||user.departmentId||'',
+ conv.assignment={status:'assigned',scheduledFor:null,nextOpenLabel:'',departmentId:a.departmentId||user.departmentId||'',
   departmentName:a.departmentName||(departmentById(workspace,user.departmentId)||{}).name||'',
   assignedUserId:user.id,assignedUserName:user.name,assignedAt:a.assignedUserId===user.id?a.assignedAt||now():now(),
   expiresAt:new Date(Date.now()+ASSIGNMENT_TTL_MS).toISOString(),queueSince:a.queueSince||null,reason:a.reason||'',
@@ -4482,6 +4563,7 @@ function detectHandoffRequest(workspace,text){
 
 function publicConversation(conv, full, workspace) {
   const ws = workspace || db.workspaces.find((w) => w.id === conv.workspaceId);
+  if(ws) activateDueSectorQueues(ws);
   const key = conversationAccountKey(conv, ws);
   const base = {
     id: conv.id, username: conv.username, channel: conv.channel,
@@ -7088,7 +7170,10 @@ async function handleApi(req, res, url) {
       const deptUsage = teamUsageStatus(workspace);
       if (!deptUsage.unlimited && deptUsage.usedDepartments >= deptUsage.maxDepartments)
         return sendJson(res,422,{ok:false,error:teamLimitMessage(workspace,'department'),teamUsage:deptUsage});
-      const dept={id:uid('dept'),name,description:String(body.description||'').trim().slice(0,200),active:true,createdAt:now()};
+      const hours=normalizeDepartmentHours(body.hours);
+      if(hours.enabled&&(!hours.days.length||hours.start>=hours.end)) return sendJson(res,400,{ok:false,error:'Horário do setor inválido: escolha ao menos um dia e fim depois do início.'});
+      const dept={id:uid('dept'),name,description:String(body.description||'').trim().slice(0,200),active:true,createdAt:now(),hours};
+      if(hours.enabled) getIntegrations(workspace).businessHours.enabled=false;
       departmentsOf(workspace).push(dept);
       audit(user,'team.department_created','Setor "'+name+'" criado em "'+workspace.name+'".',workspace.id);
       saveDb(); return sendJson(res,201,{ok:true,department:publicDepartment(dept)});
@@ -7099,6 +7184,12 @@ async function handleApi(req, res, url) {
       const body=await readBody(req);
       if(typeof body.name==='string'&&body.name.trim().length>=2) dept.name=body.name.trim().slice(0,60);
       if(typeof body.description==='string') dept.description=body.description.trim().slice(0,200);
+      if(body.hours&&typeof body.hours==='object'){
+        const hours=normalizeDepartmentHours(body.hours);
+        if(hours.enabled&&(!hours.days.length||hours.start>=hours.end)) return sendJson(res,400,{ok:false,error:'Horário do setor inválido: escolha ao menos um dia e fim depois do início.'});
+        dept.hours=hours;
+        if(hours.enabled) getIntegrations(workspace).businessHours.enabled=false;
+      }
       if(body.active===true&&dept.active===false){
         const du=teamUsageStatus(workspace);
         if(!du.unlimited&&du.usedDepartments>=du.maxDepartments)
@@ -9272,6 +9363,7 @@ async function handleApi(req, res, url) {
           end: /^\d{2}:\d{2}$/.test(bh.end || '') ? bh.end : '18:00',
           days: Array.isArray(bh.days) ? bh.days.map(Number).filter((d) => d >= 0 && d <= 6) : [1, 2, 3, 4, 5],
           message: String(bh.message || '').slice(0, 500) };
+        if(sectorHoursConfigured(workspace)) it.businessHours.enabled=false;
         changed.push('horário de atendimento');
       }
       if (!changed.length) return sendJson(res, 400, { ok: false, error: 'Nada para salvar.' });
@@ -11290,7 +11382,7 @@ var HELP_TEXTS={
 'whatsapp':{t:'WhatsApp (Meta Cloud API)',h:'<p><strong>Conectar WhatsApp</strong> abre a janela oficial da Meta: entre com o Facebook da empresa, escolha ou crie a conta WhatsApp Business e o número. A plataforma guarda a conexão com segurança, sem você copiar token. A configuração manual continua como alternativa.</p><p>Envie mensagem para os leads direto da tela de Leads, pelo número oficial da empresa. Texto livre só dentro da janela de 24h desde a última mensagem do cliente; fora dela, use um template aprovado.</p><p>Onde pegar os dados: no app da Meta, em WhatsApp → Configuração da API, ficam o <strong>Phone number ID</strong> e o <strong>ID da conta (WABA)</strong>. O token permanente é gerado em Configurações do negócio → Usuários do sistema, com as permissões de mensagens e gerenciamento do WhatsApp.</p><p>Você pode cadastrar vários números: com o canal WhatsApp ligado no agente de IA, ele responde em todos eles.</p>'},
 'agente-ia':{t:'Agente de IA',h:'<p>Quando nenhuma campanha casar com a mensagem, a IA responde com as instruções da empresa. Campanhas têm prioridade sobre a IA.</p><ol><li>Escolha o provedor e cole a chave dele (fica guardada sem exibição).</li><li>Marque os canais: Instagram, comentários, WhatsApp e Messenger.</li><li>Escreva as instruções e a meta da conversa.</li><li>Alimente a base de conhecimento: quanto mais completa, menos a IA inventa. Atualize quando preços ou regras mudarem.</li></ol><p>Arquivos da base: textos, tabelas de preço, cardápio e FAQ em .txt, .md, .csv ou .json, até 10. O agente busca o trecho certo para cada pergunta.</p><p>Webhooks já cadastrados no app da Meta: WhatsApp <code>/webhook/whatsapp</code> e Messenger <code>/webhook/messenger</code>, com o mesmo token de verificação do Instagram.</p>'},
 'asaas-vendas':{t:'Asaas — vendas pelo chat',h:'<p>Sua chave do Asaas para gerar Pix na conversa e receber direto na sua conta. Cada empresa usa a sua chave.</p><ol><li>No Asaas, em <strong>Integrações → API</strong>, copie a chave e cole aqui.</li><li>Escolha o ambiente: sandbox para testar, produção para valer.</li><li>Crie um token de webhook aqui e cadastre no Asaas, em <strong>Integrações → Webhooks</strong>, esta URL com o mesmo token e os eventos de pagamento:</li></ol><p><code>{url}</code></p><p>É esse webhook que avisa a plataforma quando o Pix é pago. Depois clique em <strong>Testar conexão</strong>.</p>'},
-'atendimento':{t:'Follow-up, horário e respostas rápidas',h:'<p><strong>Follow-up:</strong> quem parou de responder recebe uma mensagem de retomada depois das horas escolhidas, uma vez por rodada e dentro da janela de 24h.</p><p><strong>Horário de atendimento:</strong> fora do horário e dos dias marcados, o cliente recebe a mensagem configurada, uma vez por conversa ao dia.</p><p><strong>Respostas rápidas:</strong> textos prontos, um por linha, que aparecem na Caixa de entrada para responder com um clique.</p>'},
+'atendimento':{t:'Follow-up, horário e respostas rápidas',h:'<p><strong>Follow-up:</strong> quem parou de responder recebe uma mensagem de retomada depois das horas escolhidas, uma vez por rodada e dentro da janela de 24h.</p><p><strong>Horário geral:</strong> fora do horário, o cliente recebe a mensagem configurada. <strong>Horário por setor</strong> (em Equipe e setores) desliga automaticamente este horário geral: o agente continua atendendo com informações e produtos, e só a fila humana daquele setor aguarda a abertura.</p><p><strong>Respostas rápidas:</strong> textos prontos, um por linha, que aparecem na Caixa de entrada para responder com um clique.</p>'},
 'calendario':{t:'Calendário / agendamento',h:'<p>Cole o link do Google Agenda, Calendly ou similar. Campanhas com a opção ligada incluem “Agende aqui: link” na mensagem final, e o agente usa o link ao marcar horários.</p><p><strong>Endereço secreto iCal:</strong> no Google Agenda, vá em Configurações → sua agenda → Integrar agenda → Endereço secreto no formato iCal. Cole aqui para o agente consultar os horários ocupados. Não compartilhe esse link.</p><p><strong>Calendly:</strong> o token de acesso pessoal e a URI do tipo de evento permitem ao agente consultar os horários livres.</p>'},
 'sheets':{t:'Google Sheets',h:'<p>Cada lead novo cai direto na sua planilha, com nome, WhatsApp, e-mail, tags, campanha e origem.</p><ol><li>Na planilha, abra <strong>Extensões → Apps Script</strong>.</li><li>Publique como <strong>App da Web</strong>, com acesso para qualquer pessoa.</li><li>Cole aqui a URL gerada e clique em <strong>Enviar teste</strong>.</li></ol>'},
 'zapier':{t:'Zapier e Make',h:'<p>Conecte com milhares de ferramentas pelo gatilho de webhook. Cada lead novo dispara o seu fluxo.</p><ol><li>No Zapier, crie um Zap com <strong>Webhooks by Zapier → Catch Hook</strong> (ou, no Make, um cenário com <strong>Custom webhook</strong>).</li><li>Cole aqui a URL do gatilho.</li><li>Salve e envie um teste.</li></ol>'},
@@ -12592,7 +12684,7 @@ async function viewInbox(el){
         +d.conversations.map(function(c){
           return '<tr class="conv" onclick="openConversation(\\''+c.id+'\\')"><td><strong>'+(c.channel==='instagram'?'@':'')+esc(c.username||'desconhecido')+'</strong>'
             +(c.unread?' <span class="badge warn">'+c.unread+' nova(s)</span>':'')
-            +(c.assignment&&c.assignment.status==='queued'?' <span class="badge warn">🙋 fila'+(c.assignment.departmentName?' · '+esc(c.assignment.departmentName):'')+' — aceitar</span>':c.assignment&&c.assignment.status==='assigned'?' <span class="badge ok">com '+esc(c.assignment.assignedUserName||'atendente')+'</span>':c.humanTakeover?' <span class="badge warn">humano</span>':'')+(c.goalReached?' <span class="badge ok">meta ✓</span>':'')+'</td>'
+             +(c.assignment&&c.assignment.status==='scheduled'?' <span class="badge warn">🕐 '+(c.assignment.departmentName?esc(c.assignment.departmentName)+' fechado':'setor fechado')+' · abre '+esc(c.assignment.nextOpenLabel||'na abertura')+'</span>':c.assignment&&c.assignment.status==='queued'?' <span class="badge warn">🙋 fila'+(c.assignment.departmentName?' · '+esc(c.assignment.departmentName):'')+' — aceitar</span>':c.assignment&&c.assignment.status==='assigned'?' <span class="badge ok">com '+esc(c.assignment.assignedUserName||'atendente')+'</span>':c.humanTakeover?' <span class="badge warn">humano</span>':'')+(c.goalReached?' <span class="badge ok">meta ✓</span>':'')+'</td>'
             +'<td><span class="badge neutral">'+esc(c.accountLabel||channelLabel(c.channel))+'</span></td>'
             +'<td>'+esc(c.lastMessage?c.lastMessage.text:'')+'</td>'
             +'<td>'+(c.tags||[]).map(function(t){return '<span class="tag">'+esc(t)+'</span>'}).join('')+'</td>'
@@ -12645,6 +12737,7 @@ async function toggleTakeover(id,on){
 /* ===== Equipe, setores, fila e atendimento exclusivo (UI) ===== */
 function assignmentBadge(c){
  var a=c.assignment; if(!a) return c.humanTakeover?'<span class="badge warn">atendimento humano</span>':'';
+ if(a.status==='scheduled') return '<span class="badge warn">🕐 '+(a.departmentName?esc(a.departmentName)+' fechado':'Setor fechado')+' · fila abre '+(a.nextOpenLabel?esc(a.nextOpenLabel):'na abertura')+'</span>';
  if(a.status==='queued') return '<span class="badge warn">🙋 Na fila'+(a.departmentName?' · '+esc(a.departmentName):' geral')+'</span>';
  if(a.status==='assigned') return '<span class="badge ok">Atendendo: '+esc(a.assignedUserName||'')+(a.departmentName?' · '+esc(a.departmentName):'')+'</span>';
  return '';
@@ -12660,6 +12753,26 @@ function startInboxPolling(){
   }catch(e){}
  },6000);
 }
+function deptHoursFields(prefix,hours){
+ var h=hours||{enabled:false,start:'08:00',end:'18:00',days:[1,2,3,4,5]};
+ return '<div style="margin:10px 0"><label style="display:flex;gap:8px;align-items:center;cursor:pointer"><input type="checkbox" id="'+prefix+'HoursEnabled" style="width:auto;margin:0"'+(h.enabled?' checked':'')+'> Horário de funcionamento deste setor (America/Sao_Paulo)</label>'
+  +'<div class="row"><div><label>Abre</label><input id="'+prefix+'HoursStart" type="time" value="'+esc(h.start||'08:00')+'"></div>'
+  +'<div><label>Fecha</label><input id="'+prefix+'HoursEnd" type="time" value="'+esc(h.end||'18:00')+'"></div></div>'
+  +'<div style="display:flex;gap:10px;flex-wrap:wrap;margin:6px 0">'
+  +[['1','Seg'],['2','Ter'],['3','Qua'],['4','Qui'],['5','Sex'],['6','Sáb'],['0','Dom']].map(function(d){
+    return '<label style="display:flex;gap:5px;align-items:center;cursor:pointer"><input type="checkbox" id="'+prefix+'Day_'+d[0]+'" style="width:auto;margin:0"'+((h.days||[]).indexOf(Number(d[0]))>=0?' checked':'')+'> '+d[1]+'</label>'}).join('')
+  +'</div></div>';
+}
+function collectDeptHours(prefix){
+ return {enabled:document.getElementById(prefix+'HoursEnabled').checked,
+  start:document.getElementById(prefix+'HoursStart').value,
+  end:document.getElementById(prefix+'HoursEnd').value,
+  days:[0,1,2,3,4,5,6].filter(function(d){return document.getElementById(prefix+'Day_'+d).checked})};
+}
+async function saveDepartmentHours(id){
+ try{await api(scoped('/api/team/departments/'+id),{method:'PATCH',body:JSON.stringify({hours:collectDeptHours('dept_'+id)})});
+  toast('Horário do setor salvo. O agente continua atendendo fora dele.');render();}catch(e){toast(e.message)}
+}
 async function viewTeam(el){
  var d=await api(scoped('/api/team')); state.teamUsers=d.users||[]; state.departments=d.departments||[];
  var roleLabel={owner:'Dono',attendant:'Atendente',viewer:'Somente leitura',admin:'Super admin'};
@@ -12670,20 +12783,25 @@ async function viewTeam(el){
    +((tu.overUsers||tu.overDepartments)?' Você está acima do limite: excedentes estão <strong>pausados pelo plano</strong> (não foram apagados). Faça upgrade em Minha assinatura ou desative quem não usa mais.':' Restam '+tu.remainingUsers+' usuário(s) e '+tu.remainingDepartments+' setor(es).')
    +'</div>';
  el.innerHTML='<h1>Equipe e <span class="grad">setores</span></h1>'
-  +'<p class="subtitle">Cadastre quem atende, o perfil de cada pessoa e o setor dela. Quando o agente transferir uma conversa, ela entra na fila do setor e quem aceitar atende com exclusividade.</p>'
+  +'<p class="subtitle">Cadastre quem atende, o perfil, o setor e o horário de cada setor. Setor fechado não para o agente: ele continua com informações e produtos, e a fila humana aguarda a abertura.</p>'
   +usageHtml
   +(d.canManage?'<div class="card" style="margin-bottom:16px"><h2>Novo setor</h2><div class="row">'
     +'<div><label>Nome do setor</label><input id="deptName" placeholder="ex.: Comercial, Financeiro, Suporte"></div>'
     +'<div><label>Quando o agente deve transferir para cá?</label><input id="deptDesc" placeholder="ex.: preços, propostas e fechamento"></div></div>'
+    +deptHoursFields('newDept',null)
+    +'<p class="muted">Ao ligar horário em qualquer setor, o horário geral de atendimento é desligado automaticamente para o agente não parar. Comercial/Financeiro podem fechar no fim de semana e o agente segue atendendo.</p>'
     +'<button class="btn" onclick="createDepartment()">+ Criar setor</button></div>':'')
   +'<div class="card" style="margin-bottom:16px"><h2>Setores</h2>'
   +(d.departments.length?d.departments.map(function(dep){
      var members=d.users.filter(function(u){return u.departmentId===dep.id&&u.active!==false});
-     return '<p style="margin:8px 0"><span class="badge neutral">'+esc(dep.name)+'</span> '
+     return '<div style="margin:10px 0;padding:10px 0;border-bottom:1px solid var(--line)"><span class="badge neutral">'+esc(dep.name)+'</span> '
       +(dep.planPaused?'<span class="badge off">pausado pelo plano</span> ':'')
       +(dep.active===false?'<span class="badge off">desativado</span> ':'')
+      +(dep.hoursStatus&&dep.hoursStatus.configured?'<span class="badge '+(dep.hoursStatus.open?'on':'warn')+'">'+(dep.hoursStatus.open?'● aberto agora':'● fechado · abre '+esc(dep.hoursStatus.nextOpenLabel||''))+'</span> ':'<span class="badge neutral">sem horário (sempre disponível)</span> ')
       +'<span class="muted">'+esc(dep.description||'')+' · '+members.length+' pessoa(s)'
-      +(members.length?': '+members.map(function(u){return esc(u.name)}).join(', '):' — fila deste setor fica visível para toda a equipe')+'</span></p>'}).join('')
+      +(members.length?': '+members.map(function(u){return esc(u.name)}).join(', '):' — fila deste setor fica visível para toda a equipe')+'</span>'
+      +(d.canManage?deptHoursFields('dept_'+dep.id,dep.hours)+'<button class="btn ghost small" onclick="saveDepartmentHours(\\''+dep.id+'\\')">Salvar horário do setor</button>':'')
+      +'</div>'}).join('')
     :'<p class="muted">Nenhum setor ainda. Sem setores, a transferência do agente cai na fila geral.</p>')
   +'</div>'
   +(d.canManage?'<div class="card" style="margin-bottom:16px"><h2>Adicionar pessoa à equipe</h2><div class="row">'
@@ -12712,7 +12830,7 @@ async function viewTeam(el){
 }
 async function createDepartment(){
  try{await api(scoped('/api/team/departments'),{method:'POST',body:JSON.stringify({
-  name:document.getElementById('deptName').value,description:document.getElementById('deptDesc').value})});
+  name:document.getElementById('deptName').value,description:document.getElementById('deptDesc').value,hours:collectDeptHours('newDept')})});
   toast('Setor criado.');render();}catch(e){toast(e.message)}
 }
 async function addTeamUser(){
@@ -12763,8 +12881,8 @@ async function openConversation(id,silent){
  var accounts=(state.channelAccounts||[]).filter(function(x){return x.channel===c.channel&&!x.paused});
  var team=state.teamUsers||[]; var depts=state.departments||[];
  var controls='';
- if(a.status==='queued'||(!a.status&&!c.humanTakeover))
-   controls='<button class="btn small" onclick="convAction(\\''+c.id+'\\',\\'accept\\')">🙋 Aceitar conversa</button>';
+ if(a.status==='queued'||a.status==='scheduled'||(!a.status&&!c.humanTakeover))
+   controls='<button class="btn small" onclick="convAction(\\''+c.id+'\\',\\'accept\\')">'+(a.status==='scheduled'?'🙋 Aceitar mesmo com setor fechado':'🙋 Aceitar conversa')+'</button>';
  if(mine||(a.status==='assigned'&&(me.role==='admin'||me.clientRole==='owner')))
    controls+=' <button class="btn ghost small" onclick="convAction(\\''+c.id+'\\',\\'release\\')">Liberar para a fila</button>'
     +' <button class="btn ghost small" onclick="convAction(\\''+c.id+'\\',\\'handback\\')">Devolver à automação</button>';
@@ -12779,6 +12897,7 @@ async function openConversation(id,silent){
   +' <span class="badge neutral">'+esc(c.accountLabel||channelLabel(c.channel))+'</span> '+assignmentBadge(c)
   +(c.goalReached?' <span class="badge ok">meta atingida ✓</span>':'')+'</h2>'
   +(a.reason?'<p class="muted" style="margin:4px 0">'+esc(a.reason)+'</p>':'')
+  +(a.status==='scheduled'?'<p class="warn">🕐 Setor '+(a.departmentName?esc(a.departmentName):'')+' fechado agora · fila humana abre '+esc(a.nextOpenLabel||'na abertura')+'. O agente continua atendendo informações e produtos até lá; o alerta da equipe sai na abertura.</p>':'')
   +(others?'<p class="warn">👀 '+esc(a.assignedUserName||'Outra pessoa')+' está atendendo. Você acompanha em tempo real; só quem assumiu responde.</p>':'')
   +'</div><div style="flex:0 0 auto;display:flex;gap:7px;flex-wrap:wrap;align-items:center">'+controls+'</div></div>'
   +'<div id="convMsgs" style="display:flex;flex-direction:column;gap:8px;max-height:460px;overflow-y:auto;padding:6px 2px">'
@@ -14182,7 +14301,8 @@ async function viewIntegrations(el){
     +'<label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin:12px 0 4px"><input type="checkbox" id="fuEnabled" style="width:auto;margin:0"'+(it.followUp.enabled?' checked':'')+'> Follow-up automático ligado</label>'
     +'<div class="row"><div><label>Esperar (horas sem resposta)</label><input id="fuHours" type="number" min="1" max="22" value="'+esc(it.followUp.hours)+'"></div>'
     +'<div><label>Mensagem (use {nome})</label><input id="fuMessage" data-rich data-vars="nome,empresa" maxlength="500" value="'+esc(it.followUp.message)+'"></div></div>'
-    +'<label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin:14px 0 4px"><input type="checkbox" id="bhEnabled" style="width:auto;margin:0"'+(it.businessHours.enabled?' checked':'')+'> Horário de atendimento ligado (fora dele, responde a mensagem abaixo)</label>'
+    +(it.sectorHoursActive?'<div class="banner" style="margin:14px 0">Horário por setor ativo: este horário geral foi <strong>desligado automaticamente</strong> para o agente não parar. O agente continua atendendo; só a fila humana de cada setor aguarda a abertura. Para voltar ao horário geral, desligue o horário de todos os setores em Equipe e setores.</div>':'')
+    +'<label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin:14px 0 4px"><input type="checkbox" id="bhEnabled" style="width:auto;margin:0"'+(it.businessHours.enabled?' checked':'')+(it.sectorHoursActive?' disabled':'')+'> Horário geral de atendimento ligado (fora dele, responde a mensagem abaixo)</label>'
     +'<div class="row"><div><label>Início</label><input id="bhStart" type="time" value="'+esc(it.businessHours.start)+'"></div>'
     +'<div><label>Fim</label><input id="bhEnd" type="time" value="'+esc(it.businessHours.end)+'"></div></div>'
     +'<label>Dias de atendimento</label><div style="display:flex;gap:10px;flex-wrap:wrap">'
@@ -16695,6 +16815,7 @@ async function handleRequest(req, res) {
 dbReady.then(() => server.listen(PORT, () => {
   runScheduler(); // retoma agendamentos vencidos ao subir
   setInterval(runScheduler, 60 * 1000).unref();
+  runSectorQueueScheduler(); setInterval(runSectorQueueScheduler, 60 * 1000).unref();
   setInterval(pruneConversations, 3600 * 1000).unref();
   setInterval(() => { void runFollowUps(); }, 5 * 60 * 1000).unref();
   void runMeetingReminders();
