@@ -196,3 +196,13 @@ YouTube Data API v3 no Google Cloud, criar cliente OAuth Web com o
 redirecionamento `/auth/youtube/callback` mostrado no card, colar Client
 ID/Secret na plataforma (nunca no chat) e conectar com a conta dona do canal.
 App OAuth em modo de teste pode expirar o acesso em 7 dias.
+
+O material pode ficar hospedado na própria plataforma: no card do YouTube,
+o dono envia um PDF (até 25 MB, máx. 20 materiais/200 MB por workspace),
+validado pelos bytes do arquivo e guardado no volume em `DATA_DIR/materials`.
+O link público tem token aleatório (`/materiais/<token>.pdf`), entra direto
+no campo do link da automação e pode ser excluído no card — excluir derruba
+o link. A mesma trava IA/Pro vale para enviar, listar e baixar; o Essencial
+não usa. O e-book inicial “Por dentro da colmeia” entra uma única vez no
+workspace da Techne a partir de `assets/` e já fica como link da automação
+ABELHA se o campo estiver vazio.
