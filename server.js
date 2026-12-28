@@ -4259,7 +4259,8 @@ function ensureSeedMaterial() {
 /* 6.5 Agendamento de postagens no Instagram                           */
 /* ================================================================== */
 
-const SCHEDULE_TYPES = ['reel', 'post', 'carrossel', 'story', 'youtube_short'];
+const SCHEDULE_TYPES = ['reel', 'post', 'carrossel', 'story', 'youtube_short', 'youtube_video'];
+const isYoutubeType=(t)=>t==='youtube_short'||t==='youtube_video';
 const SCHEDULE_POLL_MS = Number(process.env.SCHEDULE_POLL_MS || 5000);
 const SCHEDULE_POLL_MAX = Number(process.env.SCHEDULE_POLL_MAX || 24);
 
@@ -4314,11 +4315,11 @@ function sanitizeSchedule(input, workspaceId, existing) {
   if (!mediaUrl) {
     return { error: 'Envie o arquivo ou cole o link público da mídia começando com https://.' };
   }
-  if (type === 'youtube_short') {
-    if (!/\.(mp4|mov|webm)(\?|$)/i.test(mediaUrl)) return { error: 'O Short do YouTube precisa ser vídeo MP4, MOV ou WEBM. Envie o arquivo ou cole um link terminando nessas extensões.' };
-    if (!String(input.title || input.caption || '').trim()) return { error: 'Informe o título do Short do YouTube.' };
+  if (isYoutubeType(type)) {
+    if (!/\.(mp4|mov|webm)(\?|$)/i.test(mediaUrl)) return { error: 'O vídeo do YouTube precisa ser vídeo MP4, MOV ou WEBM. Envie o arquivo ou cole um link terminando nessas extensões.' };
+    if (!String(input.title || input.caption || '').trim()) return { error: 'Informe o título do vídeo do YouTube.' };
     const dur = Number(input.mediaDurationSeconds);
-    if (Number.isFinite(dur) && dur > 183) return { error: 'Shorts têm no máximo 3 minutos. Corte o vídeo para até 3 minutos e envie de novo.' };
+    if (type==='youtube_short' && Number.isFinite(dur) && dur > 183) return { error: 'Shorts têm no máximo 3 minutos. Corte o vídeo para até 3 minutos e envie de novo.' };
   }
   /* Story: imagem JPEG até 8 MB ou vídeo MP4/MOV de 3 a 60s até 100 MB,
    * 9:16 recomendado (1080x1920). A API não aceita legenda pública,
@@ -4399,18 +4400,18 @@ function sanitizeSchedule(input, workspaceId, existing) {
         (existing ? (existing.thumbUrl || '') : ''),
       mediaCleanedAt: existing ? (existing.mediaCleanedAt || null) : null,
       mediaBytesFreed: existing ? (existing.mediaBytesFreed || 0) : 0,
-      caption: type === 'story' ? '' : String(input.caption || '').slice(0, type === 'youtube_short' ? 5000 : 2200),
-      title: type === 'youtube_short' ? String(input.title || input.caption || '').trim().slice(0, 100) : '',
-      description: type === 'youtube_short' ? String(input.description || input.caption || '').slice(0, 5000) : '',
-      privacyStatus: type === 'youtube_short' && ['public','unlisted','private'].includes(input.privacyStatus) ? input.privacyStatus : 'public',
-      madeForKids: type === 'youtube_short' ? Boolean(input.madeForKids) : false,
+      caption: type === 'story' ? '' : String(input.caption || '').slice(0, isYoutubeType(type) ? 5000 : 2200),
+      title: isYoutubeType(type) ? String(input.title || input.caption || '').trim().slice(0, 100) : '',
+      description: isYoutubeType(type) ? String(input.description || input.caption || '').slice(0, 5000) : '',
+      privacyStatus: isYoutubeType(type) && ['public','unlisted','private'].includes(input.privacyStatus) ? input.privacyStatus : 'public',
+      madeForKids: isYoutubeType(type) ? Boolean(input.madeForKids) : false,
       youtubeVideoId: existing ? (existing.youtubeVideoId || '') : '',
       youtubeUrl: existing ? (existing.youtubeUrl || '') : '',
       mediaKind, mediaSizeBytes, mediaDurationSeconds,
-      instagramAccountId: type === 'youtube_short' ? '' : String(input.instagramAccountId || (existing ? existing.instagramAccountId : '') || '').slice(0, 64),
-      facebookPageId: (type === 'story' || type === 'youtube_short') ? ''
+      instagramAccountId: isYoutubeType(type) ? '' : String(input.instagramAccountId || (existing ? existing.instagramAccountId : '') || '').slice(0, 64),
+      facebookPageId: (type === 'story' || isYoutubeType(type)) ? ''
         : String(input.facebookPageId || (existing ? existing.facebookPageId : '') || '').slice(0, 64),
-      crossPostFacebook: (type === 'story' || type === 'youtube_short') ? false : input.crossPostFacebook !== false,
+      crossPostFacebook: (type === 'story' || isYoutubeType(type)) ? false : input.crossPostFacebook !== false,
       scheduledAt: when.toISOString(),
       status: 'agendado',
       containerId: null, childContainerIds: [], mediaId: null, error: '',
@@ -4556,7 +4557,7 @@ async function publishYoutubeShort(workspace, schedule) {
   if (bytes.length > 256 * 1024 * 1024) throw new Error('O Short tem mais de 256 MB. Envie um vídeo menor.');
   let title = String(schedule.title || schedule.caption || 'Short').trim().slice(0, 100);
   let description = String(schedule.description || schedule.caption || '').slice(0, 5000);
-  if (!/#shorts/i.test(title + ' ' + description)) description = (description + '\n#Shorts').trim().slice(0, 5000);
+  if (schedule.type==='youtube_short' && !/#shorts/i.test(title + ' ' + description)) description = (description + '\n#Shorts').trim().slice(0, 5000);
   const token = await youtubeToken(workspace, false);
   const uploadBase = process.env.YOUTUBE_UPLOAD_BASE || 'https://www.googleapis.com/upload/youtube/v3';
   youtubeQuota(workspace, 1600);
@@ -4579,7 +4580,7 @@ async function publishYoutubeShort(workspace, schedule) {
     signal: AbortSignal.timeout(300000) });
   const data = await put.json().catch(() => ({}));
   if (!put.ok || !data.id) throw new Error('YouTube recusou o vídeo do Short: ' + ((data.error && data.error.message) || ('HTTP ' + put.status)));
-  return { id: String(data.id), url: 'https://youtube.com/shorts/' + data.id };
+  return { id: String(data.id), url: schedule.type==='youtube_short' ? 'https://youtube.com/shorts/' + data.id : 'https://www.youtube.com/watch?v=' + data.id };
 }
 async function publishSchedule(schedule, actor) {
   const workspace = db.workspaces.find((w) => w.id === schedule.workspaceId);
@@ -4595,7 +4596,7 @@ async function publishSchedule(schedule, actor) {
     return schedule;
   };
   if (!workspace || !workspace.active) return fail('Espaço do cliente desativado ou não encontrado.');
-  if (schedule.type === 'youtube_short') {
+  if (isYoutubeType(schedule.type)) {
     schedule.status = 'publicando'; schedule.error = ''; schedule.updatedAt = now(); saveDb();
     try {
       const yt = await publishYoutubeShort(workspace, schedule);
@@ -4604,7 +4605,7 @@ async function publishSchedule(schedule, actor) {
       schedule.metrics = { ...emptyMetrics(), permalink: yt.url, updatedAt: now() };
       await cleanupScheduleMedia(schedule, 'publicado');
       schedule.updatedAt = now();
-      audit(actor || null, 'schedule.youtube_published', 'Short do YouTube publicado em "' + workspace.name + '": ' + yt.url, schedule.workspaceId);
+      audit(actor || null, 'schedule.youtube_published', (schedule.type==='youtube_short'?'Short':'Vídeo longo')+' do YouTube publicado em "' + workspace.name + '": ' + yt.url, schedule.workspaceId);
       saveDb(); return schedule;
     } catch (err) { return fail(err.message || 'Falha ao publicar o Short no YouTube.'); }
   }
@@ -4733,7 +4734,7 @@ function metricNumber(v) {
   return Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
 }
 async function fetchScheduleMetrics(workspace, schedule) {
-  if (schedule.type === 'youtube_short') {
+  if (isYoutubeType(schedule.type)) {
     if (!schedule.youtubeVideoId && !schedule.mediaId) return { ok:false, error:'Short sem ID do YouTube.' };
     try {
       youtubeQuota(workspace, 1);
@@ -8974,7 +8975,7 @@ async function handleApi(req, res, url) {
   if (resource === 'campaigns') {
     if (req.method === 'GET' && !parts[2]) {
       return sendJson(res, 200, { campaigns: db.campaigns.filter((c) => c.workspaceId === workspace.id),
-        publishedPosts: db.schedules.filter((sch) => sch.workspaceId === workspace.id && sch.status === 'publicado' && sch.mediaId && sch.type !== 'youtube_short')
+        publishedPosts: db.schedules.filter((sch) => sch.workspaceId === workspace.id && sch.status === 'publicado' && sch.mediaId && !isYoutubeType(sch.type))
           .slice(0, 100).map((sch) => ({ mediaId: String(sch.mediaId), type: sch.type,
             label: (sch.caption || sch.title || sch.type).slice(0, 90), permalink: (sch.metrics && sch.metrics.permalink) || '',
             publishedAt: sch.publishedAt || sch.scheduledAt })),
@@ -9682,7 +9683,7 @@ async function handleApi(req, res, url) {
     if (req.method === 'POST' && !parts[2]) {
       const { schedule, error } = sanitizeSchedule(await readBody(req), workspace.id);
       if (error) return sendJson(res, 400, { ok: false, error });
-      if (schedule.type === 'youtube_short' && !youtubePlanAllowed(workspace)) return sendJson(res, 403, { ok:false, error: youtubePlanError() });
+      if (isYoutubeType(schedule.type) && !youtubePlanAllowed(workspace)) return sendJson(res, 403, { ok:false, error: youtubePlanError() });
       if (schedule.instagramAccountId && !instagramAccountFor(workspace, schedule.instagramAccountId)) {
         return sendJson(res, 422, { ok: false, error: 'A conta de Instagram escolhida não está conectada ou está pausada pelo limite do plano.' });
       }
@@ -9752,7 +9753,7 @@ async function handleApi(req, res, url) {
       if (schedule.status === 'publicando' || schedule.status === 'publicado') {
         return sendJson(res, 409, { ok: false, error: 'Este agendamento já foi publicado ou está publicando.' });
       }
-      if (schedule.type === 'youtube_short' && !youtubePlanAllowed(workspace)) return sendJson(res, 403, { ok:false, error: youtubePlanError() });
+      if (isYoutubeType(schedule.type) && !youtubePlanAllowed(workspace)) return sendJson(res, 403, { ok:false, error: youtubePlanError() });
       const result = await publishSchedule(schedule, user);
       return sendJson(res, result.status === 'publicado' ? 200 : 502,
         { ok: result.status === 'publicado', schedule: publicSchedule(result),
@@ -14138,7 +14139,8 @@ function intStatus(ok,label){
   return '<span class="badge '+(ok?'on':'neutral')+'">● '+(ok?(label||'Configurado'):'Não configurado')+'</span>';
 }
 
-var SCHEDULE_LABELS={reel:'Reel',post:'Post (imagem)',carrossel:'Carrossel (2 a 10 imagens)',story:'Story (imagem ou vídeo 9:16)',youtube_short:'YouTube Shorts (vídeo)'};
+var SCHEDULE_LABELS={reel:'Reel',post:'Post (imagem)',carrossel:'Carrossel (2 a 10 imagens)',story:'Story (imagem ou vídeo 9:16)',youtube_short:'YouTube Shorts (vídeo curto)',youtube_video:'YouTube vídeo longo'};
+function ytType(t){return t==='youtube_short'||t==='youtube_video'}
 function scheduleMediaKind(sch){
   if(sch.mediaKind==='video'||sch.mediaKind==='image')return sch.mediaKind;
   return /\\.(mp4|mov|webm)(\\?|$)/i.test(String(sch.mediaUrl||''))?'video':'image';
@@ -14157,7 +14159,7 @@ function igIcon(path){
 function igPreview(sch){
   var user=(state.igUsername||'').replace(/^@/,'')
     || String(state.me.workspace.name||'suaempresa').toLowerCase().replace(/[^a-z0-9._]/g,'');
-  var typeLabel=sch.type==='reel'?'Reel':(sch.type==='carrossel'?'Carrossel':(sch.type==='story'?'Story':(sch.type==='youtube_short'?'YouTube Shorts':'Post')));
+  var typeLabel=sch.type==='reel'?'Reel':(sch.type==='carrossel'?'Carrossel':(sch.type==='story'?'Story':(ytType(sch.type)?(sch.type==='youtube_short'?'YouTube Shorts':'YouTube longo'):'Post')));
   var slides=(sch.type==='carrossel'&&Array.isArray(sch.mediaUrls))
     ?sch.mediaUrls.filter(function(u){return String(u||'').trim()})
     :(sch.mediaUrl?[sch.mediaUrl]:[]);
@@ -14165,7 +14167,7 @@ function igPreview(sch){
   var media;
   if(!url){
     media='<div class="ig-placeholder" style="display:grid">Envie o arquivo ao lado<br>ou cole o link para ver a prévia aqui.</div>';
-  }else if((sch.type==='reel'||sch.type==='youtube_short'||(sch.type==='story'&&scheduleMediaKind(sch)==='video'))&&!(sch.mediaCleanedAt&&sch.thumbUrl)){
+  }else if((sch.type==='reel'||ytType(sch.type)||(sch.type==='story'&&scheduleMediaKind(sch)==='video'))&&!(sch.mediaCleanedAt&&sch.thumbUrl)){
     media='<video src="'+esc(url)+'"'+(sch.coverUrl?' poster="'+esc(sch.coverUrl)+'"':'')
       +' controls playsinline preload="metadata" '
       +'onerror="this.style.display=\\'none\\';this.nextElementSibling.style.display=\\'grid\\'"></video>'
@@ -14184,15 +14186,15 @@ function igPreview(sch){
   return '<div class="ig-preview">'
     +'<div class="ig-head">'+avatar
     +'<div><div class="ig-user">'+esc(user)+'</div>'
-    +'<div class="ig-sub">'+(sch.type==='reel'?'Vídeo · Reel':(sch.type==='youtube_short'?'Vídeo · YouTube Shorts':(sch.type==='story'?'Story · some em 24h':'Publicação do feed')))+'</div></div>'
+    +'<div class="ig-sub">'+(sch.type==='reel'?'Vídeo · Reel':(ytType(sch.type)?(sch.type==='youtube_short'?'Vídeo · YouTube Shorts':'Vídeo · YouTube longo'):(sch.type==='story'?'Story · some em 24h':'Publicação do feed')))+'</div></div>'
     +'<span class="badge neutral ig-type">'+typeLabel+'</span></div>'
-    +'<div class="ig-media'+((sch.type==='reel'||sch.type==='story'||sch.type==='youtube_short')?' reel':'')+'">'+media
+    +'<div class="ig-media'+((sch.type==='reel'||sch.type==='story'||ytType(sch.type))?' reel':'')+'">'+media
     +(sch.type==='carrossel'&&slides.length>1
       ?'<span class="ig-count">1/'+slides.length+'</span><span class="ig-dots">'
         +slides.map(function(_,i){return '<span'+(i===0?' class="on"':'')+'></span>'}).join('')+'</span>'
       :'')
     +'</div>'
-    +(sch.type==='youtube_short'?'<div class="ig-caption"><b>'+esc(sch.title||'Short')+'</b> '+esc(richStrip(sch.description||sch.caption||''))+'</div>'
+    +(ytType(sch.type)?'<div class="ig-caption"><b>'+esc(sch.title||'Short')+'</b> '+esc(richStrip(sch.description||sch.caption||''))+'</div>'
       :sch.type==='story'
       ?'<div class="ig-caption">Story sem legenda, link ou enquete (limite da API do Instagram).</div>'
       :'<div class="ig-actions">'
@@ -14208,12 +14210,12 @@ function igPreview(sch){
 }
 function uploadAccept(type){
   if(type==='story')return 'image/jpeg,image/png,video/mp4,video/quicktime,.jpg,.jpeg,.png,.mp4,.mov';
-  return (type==='reel'||type==='youtube_short')?'video/mp4,video/quicktime,.mp4,.mov':'image/jpeg,image/png,.jpg,.jpeg,.png';
+  return (type==='reel'||ytType(type))?'video/mp4,video/quicktime,.mp4,.mov':'image/jpeg,image/png,.jpg,.jpeg,.png';
 }
 function uploadHint(type){
   if(type==='story')return 'Story em pé 9:16 (ideal 1080x1920): imagem JPG/PNG (sai em JPEG até 8 MB) ou vídeo MP4/MOV de 3 a 60 segundos até 100 MB. Ao terminar o envio, a prévia atualiza sozinha.';
   if(type==='reel')return 'Vídeo do Reel em MP4 ou MOV, até 100 MB. Ao terminar o envio, a prévia atualiza sozinha.';
-  if(type==='youtube_short')return 'Short em pé 9:16, até 3 minutos, MP4 ou MOV até 100 MB. Planos IA e Pro; canal conectado em Integrações → YouTube.';
+  if(type==='youtube_video')return 'Vídeo longo horizontal 16:9, MP4 ou MOV até 100 MB. Planos IA e Pro; canal conectado em Integrações → YouTube.';if(type==='youtube_short')return 'Short em pé 9:16, até 3 minutos, MP4 ou MOV até 100 MB. Planos IA e Pro; canal conectado em Integrações → YouTube.';
   if(type==='carrossel')return 'Imagens do carrossel em JPG ou PNG (de 2 a 10). Selecione várias de uma vez; a ordem de seleção é a ordem dos slides.';
   return 'Imagem do post em JPG ou PNG, até 100 MB. Ao terminar o envio, a prévia atualiza sozinha.';
 }
@@ -14301,7 +14303,7 @@ function uploadScheduleMedia(input,target){
   var file=input.files&&input.files[0];if(!file||state.uploadingMedia)return;
   var type=document.getElementById('schType').value;
   var isStory=target!=='cover'&&type==='story';
-  var expect=target==='cover'?'image':((type==='reel'||type==='youtube_short')?'video':(isStory?'':'image'));
+  var expect=target==='cover'?'image':((type==='reel'||ytType(type))?'video':(isStory?'':'image'));
   var statusId=target==='cover'?'schCoverStatus':'schUploadStatus';
   var name=String(file.name||'').toLowerCase();
   var isVideoFile=name.endsWith('.mp4')||name.endsWith('.mov');
@@ -14397,10 +14399,10 @@ function updateSchedulePreview(){
   var crossLabel=document.getElementById('schCrossFbLabel');
   if(crossLabel)crossLabel.style.display=type==='story'?'none':'flex';
   var fbBox=document.getElementById('schFbPageBox');
-  if(fbBox)fbBox.style.display=(type==='story'||type==='youtube_short')?'none':'';
-  var ytBox=document.getElementById('schYoutubeBox');if(ytBox)ytBox.style.display=type==='youtube_short'?'':'none';
-  var igBox=document.getElementById('schIgBox');if(igBox)igBox.style.display=type==='youtube_short'?'none':'';
-  if(captionBox&&type==='youtube_short')captionBox.style.display='none';
+  if(fbBox)fbBox.style.display=(type==='story'||ytType(type))?'none':'';
+  var ytBox=document.getElementById('schYoutubeBox');if(ytBox)ytBox.style.display=ytType(type)?'':'none';
+  var igBox=document.getElementById('schIgBox');if(igBox)igBox.style.display=ytType(type)?'none':'';
+  if(captionBox&&ytType(type))captionBox.style.display='none';
   var storyNote=document.getElementById('schStoryNote');
   if(storyNote)storyNote.style.display=type==='story'?'':'none';
   if(type==='carrossel')renderSlideThumbs();
@@ -14508,7 +14510,7 @@ async function viewSchedules(el){
       +(isTop?' <span class="badge star">⭐ Mais destaque</span>':'')
       +'<div class="muted" style="font-size:13px;max-width:340px">'+esc(sch.type==='story'
         ?('Story de '+(scheduleMediaKind(sch)==='video'?'vídeo':'imagem')+' · some em 24h · sem legenda/link pela API')
-        :sch.type==='youtube_short'?((sch.title||'Short')+' · '+(sch.youtubeUrl||'YouTube'))
+         :ytType(sch.type)?((sch.title||'Short')+' · '+(sch.youtubeUrl||'YouTube'))
         :(sch.caption||'').slice(0,110))+'</div>'
       +postMetricsHtml(sch,isTop)
       +(sch.type==='carrossel'&&Array.isArray(sch.mediaUrls)&&sch.mediaUrls.length>1
@@ -14631,13 +14633,13 @@ function viewScheduleEditor(el){
     +Object.keys(SCHEDULE_LABELS).map(function(t){
       return '<option value="'+t+'"'+(sch.type===t?' selected':'')+'>'+SCHEDULE_LABELS[t]+'</option>'}).join('')
     +'</select>'
-    +'<div id="schYoutubeBox"'+(sch.type==='youtube_short'?'':' style="display:none"')+'>'
+    +'<div id="schYoutubeBox"'+(ytType(sch.type)?'':' style="display:none"')+'>'
     +'<div class="banner">Shorts: vídeo em pé 9:16, até 3 minutos. Sai no canal conectado em Integrações → YouTube (planos IA e Pro). A plataforma acrescenta #Shorts na descrição se faltar.</div>'
     +'<label>Título do Short</label><input id="schTitle" maxlength="100" value="'+esc(sch.title||'')+'" placeholder="Título do vídeo" oninput="updateSchedulePreview()">'
     +'<label>Descrição</label><textarea id="schDescription" rows="4" maxlength="5000" placeholder="Descrição e hashtags" oninput="updateSchedulePreview()">'+esc(sch.description||sch.caption||'')+'</textarea>'
     +'<div class="row"><div><label>Privacidade</label><select id="schPrivacy"><option value="public"'+(sch.privacyStatus!=='unlisted'&&sch.privacyStatus!=='private'?' selected':'')+'>Público</option><option value="unlisted"'+(sch.privacyStatus==='unlisted'?' selected':'')+'>Não listado</option><option value="private"'+(sch.privacyStatus==='private'?' selected':'')+'>Privado</option></select></div>'
     +'<div><label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin-top:28px"><input type="checkbox" id="schKids" style="width:auto;margin:0"'+(sch.madeForKids?' checked':'')+'> Feito para crianças</label></div></div></div>'
-    +'<div id="schIgBox"'+(sch.type==='youtube_short'?' style="display:none"':'')+'><label>Conta do Instagram</label><select id="schIgAccount">'
+    +'<div id="schIgBox"'+(ytType(sch.type)?' style="display:none"':'')+'><label>Conta do Instagram</label><select id="schIgAccount">'
     +((state.igAccounts&&state.igAccounts.length)?state.igAccounts.map(function(a){return '<option value="'+esc(a.accountId)+'"'+((sch.instagramAccountId?String(sch.instagramAccountId)===String(a.accountId):a.primary)?' selected':'')+(a.paused?' disabled':'')+'>@'+esc(a.username||a.accountId)+(a.primary?' (principal)':'')+(a.paused?' — pausada pelo plano':'')+'</option>'}).join(''):'<option value="">Conta principal conectada</option>')
     +'</select></div>'
     +'<div id="schFbPageBox"'+((sch.type==='story'||sch.type==='youtube_short')?' style="display:none"':'')+'>'
@@ -14723,27 +14725,27 @@ async function saveSchedule(){
     mediaSizeBytes:type==='story'?(sch.mediaSizeBytes||null):null,
     coverUrl:type==='reel'?document.getElementById('schCover').value.trim():'',
     thumbOffsetSeconds:type==='reel'&&thumbRaw!==''?thumbRaw:null,
-    caption:type==='story'?'':(type==='youtube_short'?document.getElementById('schDescription').value:document.getElementById('schCaption').value),
-    title:type==='youtube_short'?document.getElementById('schTitle').value:'',
-    description:type==='youtube_short'?document.getElementById('schDescription').value:'',
-    privacyStatus:type==='youtube_short'?document.getElementById('schPrivacy').value:'public',
-    madeForKids:type==='youtube_short'?document.getElementById('schKids').checked:false,
-    mediaDurationSeconds:type==='youtube_short'?(sch.mediaDurationSeconds||null):(type==='story'?(sch.mediaDurationSeconds||null):null),
+    caption:type==='story'?'':(ytType(type)?document.getElementById('schDescription').value:document.getElementById('schCaption').value),
+    title:ytType(type)?document.getElementById('schTitle').value:'',
+    description:ytType(type)?document.getElementById('schDescription').value:'',
+    privacyStatus:ytType(type)?document.getElementById('schPrivacy').value:'public',
+    madeForKids:ytType(type)?document.getElementById('schKids').checked:false,
+    mediaDurationSeconds:ytType(type)?(sch.mediaDurationSeconds||null):(type==='story'?(sch.mediaDurationSeconds||null):null),
     thumbUrl:sch.thumbUrl||'',
-    crossPostFacebook:(type==='story'||type==='youtube_short')?false:document.getElementById('schCrossFb').checked,
-    instagramAccountId:type==='youtube_short'?'':document.getElementById('schIgAccount').value,
-    facebookPageId:(type==='story'||type==='youtube_short')?'':document.getElementById('schFbPage').value,
+    crossPostFacebook:(type==='story'||ytType(type))?false:document.getElementById('schCrossFb').checked,
+    instagramAccountId:ytType(type)?'':document.getElementById('schIgAccount').value,
+    facebookPageId:(type==='story'||ytType(type))?'':document.getElementById('schFbPage').value,
     scheduledAt:when?new Date(when).toISOString():''};
   try{
     if(sch.id)await api(scoped('/api/schedules/'+sch.id),{method:'PUT',body:JSON.stringify(body)});
     else await api(scoped('/api/schedules'),{method:'POST',body:JSON.stringify(body)});
-    state.editingSchedule=null;toast('Pronto! '+(body.type==='story'?'Story programado':body.type==='youtube_short'?'Short programado':'Post programado')+' para '+fmtDate(body.scheduledAt)+'.');render();
+    state.editingSchedule=null;toast('Pronto! '+(body.type==='story'?'Story programado':ytType(body.type)?'Vídeo do YouTube programado':'Post programado')+' para '+fmtDate(body.scheduledAt)+'.');render();
   }catch(e){toast(e.message)}
 }
 async function publishScheduleNow(id){
-  var sch=(state.schedules||[]).find(function(x){return x.id===id});if(!confirm(sch&&sch.type==='youtube_short'?'Publicar agora no YouTube?':'Publicar agora no seu Instagram?'))return;
+  var sch=(state.schedules||[]).find(function(x){return x.id===id});if(!confirm(sch&&ytType(sch.type)?'Publicar agora no YouTube?':'Publicar agora no seu Instagram?'))return;
   try{await api(scoped('/api/schedules/'+id+'/publish-now'),{method:'POST',body:'{}'});
-    toast(sch&&sch.type==='youtube_short'?'Publicado no YouTube.':'Publicado no seu Instagram.');}
+    toast(sch&&ytType(sch.type)?'Publicado no YouTube.':'Publicado no seu Instagram.');}
   catch(e){toast(e.message)}
   render();
 }
@@ -15894,7 +15896,7 @@ function youtubeCard(it){
   var y=it.youtube||{};var wsId=(state.workspace&&state.workspace.id)||'';
   return '<div class="card"><div class="row"><div><h2>YouTube — Shorts e comentários por vídeo '+infoBtn('youtube-comentarios')+'</h2></div>'
   +'<div style="flex:0 0 auto">'+intStatus(y.connected||y.configured||y.enabled,y.enabled?'Ligado':(y.connected?'Conectado — automação desligada':(y.configured?'Configurado':'Não configurado')))+'</div></div>'
-  +'<p class="muted" style="line-height:1.6">Agende Shorts em <strong>Agendamentos → Novo → YouTube Shorts</strong>. Aqui você cria <strong>várias automações</strong>: uma geral para o canal e outras só para um vídeo específico, cada uma com palavra-chave e link próprios. Resposta pública no comentário, verificação a cada 5 minutos.</p>'
+  +'<p class="muted" style="line-height:1.6">Agende <strong>Shorts e vídeo longo</strong> em Agendamentos → Novo → YouTube Shorts / YouTube vídeo longo. Cada vídeo pode ter sua automação e seu e-book próprios abaixo. Aqui você cria <strong>várias automações</strong>: uma geral para o canal e outras só para um vídeo específico, cada uma com palavra-chave e link próprios. Resposta pública no comentário, verificação a cada 5 minutos.</p>'
   +(y.planAllowed===false?'<div class="banner"><strong>Recurso dos planos IA e Pro.</strong> Seu plano atual'+(y.planName?' ('+esc(y.planName)+')':'')+' não inclui automação no YouTube. Faça upgrade em Minha assinatura.</div>':'')
   +(y.connected?'<p><strong>Canal:</strong> '+esc(y.channelTitle||y.channelId)+'</p>':'')
   +'<div style="border:1px solid var(--border,#333);border-radius:12px;padding:12px;margin:10px 0"><strong>Para vender este recurso</strong><ul style="margin:8px 0;padding-left:18px;line-height:1.7">'
