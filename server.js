@@ -150,7 +150,7 @@ function emptyIntegrations() {
     crm: { url: '', provider: '' },
     asaas: { apiKey: '', environment: 'sandbox', webhookToken: '' },
     googlePlaces: { apiKey: '' },
-    youtube: { enabled:false, consentAt:null, clientId:'', googleClientSecret:'', token:'', accessToken:'', accessExpiresAt:0, channelId:'', channelTitle:'', connectedAt:null, keyword:'ABELHA', videoId:'', linkUrl:'', replyText:'Olá, {nome}! Aqui está o material que você pediu: {link}', dailyLimit:50, rules:[], processed:[], quotaDate:'', quotaUnits:0, repliesDate:'', repliesToday:0, lastPollAt:null, lastReplyAt:null, lastError:'' },
+    youtube: { enabled:false, consentAt:null, clientId:'', googleClientSecret:'', token:'', accessToken:'', accessExpiresAt:0, channelId:'', channelTitle:'', connectedAt:null, keyword:'ABELHA', videoId:'', linkUrl:'', replyText:'Olá, {nome}! Aqui está o material que você pediu: {link}', dailyLimit:50, rules:[], processed:[], inboxInitializedAt:null, videoTitles:{}, quotaDate:'', quotaUnits:0, repliesDate:'', repliesToday:0, lastPollAt:null, lastReplyAt:null, lastError:'' },
     emailSmtp: { host: '', port: 587, secure: false, user: '', pass: '', from: '' },
     messaging: { whatsappEnabled: true },
     quickReplies: ['Olá! Como posso ajudar?', 'Obrigado pelo contato! Já te respondo.', 'Pode me passar seu WhatsApp com DDD?'],
@@ -222,7 +222,7 @@ function normalizeIntegrations(raw) {
     meetingReminders: normalizeMeetingReminderSettings(raw.meetingReminders),
     asaas: { ...base.asaas, ...(raw.asaas || {}) },
     googlePlaces: { ...base.googlePlaces, ...(raw.googlePlaces || {}) },
-    youtube: { ...base.youtube, ...(raw.youtube || {}), rules:normalizeYoutubeRules(raw.youtube), processed:Array.isArray(raw.youtube&&raw.youtube.processed)?raw.youtube.processed.slice(-1000):[] },
+    youtube: { ...base.youtube, ...(raw.youtube || {}), rules:normalizeYoutubeRules(raw.youtube), inboxInitializedAt:(raw.youtube&&raw.youtube.inboxInitializedAt)||null, videoTitles:(raw.youtube&&raw.youtube.videoTitles&&typeof raw.youtube.videoTitles==='object')?raw.youtube.videoTitles:{}, processed:Array.isArray(raw.youtube&&raw.youtube.processed)?raw.youtube.processed.slice(-1000):[] },
     emailSmtp: { ...base.emailSmtp, ...(raw.emailSmtp || {}) },
     messaging: { whatsappEnabled: !(raw.messaging && raw.messaging.whatsappEnabled === false) },
     quickReplies: Array.isArray(raw.quickReplies) ? raw.quickReplies.map((q) => String(q).slice(0, 500)).slice(0, 20) : base.quickReplies,
@@ -922,7 +922,7 @@ function audit(user, action, detail, workspaceId) {
 
 /* Alertas em tempo real: eventos por workspace para o sino/cartões do painel. */
 const EVENT_CHANNEL_LABEL = { whatsapp: 'WhatsApp', instagram: 'Instagram', comment: 'Comentário no Instagram',
-  messenger: 'Messenger', direct: 'Instagram direct' };
+  messenger: 'Messenger', direct: 'Instagram direct', youtube: 'YouTube' };
 function recordEvent(workspaceId, type, title, detail, channel, ref = {}) {
   if (!workspaceId || channel === 'simulador') return null;
   if (!Array.isArray(db.events)) db.events = [];
@@ -1089,15 +1089,98 @@ async function youtubeApi(ws,path,opts={}){
  if(!r.ok){const msg=((d.error&&d.error.message)||('HTTP '+r.status));const e=new Error('YouTube API: '+msg);e.status=r.status;e.reason=d.error&&d.error.errors&&d.error.errors[0]&&d.error.errors[0].reason;throw e}
  return d;
 }
+function youtubeThreadMessages(ws,thread){
+ const c=youtubeCfg(ws),sn=thread.snippet||{},top=sn.topLevelComment||{};
+ const items=[];
+ const add=(cm)=>{const cs=(cm&&cm.snippet)||{};if(!cm||!cm.id)return;
+  const authorId=(cs.authorChannelId&&cs.authorChannelId.value)||'';
+  items.push({externalId:cm.id,from:authorId&&authorId===c.channelId?'bot':'user',
+   text:String(cs.textOriginal||cs.textDisplay||'').slice(0,4000),at:cs.publishedAt||now(),
+   authorName:cs.authorDisplayName||'',authorChannelId:authorId,buttons:[]});};
+ add(top);
+ for(const r of ((thread.replies&&thread.replies.comments)||[]))add(r);
+ return items.sort((a,b)=>String(a.at).localeCompare(String(b.at)));
+}
+function upsertYoutubeConversation(ws,thread,opts={}){
+ const c=youtubeCfg(ws),sn=thread.snippet||{},top=sn.topLevelComment||{},cs=top.snippet||{};
+ const videoId=sn.videoId||opts.videoId||'',authorId=(cs.authorChannelId&&cs.authorChannelId.value)||'';
+ if(!thread.id||authorId===c.channelId)return null;
+ const key=accountKeyOf('youtube',c.channelId);
+ let conv=db.conversations.find(x=>x.workspaceId===ws.id&&x.channel==='youtube'&&x.youtube&&x.youtube.threadId===thread.id);
+ if(!conv){
+  conv={id:uid('conv'),workspaceId:ws.id,userId:'yt:'+thread.id,username:cs.authorDisplayName||'YouTube',
+   channel:'youtube',accountKey:key,accountLabel:'YouTube '+(c.channelTitle||'canal'),unread:0,messages:[],
+   state:{campaignId:null,stepIndex:0,awaiting:null,data:{},tags:[]},createdAt:cs.publishedAt||now(),updatedAt:cs.publishedAt||now(),
+   youtube:{threadId:thread.id,commentId:top.id||'',videoId,authorChannelId:authorId,
+    videoTitle:(c.videoTitles&&c.videoTitles[videoId])||'',videoUrl:videoId?'https://www.youtube.com/watch?v='+videoId+'&lc='+encodeURIComponent(top.id||thread.id):''}};
+  db.conversations.unshift(conv);
+ }
+ conv.username=cs.authorDisplayName||conv.username;conv.accountKey=key;
+ conv.accountLabel='YouTube '+(c.channelTitle||'canal');
+ conv.youtube={...(conv.youtube||{}),threadId:thread.id,commentId:top.id||(conv.youtube&&conv.youtube.commentId)||'',
+  videoId:videoId||(conv.youtube&&conv.youtube.videoId)||'',authorChannelId:authorId,
+  videoTitle:(c.videoTitles&&c.videoTitles[videoId])||(conv.youtube&&conv.youtube.videoTitle)||'',
+  videoUrl:videoId?'https://www.youtube.com/watch?v='+videoId+'&lc='+encodeURIComponent(top.id||thread.id):((conv.youtube&&conv.youtube.videoUrl)||'')};
+ const known=new Set(conv.messages.map(m=>m.externalId).filter(Boolean));
+ let freshIncoming=[];
+ for(const m of youtubeThreadMessages(ws,thread)){
+  if(known.has(m.externalId))continue;
+  conv.messages.push(m);known.add(m.externalId);
+  if(m.from==='user')freshIncoming.push(m);
+ }
+ conv.messages.sort((a,b)=>String(a.at).localeCompare(String(b.at)));
+ if(conv.messages.length)conv.updatedAt=conv.messages[conv.messages.length-1].at||conv.updatedAt;
+ if(freshIncoming.length){
+  conv.unread=(conv.unread||0)+freshIncoming.length;
+  if(opts.notify){
+   const last=freshIncoming[freshIncoming.length-1];
+   recordEvent(ws.id,'comment','▶️ YouTube: novo comentário de '+(last.authorName||conv.username),
+    String(last.text||'').slice(0,180)+(conv.youtube.videoTitle?' · '+conv.youtube.videoTitle:''),
+    'youtube',{conversationId:conv.id,section:'inbox'});
+  }
+ }
+ return {conv,freshIncoming:freshIncoming.length};
+}
+async function youtubeSyncInbox(ws){
+ const c=youtubeCfg(ws);const out={threads:0,newComments:0};
+ if(!c.token||!c.channelId)return out;
+ const params=new URLSearchParams({part:'snippet,replies',order:'time',maxResults:'50',
+  textFormat:'plainText',allThreadsRelatedToChannelId:c.channelId});
+ youtubeQuota(ws,1);
+ const data=await youtubeApi(ws,'/commentThreads?'+params.toString());
+ c.lastPollAt=now();c.lastError='';
+ const threads=data.items||[];
+ const missing=[...new Set(threads.map(t=>(t.snippet||{}).videoId).filter(Boolean))]
+  .filter(id=>!(c.videoTitles&&c.videoTitles[id])).slice(0,50);
+ if(missing.length){
+  try{youtubeQuota(ws,1);
+   const vd=await youtubeApi(ws,'/videos?part=snippet&id='+encodeURIComponent(missing.join(',')));
+   c.videoTitles=c.videoTitles||{};
+   for(const v of (vd.items||[]))c.videoTitles[v.id]=(v.snippet&&v.snippet.title)||'';
+   const keys=Object.keys(c.videoTitles);if(keys.length>300)for(const k of keys.slice(0,keys.length-300))delete c.videoTitles[k];
+  }catch(e){/* título é enfeite: inbox segue sem ele */}
+ }
+ const baseline=!c.inboxInitializedAt;
+ for(const thread of threads.slice().reverse()){
+  const r=upsertYoutubeConversation(ws,thread,{notify:!baseline});
+  if(r){out.threads++;out.newComments+=r.freshIncoming}
+ }
+ if(baseline)c.inboxInitializedAt=now();
+ saveDb();return out;
+}
 async function youtubePollWorkspace(ws,manual){
- const c=youtubeCfg(ws); const out={checked:0,matched:0,replied:0,skipped:0,rules:0};
- if(!c.enabled&&!manual)return out;
+ const c=youtubeCfg(ws); const out={checked:0,matched:0,replied:0,skipped:0,rules:0,inboxThreads:0,newComments:0};
  if(automationsBlocked(ws))return out;
  if(!youtubePlanAllowed(ws)){if(manual)throw new Error(youtubePlanError());return out}
- if(!c.consentAt)throw new Error('Ligue a automação marcando o consentimento explícito primeiro.');
+ if(c.token&&c.channelId){
+  const inbox=await youtubeSyncInbox(ws);
+  out.inboxThreads=inbox.threads;out.newComments=inbox.newComments;
+ }
+ if(!c.enabled&&!manual)return out;
+ if(!c.consentAt){if(manual)throw new Error('Ligue a automação marcando o consentimento explícito primeiro.');return out}
  c.rules=normalizeYoutubeRules(c);
  const rules=c.rules.filter(r=>r.enabled&&r.keyword&&r.linkUrl);
- if(!rules.length)throw new Error('Informe ao menos uma regra do YouTube com palavra-chave e link do material.');
+ if(!rules.length){if(manual)throw new Error('Informe ao menos uma regra do YouTube com palavra-chave e link do material.');return out}
  youtubeQuota(ws,0);
  const daily=Math.min(100,Math.max(1,Number(c.dailyLimit)||50));
  if((Number(c.repliesToday)||0)>=daily){c.lastError='Limite diário de respostas atingido ('+daily+').';saveDb();return out}
@@ -1107,7 +1190,7 @@ async function youtubePollWorkspace(ws,manual){
  const ordered=[...rules].sort((a,b)=>(b.videoId?1:0)-(a.videoId?1:0));
  for(const rule of ordered){
   if(out.replied>=5||(Number(c.repliesToday)||0)>=daily)break;
-  const params=new URLSearchParams({part:'snippet',order:'time',maxResults:'50',textFormat:'plainText'});
+  const params=new URLSearchParams({part:'snippet,replies',order:'time',maxResults:'50',textFormat:'plainText'});
   const ruleVideo=youtubeVideoId(rule.videoId||'');
   if(ruleVideo)params.set('videoId',ruleVideo);else if(c.channelId)params.set('allThreadsRelatedToChannelId',c.channelId);else throw new Error('Conecte o canal ou informe o vídeo.');
   youtubeQuota(ws,1);out.rules++;
@@ -1117,6 +1200,7 @@ async function youtubePollWorkspace(ws,manual){
    const sn=thread.snippet||{},top=sn.topLevelComment||{},cs=top.snippet||{};
    const commentId=top.id||thread.id,videoId=sn.videoId||ruleVideo||'',authorId=(cs.authorChannelId&&cs.authorChannelId.value)||'';
    out.checked++;
+   const inboxConv=upsertYoutubeConversation(ws,thread,{videoId,notify:Boolean(c.inboxInitializedAt)});
    if(!commentId||processed.has(commentId)||authorId===c.channelId){out.skipped++;continue}
    if(ruleVideo&&videoId&&videoId!==ruleVideo){out.skipped++;continue}
    if(!youtubeKeywordMatch(cs.textOriginal||cs.textDisplay||'',rule.keyword)){out.skipped++;continue}
@@ -1131,9 +1215,13 @@ async function youtubePollWorkspace(ws,manual){
    youtubeQuota(ws,50);
    const created=await youtubeApi(ws,'/comments?part=snippet',{method:'POST',body:{snippet:{parentId:thread.id,textOriginal:text.slice(0,900)}}});
    c.processed.push({commentId,threadId:thread.id,replyId:created.id||'',authorChannelId:authorId,authorName:cs.authorDisplayName||'',videoId,ruleId:rule.id,keyword:rule.keyword,replied:true,at:now()});
+   if(inboxConv&&inboxConv.conv&&!inboxConv.conv.messages.some(m=>m.externalId===(created.id||''))){
+    inboxConv.conv.messages.push({externalId:created.id||'',from:'bot',text,at:now(),authorName:c.channelTitle||'YouTube',buttons:[]});
+    inboxConv.conv.updatedAt=now();inboxConv.conv.unread=0;
+   }
    processed.add(commentId);authorVideoRule.add(authorId+'|'+videoId+'|'+rule.id);
    c.repliesToday=(Number(c.repliesToday)||0)+1;c.lastReplyAt=now();out.replied++;
-   recordEvent(ws.id,'comment','YouTube: palavra-chave '+rule.keyword,'Respondi '+(cs.authorDisplayName||'um comentário')+' com o link da regra '+(rule.name||rule.keyword)+'.','youtube',{section:'integrations'});
+   recordEvent(ws.id,'comment','▶️ YouTube: palavra-chave '+rule.keyword,'Respondi '+(cs.authorDisplayName||'um comentário')+' com o link da regra '+(rule.name||rule.keyword)+'.','youtube',{section:'inbox',conversationId:inboxConv&&inboxConv.conv?inboxConv.conv.id:''});
    audit(null,'youtube.comment_replied','Resposta automática no YouTube para comentário com '+rule.keyword+' no vídeo '+videoId+' (regra '+(rule.name||rule.id)+').',ws.id);
    if(out.replied<5)await new Promise(r=>setTimeout(r,2000));
   }
@@ -1143,7 +1231,7 @@ async function youtubePollWorkspace(ws,manual){
 let youtubePolling=false;
 async function runYoutubePoll(){
  if(youtubePolling)return;youtubePolling=true;
- try{for(const ws of db.workspaces||[]){const c=youtubeCfg(ws);if(c.enabled&&c.token){try{await youtubePollWorkspace(ws,false)}catch(e){c.lastError=String(e.message||e).slice(0,300);saveDb();console.error('[youtube]',ws.slug,e.message)}}}}
+ try{for(const ws of db.workspaces||[]){const c=youtubeCfg(ws);if(c.token&&c.channelId){try{await youtubePollWorkspace(ws,false)}catch(e){c.lastError=String(e.message||e).slice(0,300);saveDb();console.error('[youtube]',ws.slug,e.message)}}}}
  finally{youtubePolling=false}
 }
 
@@ -1648,6 +1736,20 @@ async function sendChannelMessage(workspace, conv, text) {
       const data = await res.json().catch(() => ({}));
       return res.ok ? { ok: true }
         : { ok: false, httpStatus: 400, error: friendlyMetaError('messenger', data, res.status) };
+    }
+    if (conv.channel === 'youtube') {
+      const threadId = conv.youtube && conv.youtube.threadId;
+      if (!threadId) return { ok: false, httpStatus: 400, error: 'Este comentário do YouTube não tem o fio (thread) para responder. Atualize a caixa de entrada e tente de novo.' };
+      if (!youtubePlanAllowed(workspace)) return { ok: false, httpStatus: 403, error: youtubePlanError() };
+      try {
+        youtubeQuota(workspace, 50);
+        const created = await youtubeApi(workspace, '/comments?part=snippet',
+          { method: 'POST', body: { snippet: { parentId: threadId, textOriginal: String(text).slice(0, 900) } } });
+        saveDb();
+        return { ok: true, externalId: created.id || '' };
+      } catch (e) {
+        return { ok: false, httpStatus: 400, error: 'YouTube recusou a resposta: ' + e.message };
+      }
     }
     if (conv.channel === 'simulador') return { ok: true, simulated: true };
     const igKey0 = conversationAccountKey(conv, workspace);
@@ -2402,6 +2504,12 @@ function channelAccounts(workspace) {
       label: '@' + (a.username || a.accountId), detail: 'Instagram',
       primary: Boolean(a.primary), paused: Boolean(a.paused), profilePictureUrl: a.profilePictureUrl || '' });
   }
+  const yt = getIntegrations(workspace).youtube;
+  if (yt && yt.token && yt.channelId) {
+    out.push({ key: accountKeyOf('youtube', yt.channelId), channel: 'youtube', id: String(yt.channelId),
+      label: yt.channelTitle || 'Canal do YouTube', detail: 'YouTube — comentários',
+      primary: true, paused: false, profilePictureUrl: '' });
+  }
   for (const pg of facebookPagesOf(workspace)) {
     out.push({ key: accountKeyOf('messenger', pg.id), channel: 'messenger', id: String(pg.id),
       label: pg.name || ('Página ' + pg.id), detail: 'Facebook / Messenger',
@@ -2422,12 +2530,12 @@ function conversationAccountKey(conv, workspace) {
 }
 function accountLabelOf(workspace, key) {
   const found = channelAccounts(workspace).find((a) => a.key === key);
-  if (found) return (found.channel === 'whatsapp' ? 'WhatsApp ' : found.channel === 'instagram' ? '' : 'Messenger ') + found.label;
+  if (found) return (found.channel === 'whatsapp' ? 'WhatsApp ' : found.channel === 'instagram' ? '' : found.channel === 'youtube' ? 'YouTube ' : 'Messenger ') + found.label;
   return key && key.startsWith('simulador') ? 'Simulador' : 'Conta principal';
 }
 function sanitizeAccountKeys(input, workspace) {
   if (!Array.isArray(input)) return [];
-  const valid = new Set(channelAccounts(workspace).filter((a) => !a.paused).map((a) => a.key));
+  const valid = new Set(channelAccounts(workspace).filter((a) => !a.paused && a.channel !== 'youtube').map((a) => a.key));
   return [...new Set(input.map((x) => String(x || '').trim()).filter((x) => valid.has(x)))].slice(0, 9);
 }
 function accountKeysAllow(keys, key) {
@@ -5117,7 +5225,7 @@ function publicConversation(conv, full, workspace) {
     lastMessage: conv.messages.length ? conv.messages[conv.messages.length - 1] : null,
     campaignId: conv.state.campaignId, tags: conv.state.tags || [],
     humanTakeover: Boolean(conv.humanTakeover), goalReached: conv.goalReached || null,
-    assignment: publicAssignment(conv),
+    assignment: publicAssignment(conv), youtube: conv.youtube || null,
   };
   if (full) base.messages = conv.messages;
   return base;
@@ -9391,7 +9499,7 @@ async function handleApi(req, res, url) {
       const acct = channelAccounts(workspace).find(x=>x.key===chosenKey&&!x.paused);
       if (!acct) return sendJson(res,400,{ok:false,error:'Canal/conta escolhido não está conectado.'});
       if (acct.channel !== conv.channel)
-        return sendJson(res,400,{ok:false,error:'Esta conversa é do '+(conv.channel==='whatsapp'?'WhatsApp':conv.channel)+'; escolha uma conta desse canal para responder nela.'});
+        return sendJson(res,400,{ok:false,error:'Esta conversa é do '+(conv.channel==='whatsapp'?'WhatsApp':conv.channel==='youtube'?'YouTube':conv.channel)+'; escolha uma conta desse canal para responder nela.'});
       const prevKey = conv.accountKey, prevLabel = conv.accountLabel;
       conv.accountKey = chosenKey; conv.accountLabel = accountLabelOf(workspace, chosenKey);
       sent = await sendChannelMessage(workspace, conv, text);
@@ -9406,7 +9514,7 @@ async function handleApi(req, res, url) {
       return sendJson(res, sent.httpStatus || 400, { ok: false, error: sent.error || 'Não foi possível enviar. Tente de novo em instantes.' });
     }
     pushMessage(conv, 'bot', text);
-    if (conv.messages.length) { conv.messages[conv.messages.length-1].byUserName = user.name; conv.messages[conv.messages.length-1].accountLabel = conv.accountLabel || accountLabelOf(workspace, conversationAccountKey(conv,workspace)); }
+    if (conv.messages.length) { if (sent.externalId) conv.messages[conv.messages.length-1].externalId = sent.externalId; conv.messages[conv.messages.length-1].byUserName = user.name; conv.messages[conv.messages.length-1].accountLabel = conv.accountLabel || accountLabelOf(workspace, conversationAccountKey(conv,workspace)); }
     audit(user, 'conversation.reply', `Resposta manual enviada (${conv.channel}) em "${workspace.name}".`, workspace.id);
     saveDb();
     return sendJson(res, 200, { ok: true, conversation: publicConversation(conv, true, workspace) });
@@ -10568,17 +10676,17 @@ const PAGE = `<!doctype html>
   @media (max-width:640px){
     #helpPop{left:12px!important;right:12px;top:auto!important;bottom:12px;width:auto;max-height:72vh}
   }
-  #toast{position:fixed;right:18px;bottom:18px;z-index:60;background:var(--ink);
+  #toast{position:fixed;right:18px;bottom:18px;z-index:2147483001;background:var(--ink);
     color:#fff;font-weight:700;border-radius:12px;padding:13px 17px;box-shadow:0 10px 30px rgba(16,24,40,.25);
     opacity:0;transform:translateY(10px);pointer-events:none;transition:all .25s ease;max-width:min(420px,90vw)}
   #toast.show{opacity:1;transform:none}
-  .bell-wrap{position:relative;flex:none}
+  .bell-wrap{position:relative;flex:none;z-index:2147483000}
   .bell-btn{position:relative;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.2);color:#fff;
     border-radius:999px;width:42px;height:42px;font-size:18px;cursor:pointer;display:grid;place-items:center}
   .bell-btn:hover{background:rgba(255,255,255,.16)}
   .bell-badge{position:absolute;top:-5px;right:-5px;background:#dc2626;color:#fff;font-size:11px;font-weight:800;
     min-width:20px;height:20px;border-radius:999px;display:grid;place-items:center;padding:0 5px;border:2px solid #14213d}
-  .bell-panel{display:none;position:absolute;top:calc(100% + 10px);right:0;width:min(380px,92vw);z-index:120;
+  .bell-panel{display:none;position:absolute;top:calc(100% + 10px);right:0;width:min(380px,92vw);z-index:2147483000;
     background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:14px;
     box-shadow:0 22px 50px rgba(0,0,0,.35);overflow:hidden}
   .bell-panel.open{display:block}
@@ -10593,7 +10701,7 @@ const PAGE = `<!doctype html>
   .bell-item span{display:block;font-size:12.5px;color:var(--muted);margin-top:2px;line-height:1.45;word-break:break-word}
   .bell-foot{padding:11px 15px;border-top:1px solid var(--line);display:flex;flex-wrap:wrap;gap:8px;align-items:center}
   .bell-foot label{font-size:12.5px;color:var(--muted);display:flex;gap:5px;align-items:center;cursor:pointer}
-  #alertStack{position:fixed;right:18px;bottom:18px;z-index:130;display:flex;flex-direction:column;gap:10px;
+  #alertStack{position:fixed;right:18px;bottom:18px;z-index:2147483000;display:flex;flex-direction:column;gap:10px;
     width:min(360px,calc(100vw - 32px))}
   .alert-card{background:var(--panel);color:var(--text);border:1px solid var(--line);border-left:5px solid var(--accent);
     border-radius:14px;padding:14px 15px;box-shadow:0 18px 44px rgba(0,0,0,.30);animation:alertIn .25s ease}
@@ -11494,7 +11602,7 @@ const PAGE = `<!doctype html>
   .nav-item:hover{color:#fff;background:rgba(255,255,255,.07)}
   .nav-item.active{color:#0a0a0a;background:linear-gradient(92deg,#FF5500,#ff8a3d 58%,#CCFF00);font-weight:850}
   .collapse-btn{background:rgba(255,255,255,.06);border-color:var(--line);color:#EDEDF0}
-  .main .topbar{background:rgba(8,8,11,.86);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);
+  .main .topbar{position:relative;z-index:2147482000;background:rgba(8,8,11,.86);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);
     border-bottom:1px solid rgba(255,85,0,.45);color:#F4F4F5}
   .main .topbar .crumb,.user-email,.ws-picker-text small{color:#A1A1AA}
   .ws-picker-btn,.bell-btn,.user-chip{background:rgba(255,255,255,.06);border-color:var(--line);color:#F4F4F5}
@@ -12029,7 +12137,7 @@ var HELP_VARS={};
 var HELP_TEXTS={
 'campanhas':{t:'Campanhas e fluxos',h:'<p>Cada campanha espera uma palavra-chave no direct ou num comentário e conduz a conversa passo a passo até virar lead.</p><ul><li><strong>Editor visual:</strong> arraste os cards e ligue as setinhas.</li><li><strong>Editar fluxo:</strong> o mesmo fluxo em lista.</li><li>Pausar não apaga nada: a campanha só para de responder.</li></ul><p>Teste antes no Simulador para ver a conversa como o seguidor vê.</p>'},
 'editor-fluxo':{t:'Editor visual de fluxos',h:'<p>Arraste os cards para organizar. Para ligar um passo ao próximo, clique no círculo de saída do card e depois no card de destino.</p><p>Clique num card para editar o conteúdo dele ao lado. Use <strong>Expandir editor</strong> para trabalhar em tela cheia e <strong>Esc</strong> para sair.</p><p>Passos úteis: mensagem com botões, coletar nome/WhatsApp/e-mail, tag, link, WhatsApp, webhook, planilha, CRM, agente de IA e agendamento.</p>'},
-'inbox':{t:'Caixa de entrada',h:'<p>Escolha a conta no seletor para ver só a caixa daquele número de WhatsApp, @ do Instagram ou Página do Facebook, ou veja todas juntas.</p><p>Ao <strong>assumir uma conversa</strong>, a IA e os fluxos automáticos pausam nela e você responde manualmente pelo mesmo canal. Devolva para a automação quando terminar.</p>'},
+'inbox':{t:'Caixa de entrada',h:'<p>Escolha a conta no seletor para ver só a caixa daquele número de WhatsApp, @ do Instagram, Página do Facebook ou canal do YouTube (comentários dos vídeos), ou veja todas juntas. Responder num comentário do YouTube publica a resposta no próprio comentário.</p><p>Ao <strong>assumir uma conversa</strong>, a IA e os fluxos automáticos pausam nela e você responde manualmente pelo mesmo canal. Devolva para a automação quando terminar.</p>'},
 'reunioes':{t:'Reuniões agendadas',h:'<p>Reuniões marcadas pelo agente de IA nas conversas e as criadas manualmente ficam aqui, com calendário, link para participar e o lead.</p><p><strong>Google Agenda:</strong> use <strong>Adicionar ao Google Agenda</strong> ou baixe o arquivo <strong>.ics</strong> em cada reunião. Ainda não há sincronização automática de ida e volta sem conectar sua conta Google; cada reunião ganha uma sala de vídeo própria e estável criada automaticamente (quem tem o link entra, sem conta); o link de agendamento configurado em Integrações → Calendário fica separado e serve para consultar ocupados. Para sala Google Meet com gravação na conta Google, será preciso conectar o Google no futuro.</p><p>Você recebe alerta 1 hora antes e no horário. O participante recebe lembrete automático por WhatsApp/mensagem e e-mail (configurável na tela Reuniões, padrão 1h e 15min antes, com o link da sala). WhatsApp fora da janela de 24h só sai com template aprovado configurado; e-mail só sai pelo SMTP individual deste cliente (Integrações → E-mail SMTP) — sem ele, fica registrado no card e o WhatsApp segue normal.</p>'},
 'leads':{t:'Leads capturados',h:'<p>Quem deixou nome, WhatsApp ou e-mail nas conversas aparece aqui, com a rede de origem.</p><p>Arraste os cards entre as colunas conforme o atendimento avança. Clique num card para ver a ficha completa, o histórico da conversa e suas anotações.</p>'},
 'vendas':{t:'Vendas pelo chat',h:'<p>Cadastre os produtos aqui. Na conversa, o agente apresenta o catálogo e, ao fechar o pedido, gera o Pix usando a <strong>sua chave do Asaas</strong> (Integrações → Asaas) e o dinheiro cai direto na sua conta.</p><p>Quando o cliente paga, o pedido é marcado como pago, o lead vai para <strong>Ganho</strong> e você recebe um alerta.</p><p>Sem a chave do Asaas configurada, o agente apresenta o catálogo mas não gera o Pix.</p>'},
@@ -12657,7 +12765,7 @@ function showAlertCard(ev){
   var card=document.createElement('div');
   card.className='alert-card'+(isImportantEvent(ev)?' important':'');
   card.id='alert-'+ev.id;
-  var openLabel=ev.section==='meetings'?'Abrir reuniões':(ev.section==='leads'?'Abrir lead':(ev.section==='sales'?'Abrir vendas':'Abrir conversa'));
+  var openLabel=ev.section==='meetings'?'Abrir reuniões':(ev.section==='leads'?'Abrir lead':(ev.section==='sales'?'Abrir vendas':(ev.channel==='youtube'?'Abrir na caixa de entrada':'Abrir conversa')));
   card.innerHTML='<button class="alert-close" title="Fechar" onclick="dismissAlertCard(\\''+ev.id+'\\')">✕</button>'
     +'<b>'+esc(ev.title)+'</b>'
     +(ev.detail?'<p>'+esc(ev.detail)+'</p>':'')
@@ -12685,8 +12793,9 @@ function openEvent(id){
   var panel=document.getElementById('bellPanel');if(panel)panel.classList.remove('open');
   markEventsRead([id]);
   if(!ev)return;
-  go(ev.section||'inbox');
-  if(ev.section==='inbox'&&ev.conversationId){
+  var dest=(ev.channel==='youtube')?'inbox':(ev.section||'inbox');
+  go(dest);
+  if(dest==='inbox'&&ev.conversationId){
     setTimeout(function(){openConversation(ev.conversationId).catch(function(){})},450);
   }else if(ev.section==='leads'&&ev.leadId){
     setTimeout(function(){try{openLead(ev.leadId)}catch(e){}},650);
@@ -12867,10 +12976,10 @@ async function viewDashboard(el){
     +'</div></div>';
 }
 
-function accountIcon(ch){return ch==='whatsapp'?'🟢':ch==='instagram'?'📷':ch==='messenger'?'💬':'🧪'}
+function accountIcon(ch){return ch==='whatsapp'?'🟢':ch==='instagram'?'📷':ch==='messenger'?'💬':ch==='youtube'?'▶️':'🧪'}
 function accountDisplay(a){
   if(!a)return 'Todas as contas';
-  return accountIcon(a.channel)+' '+(a.channel==='whatsapp'?'WhatsApp ':'')+a.label+(a.primary?' (principal)':'')+(a.paused?' — pausada pelo plano':'');
+  return accountIcon(a.channel)+' '+(a.channel==='whatsapp'?'WhatsApp ':a.channel==='youtube'?'YouTube ':'')+a.label+(a.primary?' (principal)':'')+(a.paused?' — pausada pelo plano':'');
 }
 function accountBadges(keys){
   var all=state.channelAccounts||[];
@@ -12881,7 +12990,7 @@ function accountBadges(keys){
   }).join(' ');
 }
 function accountPickerHtml(selected,onchangeName){
-  var all=state.channelAccounts||[];
+  var all=(state.channelAccounts||[]).filter(function(a){return a.channel!=='youtube'});
   if(!all.length)return '<p class="muted">Nenhuma conta conectada ainda. Conecte WhatsApp/Instagram para escolher onde roda.</p>';
   return '<label>Contas onde esta automação roda '+infoBtn('campanhas')+'</label>'
     +'<p class="muted" style="margin:4px 0 8px">Nenhuma marcada = roda em todas as contas. Marque só os números/@ que devem responder.</p>'
@@ -13331,7 +13440,7 @@ async function viewInbox(el){
   el.innerHTML='<h1>'+esc(title)+' '+infoBtn('inbox')+'</h1>'
     +'<p class="subtitle">'+(selected
       ?'Você está olhando só as conversas desta conta. Responder aqui sai por ela.'
-      :'Todas as conversas deste espaço. Escolha uma conta para ver a caixa exclusiva dela.')+'</p>'
+      :'Todas as conversas deste espaço — WhatsApp, Instagram, Messenger e comentários do YouTube. Escolha uma conta para ver a caixa exclusiva dela.')+'</p>'
     +'<div class="card" style="margin-bottom:16px"><div style="display:flex;gap:10px;flex-wrap:wrap;align-items:end">'
     +'<div style="flex:1;min-width:min(320px,100%)"><label>Conta / número</label>'
     +'<select onchange="setInboxAccount(this.value)" style="margin:0">'
@@ -13352,7 +13461,7 @@ async function viewInbox(el){
           +' data-key="'+esc(a.key)+'" onclick="setInboxAccount(this.dataset.key)">'
           +(a.profilePictureUrl?'<img src="'+esc(a.profilePictureUrl)+'" alt="" style="width:18px;height:18px;border-radius:50%;vertical-align:-4px;margin-right:5px;object-fit:cover">':'')
           +esc(accountDisplay(a))+(a.unread?' · '+a.unread:'')+'</button>';
-      }).join('')+'</div>':'<p class="muted" style="margin:10px 0 0">Nenhuma conta de WhatsApp/Instagram conectada ainda.</p>')
+      }).join('')+'</div>':'<p class="muted" style="margin:10px 0 0">Nenhuma conta conectada ainda. Conecte WhatsApp, Instagram ou o canal do YouTube em Integrações.</p>')
     +'</div>'
     +(d.queueCount?'<div class="banner" style="margin-bottom:14px">🙋 <strong>'+d.queueCount+' conversa(s) aguardando atendimento</strong> na fila. Abra e clique em <strong>Aceitar conversa</strong> para atender com exclusividade.</div>':'')
     +'<div class="card">'
@@ -13363,7 +13472,7 @@ async function viewInbox(el){
             +(c.unread?' <span class="badge warn">'+c.unread+' nova(s)</span>':'')
              +(c.assignment&&c.assignment.status==='scheduled'?' <span class="badge warn">🕐 '+(c.assignment.departmentName?esc(c.assignment.departmentName)+' fechado':'setor fechado')+' · abre '+esc(c.assignment.nextOpenLabel||'na abertura')+'</span>':c.assignment&&c.assignment.status==='queued'?' <span class="badge warn">🙋 fila'+(c.assignment.departmentName?' · '+esc(c.assignment.departmentName):'')+' — aceitar</span>':c.assignment&&c.assignment.status==='assigned'?' <span class="badge ok">com '+esc(c.assignment.assignedUserName||'atendente')+'</span>':c.humanTakeover?' <span class="badge warn">humano</span>':'')+(c.goalReached?' <span class="badge ok">meta ✓</span>':'')+'</td>'
             +'<td><span class="badge neutral">'+esc(c.accountLabel||channelLabel(c.channel))+'</span></td>'
-            +'<td>'+esc(c.lastMessage?c.lastMessage.text:'')+'</td>'
+            +'<td>'+esc(c.lastMessage?c.lastMessage.text:'')+(c.channel==='youtube'&&c.youtube&&c.youtube.videoTitle?'<div class="muted" style="font-size:12px">▶️ '+esc(c.youtube.videoTitle)+'</div>':'')+'</td>'
             +'<td>'+(c.tags||[]).map(function(t){return '<span class="tag">'+esc(t)+'</span>'}).join('')+'</td>'
             +'<td class="muted">'+fmtDate(c.updatedAt)+'</td></tr>'}).join('')+'</table></div>'
       : '<div class="empty"><div class="big">✉</div><h2>Nenhuma conversa nesta caixa</h2><p>Quando alguém chamar nesta conta, a conversa aparece aqui.</p></div>')
@@ -13377,7 +13486,7 @@ function setInboxAccount(key){
 async function openConversation(id){
   var d=await api(scoped('/api/conversations/'+id));var c=d.conversation;
   var qr=state.quickReplies||[];
-  document.getElementById('convDetail').innerHTML='<div class="card"><div class="row"><div><h2>@'+esc(c.username||'desconhecido')
+  document.getElementById('convDetail').innerHTML='<div class="card"><div class="row"><div><h2>'+(c.channel==='instagram'?'@':'')+esc(c.username||'desconhecido')
     +' <span class="badge neutral">'+esc(c.accountLabel||channelLabel(c.channel))+'</span>'
     +(c.humanTakeover?' <span class="badge warn">atendimento humano</span>':'')
     +(c.goalReached?' <span class="badge ok">meta atingida ✓</span>':'')+'</h2></div>'
@@ -13570,9 +13679,10 @@ async function openConversation(id,silent){
     +team.filter(function(u){return u.active!==false&&u.clientRole!=='viewer'&&u.id!==me.id})
       .map(function(u){return '<option value="user:'+u.id+'">'+esc(u.name)+(u.departmentName?' ('+esc(u.departmentName)+')':'')+'</option>'}).join('')
     +'</select> <button class="btn ghost small" onclick="transferConversation(\\''+c.id+'\\')">Transferir</button>';
- document.getElementById('convDetail').innerHTML='<div class="card"><div class="row"><div><h2>@'+esc(c.username||'desconhecido')
+ document.getElementById('convDetail').innerHTML='<div class="card"><div class="row"><div><h2>'+(c.channel==='instagram'?'@':'')+esc(c.username||'desconhecido')
   +' <span class="badge neutral">'+esc(c.accountLabel||channelLabel(c.channel))+'</span> '+assignmentBadge(c)
   +(c.goalReached?' <span class="badge ok">meta atingida ✓</span>':'')+'</h2>'
+  +(c.channel==='youtube'&&c.youtube?'<p class="muted" style="margin:4px 0">▶️ Comentário no vídeo '+(c.youtube.videoTitle?'<strong>'+esc(c.youtube.videoTitle)+'</strong>':'do canal')+(c.youtube.videoUrl?' · <a href="'+esc(c.youtube.videoUrl)+'" target="_blank" rel="noopener">ver no YouTube</a>':'')+'</p>':'')
   +(a.reason?'<p class="muted" style="margin:4px 0">'+esc(a.reason)+'</p>':'')
   +(a.status==='scheduled'?'<p class="warn">🕐 Setor '+(a.departmentName?esc(a.departmentName):'')+' fechado agora · fila humana abre '+esc(a.nextOpenLabel||'na abertura')+'. O agente continua atendendo informações e produtos até lá; o alerta da equipe sai na abertura.</p>':'')
   +(others?'<p class="warn">👀 '+esc(a.assignedUserName||'Outra pessoa')+' está atendendo. Você acompanha em tempo real; só quem assumiu responde.</p>':'')
@@ -13598,7 +13708,7 @@ async function openConversation(id,silent){
     :'<span class="muted" style="margin-left:8px">Respondendo por '+esc(c.accountLabel||channelLabel(c.channel))+'</span>')
   +'</div>'
   +'<div style="display:flex;gap:9px;margin-top:10px;flex-wrap:wrap;align-items:flex-end">'
-  +'<textarea id="convReply" rows="4" maxlength="4096" placeholder="'+(others?'Aguardando '+esc(a.assignedUserName||'quem assumiu')+' responder…':'Responder como '+esc(me.name)+' por '+esc(c.accountLabel||channelLabel(c.channel))+'… (Ctrl+Enter envia)')+'" '
+  +'<textarea id="convReply" rows="4" maxlength="4096" placeholder="'+(others?'Aguardando '+esc(a.assignedUserName||'quem assumiu')+' responder…':c.channel==='youtube'?'Responder publicamente neste comentário do YouTube… (Ctrl+Enter envia)':'Responder como '+esc(me.name)+' por '+esc(c.accountLabel||channelLabel(c.channel))+'… (Ctrl+Enter envia)')+'" '
   +'style="flex:1;min-width:min(320px,100%);resize:vertical" '+(others?'disabled':'')
   +' onkeydown="if(event.key===\\'Enter\\'&&(event.ctrlKey||event.metaKey))sendConvReply(\\''+c.id+'\\')">'+esc(draft)+'</textarea>'
   +'<button class="btn" '+(others?'disabled':'')+' onclick="sendConvReply(\\''+c.id+'\\')">Enviar</button></div>'
@@ -13624,7 +13734,7 @@ var LEAD_STAGES=[['novo','Novo','#FF7A1A'],['em_atendimento','Em atendimento','#
   ['ganho','Ganho','#8AFFC1'],['perdido','Perdido','#FF9B9B']];
 function channelLabel(c){
   return {whatsapp:'🟢 WhatsApp',instagram:'📷 Instagram',direct:'📷 Instagram direct',
-    comment:'📷 Comentário Instagram',messenger:'💬 Messenger Facebook',simulator:'🧪 Simulador'}[c]||('🌐 '+(c||'Site'));
+    comment:'📷 Comentário Instagram',messenger:'💬 Messenger Facebook',youtube:'▶️ YouTube',simulator:'🧪 Simulador'}[c]||('🌐 '+(c||'Site'));
 }
 
 /* ===== Reuniões ===== */
