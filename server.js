@@ -150,7 +150,7 @@ function emptyIntegrations() {
     crm: { url: '', provider: '' },
     asaas: { apiKey: '', environment: 'sandbox', webhookToken: '' },
     googlePlaces: { apiKey: '' },
-    youtube: { enabled:false, consentAt:null, clientId:'', googleClientSecret:'', token:'', accessToken:'', accessExpiresAt:0, channelId:'', channelTitle:'', connectedAt:null, keyword:'ABELHA', videoId:'', linkUrl:'', replyText:'Olá, {nome}! Aqui está o material que você pediu: {link}', dailyLimit:50, processed:[], quotaDate:'', quotaUnits:0, repliesDate:'', repliesToday:0, lastPollAt:null, lastReplyAt:null, lastError:'' },
+    youtube: { enabled:false, consentAt:null, clientId:'', googleClientSecret:'', token:'', accessToken:'', accessExpiresAt:0, channelId:'', channelTitle:'', connectedAt:null, keyword:'ABELHA', videoId:'', linkUrl:'', replyText:'Olá, {nome}! Aqui está o material que você pediu: {link}', dailyLimit:50, rules:[], processed:[], quotaDate:'', quotaUnits:0, repliesDate:'', repliesToday:0, lastPollAt:null, lastReplyAt:null, lastError:'' },
     emailSmtp: { host: '', port: 587, secure: false, user: '', pass: '', from: '' },
     messaging: { whatsappEnabled: true },
     quickReplies: ['Olá! Como posso ajudar?', 'Obrigado pelo contato! Já te respondo.', 'Pode me passar seu WhatsApp com DDD?'],
@@ -199,6 +199,14 @@ function normalizeMeetingReminderSettings(raw) {
     templateName: String(raw.templateName || '').trim().slice(0, 120),
     templateLanguage: String(raw.templateLanguage || 'pt_BR').trim().slice(0, 20) || 'pt_BR' };
 }
+function normalizeYoutubeRules(raw){
+ const y=raw&&typeof raw==='object'?raw:{};
+ const clean=(r,i)=>({id:String(r.id||('yt-rule-'+(i+1))).slice(0,60),name:String(r.name||'').slice(0,100),enabled:r.enabled!==false,
+  keyword:String(r.keyword||'').trim().toUpperCase().slice(0,40),videoId:String(r.videoId||'').trim().slice(0,80),
+  linkUrl:String(r.linkUrl||'').trim().slice(0,1000),replyText:String(r.replyText||'Olá, {nome}! Aqui está o material que você pediu: {link}').slice(0,900)});
+ if(Array.isArray(y.rules)&&y.rules.length)return y.rules.slice(0,30).map(clean).filter(r=>r.keyword);
+ return [clean({id:'yt-rule-geral',name:y.videoId?'Vídeo específico':'Canal todo',enabled:true,keyword:y.keyword||'ABELHA',videoId:y.videoId||'',linkUrl:y.linkUrl||'',replyText:y.replyText},0)];
+}
 function normalizeIntegrations(raw) {
   const base = emptyIntegrations();
   if (!raw || typeof raw !== 'object') return base;
@@ -214,7 +222,7 @@ function normalizeIntegrations(raw) {
     meetingReminders: normalizeMeetingReminderSettings(raw.meetingReminders),
     asaas: { ...base.asaas, ...(raw.asaas || {}) },
     googlePlaces: { ...base.googlePlaces, ...(raw.googlePlaces || {}) },
-    youtube: { ...base.youtube, ...(raw.youtube || {}), processed:Array.isArray(raw.youtube&&raw.youtube.processed)?raw.youtube.processed.slice(-1000):[] },
+    youtube: { ...base.youtube, ...(raw.youtube || {}), rules:normalizeYoutubeRules(raw.youtube), processed:Array.isArray(raw.youtube&&raw.youtube.processed)?raw.youtube.processed.slice(-1000):[] },
     emailSmtp: { ...base.emailSmtp, ...(raw.emailSmtp || {}) },
     messaging: { whatsappEnabled: !(raw.messaging && raw.messaging.whatsappEnabled === false) },
     quickReplies: Array.isArray(raw.quickReplies) ? raw.quickReplies.map((q) => String(q).slice(0, 500)).slice(0, 20) : base.quickReplies,
@@ -252,7 +260,7 @@ function publicIntegrations(workspace) {
       embedded: { appId: META_APP_ID, configId: META_WHATSAPP_CONFIG_ID,
         configured: Boolean(META_APP_ID && META_WHATSAPP_CONFIG_ID) },
       configured: Boolean(it.whatsapp.phoneNumberId && it.whatsapp.token) },
-    accountLimits: planAccountLimits(workspace),
+    accountLimits: planAccountLimits(workspace), youtube: { planAllowed: youtubePlanAllowed(workspace), connected: Boolean(youtubeCfg(workspace).token && youtubeCfg(workspace).channelId), channelTitle: youtubeCfg(workspace).channelTitle || '' },
     whatsappNumbers: (it.whatsappNumbers || []).map((n) => ({ id: n.id, label: n.label || '', displayPhone: n.displayPhone || '', verifiedName: n.verifiedName || '', method: n.method || '', paused: Boolean(n.paused), primary: Boolean(n.primary),
       phoneNumberId: n.phoneNumberId || '', wabaId: n.wabaId || '', hasToken: Boolean(n.token),
       configured: Boolean(n.phoneNumberId && n.token) })),
@@ -281,7 +289,7 @@ function publicIntegrations(workspace) {
       from: it.emailSmtp.from || '', hasPass: Boolean(it.emailSmtp.pass),
       configured: Boolean(it.emailSmtp.host && it.emailSmtp.from) },
     googlePlaces: { hasApiKey: Boolean(it.googlePlaces.apiKey), configured: Boolean(it.googlePlaces.apiKey) },
-    youtube: { enabled:Boolean(it.youtube.enabled), consentAt:it.youtube.consentAt||null, clientId:it.youtube.clientId||'', hasClientSecret:Boolean(it.youtube.googleClientSecret), connected:Boolean(it.youtube.token&&it.youtube.channelId), channelId:it.youtube.channelId||'', channelTitle:it.youtube.channelTitle||'', connectedAt:it.youtube.connectedAt||null, keyword:it.youtube.keyword||'ABELHA', videoId:it.youtube.videoId||'', linkUrl:it.youtube.linkUrl||'', replyText:it.youtube.replyText||'', dailyLimit:Number(it.youtube.dailyLimit)||50, quotaDate:it.youtube.quotaDate||'', quotaUnits:Number(it.youtube.quotaUnits)||0, repliesToday:it.youtube.repliesDate===youtubeQuotaDate()?Number(it.youtube.repliesToday)||0:0, lastPollAt:it.youtube.lastPollAt||null, lastReplyAt:it.youtube.lastReplyAt||null, lastError:it.youtube.lastError||'', redirectUri:(process.env.APP_URL||'https://automacoes.technedigital.com.br')+'/auth/youtube/callback', configured:Boolean(it.youtube.clientId&&it.youtube.googleClientSecret&&it.youtube.token), planAllowed:youtubePlanAllowed(workspace), planName:(workspacePlan(workspace)||{}).name||null, materials:publicMaterials(workspace), materialMaxBytes:MATERIAL_MAX_BYTES },
+    youtube: { enabled:Boolean(it.youtube.enabled), consentAt:it.youtube.consentAt||null, clientId:it.youtube.clientId||'', hasClientSecret:Boolean(it.youtube.googleClientSecret), connected:Boolean(it.youtube.token&&it.youtube.channelId), channelId:it.youtube.channelId||'', channelTitle:it.youtube.channelTitle||'', connectedAt:it.youtube.connectedAt||null, keyword:it.youtube.keyword||'ABELHA', videoId:it.youtube.videoId||'', linkUrl:it.youtube.linkUrl||'', replyText:it.youtube.replyText||'', dailyLimit:Number(it.youtube.dailyLimit)||50, rules:normalizeYoutubeRules(it.youtube), quotaDate:it.youtube.quotaDate||'', quotaUnits:Number(it.youtube.quotaUnits)||0, repliesToday:it.youtube.repliesDate===youtubeQuotaDate()?Number(it.youtube.repliesToday)||0:0, lastPollAt:it.youtube.lastPollAt||null, lastReplyAt:it.youtube.lastReplyAt||null, lastError:it.youtube.lastError||'', redirectUri:(process.env.APP_URL||'https://automacoes.technedigital.com.br')+'/auth/youtube/callback', configured:Boolean(it.youtube.clientId&&it.youtube.googleClientSecret&&it.youtube.token), planAllowed:youtubePlanAllowed(workspace), planName:(workspacePlan(workspace)||{}).name||null, materials:publicMaterials(workspace), materialMaxBytes:MATERIAL_MAX_BYTES },
     channelAccounts: channelAccounts(workspace),
     meetingReminders: normalizeMeetingReminderSettings(it.meetingReminders),
     calendar: { link: it.calendar.link, icalUrl: it.calendar.icalUrl || '', hasCalendlyToken: Boolean(it.calendar.calendlyToken), calendlyEventType: it.calendar.calendlyEventType || '', configured: Boolean(it.calendar.link || it.calendar.icalUrl || it.calendar.calendlyToken) },
@@ -1082,41 +1090,53 @@ async function youtubeApi(ws,path,opts={}){
  return d;
 }
 async function youtubePollWorkspace(ws,manual){
- const c=youtubeCfg(ws); const out={checked:0,matched:0,replied:0,skipped:0};
+ const c=youtubeCfg(ws); const out={checked:0,matched:0,replied:0,skipped:0,rules:0};
  if(!c.enabled&&!manual)return out;
  if(automationsBlocked(ws))return out;
  if(!youtubePlanAllowed(ws)){if(manual)throw new Error(youtubePlanError());return out}
  if(!c.consentAt)throw new Error('Ligue a automação marcando o consentimento explícito primeiro.');
- if(!c.linkUrl)throw new Error('Informe o link do e-book/material antes de ligar.');
+ c.rules=normalizeYoutubeRules(c);
+ const rules=c.rules.filter(r=>r.enabled&&r.keyword&&r.linkUrl);
+ if(!rules.length)throw new Error('Informe ao menos uma regra do YouTube com palavra-chave e link do material.');
  youtubeQuota(ws,0);
  const daily=Math.min(100,Math.max(1,Number(c.dailyLimit)||50));
  if((Number(c.repliesToday)||0)>=daily){c.lastError='Limite diário de respostas atingido ('+daily+').';saveDb();return out}
- const params=new URLSearchParams({part:'snippet',order:'time',maxResults:'50',textFormat:'plainText'});
- if(c.videoId)params.set('videoId',c.videoId);else if(c.channelId)params.set('allThreadsRelatedToChannelId',c.channelId);else throw new Error('Conecte o canal ou informe o vídeo.');
- youtubeQuota(ws,1);
- const data=await youtubeApi(ws,'/commentThreads?'+params.toString());
- c.lastPollAt=now();c.lastError='';
  const processed=new Set((c.processed||[]).map(x=>x.commentId));
- const authorVideo=new Set((c.processed||[]).filter(x=>x.replied).map(x=>x.authorChannelId+'|'+x.videoId));
- for(const thread of (data.items||[]).slice().reverse()){
-  const sn=thread.snippet||{},top=sn.topLevelComment||{},cs=top.snippet||{};
-  const commentId=top.id||thread.id,videoId=sn.videoId||c.videoId||'',authorId=(cs.authorChannelId&&cs.authorChannelId.value)||'';
-  out.checked++;
-  if(!commentId||processed.has(commentId)||authorId===c.channelId){out.skipped++;continue}
-  if(!youtubeKeywordMatch(cs.textOriginal||cs.textDisplay||'',c.keyword)){out.skipped++;continue}
-  out.matched++;
-  if(authorVideo.has(authorId+'|'+videoId)){c.processed.push({commentId,authorChannelId:authorId,videoId,replied:false,reason:'ja-respondido',at:now()});out.skipped++;continue}
+ const authorVideoRule=new Set((c.processed||[]).filter(x=>x.replied).map(x=>x.authorChannelId+'|'+x.videoId+'|'+(x.ruleId||'')));
+ // Specific-video rules first; a general rule never steals a comment that has a specific rule for that video+keyword.
+ const ordered=[...rules].sort((a,b)=>(b.videoId?1:0)-(a.videoId?1:0));
+ for(const rule of ordered){
   if(out.replied>=5||(Number(c.repliesToday)||0)>=daily)break;
-  const nome=String(cs.authorDisplayName||'').replace(/^@/,'').split(/\s+/)[0]||'';
-  let text=String(c.replyText||'Aqui está o material que você pediu: {link}').replaceAll('{nome}',nome).replaceAll('{link}',c.linkUrl).trim();
-  if(!text.includes(c.linkUrl))text+=' '+c.linkUrl;
-  youtubeQuota(ws,50);
-  const created=await youtubeApi(ws,'/comments?part=snippet',{method:'POST',body:{snippet:{parentId:thread.id,textOriginal:text.slice(0,900)}}});
-  c.processed.push({commentId,threadId:thread.id,replyId:created.id||'',authorChannelId:authorId,authorName:cs.authorDisplayName||'',videoId,replied:true,at:now()});
-  authorVideo.add(authorId+'|'+videoId);c.repliesToday=(Number(c.repliesToday)||0)+1;c.lastReplyAt=now();out.replied++;
-  recordEvent(ws.id,'comment','YouTube: palavra-chave '+c.keyword,'Respondi '+(cs.authorDisplayName||'um comentário')+' com o link configurado.','youtube',{section:'integrations'});
-  audit(null,'youtube.comment_replied','Resposta automática no YouTube para comentário com '+c.keyword+' no vídeo '+videoId+'.',ws.id);
-  if(out.replied<5)await new Promise(r=>setTimeout(r,2000));
+  const params=new URLSearchParams({part:'snippet',order:'time',maxResults:'50',textFormat:'plainText'});
+  const ruleVideo=youtubeVideoId(rule.videoId||'');
+  if(ruleVideo)params.set('videoId',ruleVideo);else if(c.channelId)params.set('allThreadsRelatedToChannelId',c.channelId);else throw new Error('Conecte o canal ou informe o vídeo.');
+  youtubeQuota(ws,1);out.rules++;
+  const data=await youtubeApi(ws,'/commentThreads?'+params.toString());
+  c.lastPollAt=now();c.lastError='';
+  for(const thread of (data.items||[]).slice().reverse()){
+   const sn=thread.snippet||{},top=sn.topLevelComment||{},cs=top.snippet||{};
+   const commentId=top.id||thread.id,videoId=sn.videoId||ruleVideo||'',authorId=(cs.authorChannelId&&cs.authorChannelId.value)||'';
+   out.checked++;
+   if(!commentId||processed.has(commentId)||authorId===c.channelId){out.skipped++;continue}
+   if(ruleVideo&&videoId&&videoId!==ruleVideo){out.skipped++;continue}
+   if(!youtubeKeywordMatch(cs.textOriginal||cs.textDisplay||'',rule.keyword)){out.skipped++;continue}
+   const specific=rules.find(r=>r.enabled&&youtubeVideoId(r.videoId||'')===videoId&&youtubeNormalize(r.keyword)===youtubeNormalize(rule.keyword));
+   if(specific&&specific.id!==rule.id){out.skipped++;continue}
+   out.matched++;
+   if(authorVideoRule.has(authorId+'|'+videoId+'|'+rule.id)){c.processed.push({commentId,authorChannelId:authorId,videoId,ruleId:rule.id,replied:false,reason:'ja-respondido',at:now()});processed.add(commentId);out.skipped++;continue}
+   if(out.replied>=5||(Number(c.repliesToday)||0)>=daily)break;
+   const nome=String(cs.authorDisplayName||'').replace(/^@/,'').split(/\s+/)[0]||'';
+   let text=String(rule.replyText||'Aqui está o material que você pediu: {link}').replaceAll('{nome}',nome).replaceAll('{link}',rule.linkUrl).trim();
+   if(!text.includes(rule.linkUrl))text+=' '+rule.linkUrl;
+   youtubeQuota(ws,50);
+   const created=await youtubeApi(ws,'/comments?part=snippet',{method:'POST',body:{snippet:{parentId:thread.id,textOriginal:text.slice(0,900)}}});
+   c.processed.push({commentId,threadId:thread.id,replyId:created.id||'',authorChannelId:authorId,authorName:cs.authorDisplayName||'',videoId,ruleId:rule.id,keyword:rule.keyword,replied:true,at:now()});
+   processed.add(commentId);authorVideoRule.add(authorId+'|'+videoId+'|'+rule.id);
+   c.repliesToday=(Number(c.repliesToday)||0)+1;c.lastReplyAt=now();out.replied++;
+   recordEvent(ws.id,'comment','YouTube: palavra-chave '+rule.keyword,'Respondi '+(cs.authorDisplayName||'um comentário')+' com o link da regra '+(rule.name||rule.keyword)+'.','youtube',{section:'integrations'});
+   audit(null,'youtube.comment_replied','Resposta automática no YouTube para comentário com '+rule.keyword+' no vídeo '+videoId+' (regra '+(rule.name||rule.id)+').',ws.id);
+   if(out.replied<5)await new Promise(r=>setTimeout(r,2000));
+  }
  }
  c.processed=(c.processed||[]).slice(-1000);saveDb();return out;
 }
@@ -2506,13 +2526,21 @@ async function notifySignupWelcome(ws,user,company,phone){
 function isLiveCampaign(c) {
   return Boolean(c && c.active && c.status !== 'draft');
 }
-function findCampaign(workspaceId, triggerType, text, accountKey) {
+function campaignPostAllows(c, postId) {
+  if (!c || !c.trigger || c.trigger.type !== 'comment') return true;
+  const wanted = String(c.trigger.postId || '').trim();
+  if (!wanted) return true;
+  return Boolean(postId) && String(postId) === wanted;
+}
+function findCampaign(workspaceId, triggerType, text, accountKey, postId) {
   const t = normalize(text);
-  return db.campaigns.find(
+  const matches = db.campaigns.filter(
     (c) => c.workspaceId === workspaceId && isLiveCampaign(c) && c.trigger.type === triggerType &&
-      accountKeysAllow(c.accountKeys, accountKey) &&
+      accountKeysAllow(c.accountKeys, accountKey) && campaignPostAllows(c, postId) &&
       c.trigger.keyword && t.includes(normalize(c.trigger.keyword))
   );
+  // Specific-post automation wins over the general one for the same keyword.
+  return matches.find((c) => String(c.trigger.postId || '').trim()) || matches[0];
 }
 function renderText(text, data) {
   return String(text || '').replace(/\{(\w+)\}/g, (_, k) => data[k] || '');
@@ -2845,13 +2873,13 @@ async function classifyIntent(workspace, campaigns, text) {
   const n = parseInt(String(answer || '').trim(), 10);
   return n >= 1 && n <= campaigns.length ? campaigns[n - 1] : null;
 }
-async function startCampaignIfMatches(workspace, conv, triggerType, text) {
+async function startCampaignIfMatches(workspace, conv, triggerType, text, postId) {
   const accountKey = conversationAccountKey(conv, workspace);
-  let campaign = findCampaign(workspace.id, triggerType, text, accountKey);
+  let campaign = findCampaign(workspace.id, triggerType, text, accountKey, postId);
   if (!campaign) {
     const intentCampaigns = db.campaigns.filter((c) => c.workspaceId === workspace.id && isLiveCampaign(c) &&
-      c.trigger.type === triggerType && c.trigger.intent && accountKeysAllow(c.accountKeys, accountKey));
-    if (intentCampaigns.length) campaign = await classifyIntent(workspace, intentCampaigns, text);
+      c.trigger.type === triggerType && c.trigger.intent && accountKeysAllow(c.accountKeys, accountKey) && campaignPostAllows(c, postId));
+    if (intentCampaigns.length) campaign = await classifyIntent(workspace, [...intentCampaigns].sort((a,b)=>(String(b.trigger.postId||'').trim()?1:0)-(String(a.trigger.postId||'').trim()?1:0)), text);
   }
   if (!campaign) {
     const aiCfg = getIntegrations(workspace).ai;
@@ -2889,7 +2917,7 @@ async function startCampaignIfMatches(workspace, conv, triggerType, text) {
  * Coração do atendimento: usado pelo simulador e pelo webhook, sempre
  * dentro de um workspace. Nenhuma campanha de outro cliente é alcançada.
  */
-async function handleUserMessage(workspace, { userId, username, channel, triggerType, text, accountKey, accountLabel }) {
+async function handleUserMessage(workspace, { userId, username, channel, triggerType, text, accountKey, accountLabel, postId }) {
   const conv = getOrCreateConversation(workspace.id, { userId, username, channel, accountKey, accountLabel });
   pushMessage(conv, 'user', text);
   if (channel !== 'simulador') {
@@ -2943,7 +2971,7 @@ async function handleUserMessage(workspace, { userId, username, channel, trigger
   } else if (awaiting && awaiting.type === 'button') {
     const chosen = awaiting.buttons.find((b) => normalize(b) === normalize(text)) ||
       awaiting.buttons.find((b) => normalize(text).includes(normalize(b)));
-    if (!chosen && triggerType === 'direct' && !findCampaign(workspace.id, 'direct', text, conversationAccountKey(conv, workspace))) {
+    if (!chosen && triggerType === 'direct' && !findCampaign(workspace.id, 'direct', text, conversationAccountKey(conv, workspace), postId)) {
       replies = [{ text: 'Pode tocar em uma das opções abaixo? 👇', buttons: awaiting.buttons }];
     } else if (chosen) {
       conv.state.data.interesse = chosen;
@@ -2951,10 +2979,10 @@ async function handleUserMessage(workspace, { userId, username, channel, trigger
       replies = await runFlow(conv);
     } else {
       conv.state = { campaignId: null, stepIndex: 0, awaiting: null, data: {}, tags: [] };
-      replies = await startCampaignIfMatches(workspace, conv, triggerType, text);
+      replies = await startCampaignIfMatches(workspace, conv, triggerType, text, postId);
     }
   } else {
-    replies = await startCampaignIfMatches(workspace, conv, triggerType, text);
+    replies = await startCampaignIfMatches(workspace, conv, triggerType, text, postId);
   }
   for (const r of replies) pushMessage(conv, 'bot', r.text, r.buttons);
   saveDb();
@@ -3426,10 +3454,11 @@ async function handleWebhook(req, res, url) {
         const from = value.from || {};
         if (!value.text || !from.id) continue;
         if (String(from.id) === String(entry.id)) continue; // próprio comentário
+        const postId = String((value.media && value.media.id) || value.media_id || '');
         const { replies } = await handleUserMessage(workspace, {
           userId: 'ig:' + from.id, username: from.username || '',
           channel: 'instagram', triggerType: 'comment', text: value.text,
-          accountKey: accountKeyOf('instagram', entry.id),
+          accountKey: accountKeyOf('instagram', entry.id), postId,
         });
         for (let i = 0; i < replies.length; i++) {
           const recipient = i === 0 && value.id ? { comment_id: value.id } : { id: from.id };
@@ -4049,6 +4078,8 @@ async function handleMaterialUpload(req, res, url, user, workspace) {
   if (url.searchParams.get('useForYoutube') === '1') {
     const c = youtubeCfg(workspace);
     c.linkUrl = material.url;
+    c.rules = normalizeYoutubeRules(c);
+    if (c.rules[0] && !c.rules[0].linkUrl) c.rules[0].linkUrl = material.url;
     youtubeLinkUpdated = true;
   }
   audit(user, reused ? 'material.reused' : 'material.uploaded',
@@ -4210,7 +4241,7 @@ function ensureSeedMaterial() {
 /* 6.5 Agendamento de postagens no Instagram                           */
 /* ================================================================== */
 
-const SCHEDULE_TYPES = ['reel', 'post', 'carrossel', 'story'];
+const SCHEDULE_TYPES = ['reel', 'post', 'carrossel', 'story', 'youtube_short'];
 const SCHEDULE_POLL_MS = Number(process.env.SCHEDULE_POLL_MS || 5000);
 const SCHEDULE_POLL_MAX = Number(process.env.SCHEDULE_POLL_MAX || 24);
 
@@ -4264,6 +4295,12 @@ function sanitizeSchedule(input, workspaceId, existing) {
   const mediaUrl = type === 'carrossel' ? mediaUrls[0] : validHttpsUrl(input.mediaUrl);
   if (!mediaUrl) {
     return { error: 'Envie o arquivo ou cole o link público da mídia começando com https://.' };
+  }
+  if (type === 'youtube_short') {
+    if (!/\.(mp4|mov|webm)(\?|$)/i.test(mediaUrl)) return { error: 'O Short do YouTube precisa ser vídeo MP4, MOV ou WEBM. Envie o arquivo ou cole um link terminando nessas extensões.' };
+    if (!String(input.title || input.caption || '').trim()) return { error: 'Informe o título do Short do YouTube.' };
+    const dur = Number(input.mediaDurationSeconds);
+    if (Number.isFinite(dur) && dur > 183) return { error: 'Shorts têm no máximo 3 minutos. Corte o vídeo para até 3 minutos e envie de novo.' };
   }
   /* Story: imagem JPEG até 8 MB ou vídeo MP4/MOV de 3 a 60s até 100 MB,
    * 9:16 recomendado (1080x1920). A API não aceita legenda pública,
@@ -4344,12 +4381,18 @@ function sanitizeSchedule(input, workspaceId, existing) {
         (existing ? (existing.thumbUrl || '') : ''),
       mediaCleanedAt: existing ? (existing.mediaCleanedAt || null) : null,
       mediaBytesFreed: existing ? (existing.mediaBytesFreed || 0) : 0,
-      caption: type === 'story' ? '' : String(input.caption || '').slice(0, 2200),
+      caption: type === 'story' ? '' : String(input.caption || '').slice(0, type === 'youtube_short' ? 5000 : 2200),
+      title: type === 'youtube_short' ? String(input.title || input.caption || '').trim().slice(0, 100) : '',
+      description: type === 'youtube_short' ? String(input.description || input.caption || '').slice(0, 5000) : '',
+      privacyStatus: type === 'youtube_short' && ['public','unlisted','private'].includes(input.privacyStatus) ? input.privacyStatus : 'public',
+      madeForKids: type === 'youtube_short' ? Boolean(input.madeForKids) : false,
+      youtubeVideoId: existing ? (existing.youtubeVideoId || '') : '',
+      youtubeUrl: existing ? (existing.youtubeUrl || '') : '',
       mediaKind, mediaSizeBytes, mediaDurationSeconds,
-      instagramAccountId: String(input.instagramAccountId || (existing ? existing.instagramAccountId : '') || '').slice(0, 64),
-      facebookPageId: type === 'story' ? ''
+      instagramAccountId: type === 'youtube_short' ? '' : String(input.instagramAccountId || (existing ? existing.instagramAccountId : '') || '').slice(0, 64),
+      facebookPageId: (type === 'story' || type === 'youtube_short') ? ''
         : String(input.facebookPageId || (existing ? existing.facebookPageId : '') || '').slice(0, 64),
-      crossPostFacebook: type === 'story' ? false : input.crossPostFacebook !== false,
+      crossPostFacebook: (type === 'story' || type === 'youtube_short') ? false : input.crossPostFacebook !== false,
       scheduledAt: when.toISOString(),
       status: 'agendado',
       containerId: null, childContainerIds: [], mediaId: null, error: '',
@@ -4484,6 +4527,42 @@ async function publishToChosenFacebookPage(workspace, schedule, page, fallbackTo
   return { ok: true, pageName: page.name, id: String(photo.data.post_id || photo.data.id) };
 }
 
+async function publishYoutubeShort(workspace, schedule) {
+  if (!youtubePlanAllowed(workspace)) throw new Error(youtubePlanError());
+  const c = youtubeCfg(workspace);
+  if (!c.token || !c.channelId) throw new Error('YouTube não conectado. Conecte o canal em Integrações → YouTube (reconecte para autorizar o envio de vídeos).');
+  const mediaRes = await fetch(schedule.mediaUrl, { signal: AbortSignal.timeout(120000) });
+  if (!mediaRes.ok) throw new Error('Não consegui baixar o vídeo do Short (HTTP ' + mediaRes.status + '). Confira se o link é público.');
+  const bytes = Buffer.from(await mediaRes.arrayBuffer());
+  if (!bytes.length) throw new Error('O arquivo do Short está vazio.');
+  if (bytes.length > 256 * 1024 * 1024) throw new Error('O Short tem mais de 256 MB. Envie um vídeo menor.');
+  let title = String(schedule.title || schedule.caption || 'Short').trim().slice(0, 100);
+  let description = String(schedule.description || schedule.caption || '').slice(0, 5000);
+  if (!/#shorts/i.test(title + ' ' + description)) description = (description + '\n#Shorts').trim().slice(0, 5000);
+  const token = await youtubeToken(workspace, false);
+  const uploadBase = process.env.YOUTUBE_UPLOAD_BASE || 'https://www.googleapis.com/upload/youtube/v3';
+  youtubeQuota(workspace, 1600);
+  const init = await fetch(uploadBase + '/videos?uploadType=resumable&part=snippet,status', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json',
+      'X-Upload-Content-Length': String(bytes.length), 'X-Upload-Content-Type': 'video/*' },
+    body: JSON.stringify({ snippet: { title, description, categoryId: '22' },
+      status: { privacyStatus: schedule.privacyStatus || 'public', selfDeclaredMadeForKids: Boolean(schedule.madeForKids) } }),
+    signal: AbortSignal.timeout(30000),
+  });
+  if (!init.ok) {
+    const d = await init.json().catch(() => ({}));
+    throw new Error('YouTube recusou iniciar o envio do Short: ' + ((d.error && d.error.message) || ('HTTP ' + init.status)) + '. Se acabou de conectar, reconecte o canal para autorizar o envio (youtube.upload).');
+  }
+  const sessionUrl = init.headers.get('location');
+  if (!sessionUrl) throw new Error('YouTube não devolveu a sessão de envio do Short.');
+  const put = await fetch(sessionUrl, { method: 'PUT',
+    headers: { 'Content-Type': 'video/*', 'Content-Length': String(bytes.length) }, body: bytes,
+    signal: AbortSignal.timeout(300000) });
+  const data = await put.json().catch(() => ({}));
+  if (!put.ok || !data.id) throw new Error('YouTube recusou o vídeo do Short: ' + ((data.error && data.error.message) || ('HTTP ' + put.status)));
+  return { id: String(data.id), url: 'https://youtube.com/shorts/' + data.id };
+}
 async function publishSchedule(schedule, actor) {
   const workspace = db.workspaces.find((w) => w.id === schedule.workspaceId);
   const fail = (message) => {
@@ -4498,6 +4577,19 @@ async function publishSchedule(schedule, actor) {
     return schedule;
   };
   if (!workspace || !workspace.active) return fail('Espaço do cliente desativado ou não encontrado.');
+  if (schedule.type === 'youtube_short') {
+    schedule.status = 'publicando'; schedule.error = ''; schedule.updatedAt = now(); saveDb();
+    try {
+      const yt = await publishYoutubeShort(workspace, schedule);
+      schedule.status = 'publicado'; schedule.youtubeVideoId = yt.id; schedule.youtubeUrl = yt.url;
+      schedule.mediaId = yt.id; schedule.publishedAt = now(); schedule.error = '';
+      schedule.metrics = { ...emptyMetrics(), permalink: yt.url, updatedAt: now() };
+      await cleanupScheduleMedia(schedule, 'publicado');
+      schedule.updatedAt = now();
+      audit(actor || null, 'schedule.youtube_published', 'Short do YouTube publicado em "' + workspace.name + '": ' + yt.url, schedule.workspaceId);
+      saveDb(); return schedule;
+    } catch (err) { return fail(err.message || 'Falha ao publicar o Short no YouTube.'); }
+  }
   const ig = instagramAccountFor(workspace, schedule.instagramAccountId);
   if (!ig || ig.status !== 'connected' || !ig.accountId || !ig.accessToken) {
     return fail(schedule.instagramAccountId
@@ -4623,6 +4715,22 @@ function metricNumber(v) {
   return Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
 }
 async function fetchScheduleMetrics(workspace, schedule) {
+  if (schedule.type === 'youtube_short') {
+    if (!schedule.youtubeVideoId && !schedule.mediaId) return { ok:false, error:'Short sem ID do YouTube.' };
+    try {
+      youtubeQuota(workspace, 1);
+      const d = await youtubeApi(workspace, '/videos?part=statistics,snippet&id=' + encodeURIComponent(schedule.youtubeVideoId || schedule.mediaId));
+      const item = (d.items || [])[0]; if (!item) throw new Error('Vídeo não encontrado no YouTube.');
+      const st = item.statistics || {};
+      schedule.metrics = { ...emptyMetrics(), ...(schedule.metrics || {}),
+        views: metricNumber(st.viewCount), likes: metricNumber(st.likeCount), comments: metricNumber(st.commentCount),
+        permalink: schedule.youtubeUrl || ('https://youtube.com/shorts/' + (schedule.youtubeVideoId || schedule.mediaId)), updatedAt: now() };
+      schedule.metricsError = ''; schedule.updatedAt = now(); return { ok:true };
+    } catch (err) {
+      schedule.metricsError = ('Não consegui buscar as métricas do YouTube agora (' + err.message + ').').slice(0,400);
+      schedule.updatedAt = now(); return { ok:false, error:schedule.metricsError };
+    }
+  }
   const ig = instagramAccountFor(workspace, schedule.instagramAccountId) || normalizeInstagram(workspace.instagram);
   if (!schedule.mediaId) return { ok: false, error: 'Publicação sem ID de mídia.' };
   if (!ig.accessToken) return { ok: false, error: 'Instagram não conectado neste espaço.' };
@@ -4854,7 +4962,9 @@ function sanitizeCampaign(input, workspaceId, existing) {
     name: String(input.name || 'Nova campanha').slice(0, 120),
     active: input.active !== false,
     trigger: { type: triggerType, keyword: String((input.trigger || {}).keyword || '').slice(0, 80),
-      intent: String((input.trigger || {}).intent || '').slice(0, 200) },
+      intent: String((input.trigger || {}).intent || '').slice(0, 200),
+      postId: triggerType === 'comment' ? String((input.trigger || {}).postId || '').trim().slice(0, 80) : '',
+      postLabel: triggerType === 'comment' ? String((input.trigger || {}).postLabel || '').trim().slice(0, 160) : '' },
     includeCalendarLink: Boolean(input.includeCalendarLink),
     accountKeys: sanitizeAccountKeys(input.accountKeys,
       db.workspaces.find((w) => w.id === workspaceId) || { id: workspaceId, instagramAccounts: [], facebookPages: [], integrations: {} }),
@@ -8846,6 +8956,10 @@ async function handleApi(req, res, url) {
   if (resource === 'campaigns') {
     if (req.method === 'GET' && !parts[2]) {
       return sendJson(res, 200, { campaigns: db.campaigns.filter((c) => c.workspaceId === workspace.id),
+        publishedPosts: db.schedules.filter((sch) => sch.workspaceId === workspace.id && sch.status === 'publicado' && sch.mediaId && sch.type !== 'youtube_short')
+          .slice(0, 100).map((sch) => ({ mediaId: String(sch.mediaId), type: sch.type,
+            label: (sch.caption || sch.title || sch.type).slice(0, 90), permalink: (sch.metrics && sch.metrics.permalink) || '',
+            publishedAt: sch.publishedAt || sch.scheduledAt })),
         channelAccounts: channelAccounts(workspace),
         smtpConfigured: Boolean((getIntegrations(workspace).emailSmtp||{}).host && (getIntegrations(workspace).emailSmtp||{}).from) });
     }
@@ -9330,7 +9444,7 @@ async function handleApi(req, res, url) {
     const { conversation, replies } = await handleUserMessage(workspace, {
       userId: 'sim:' + sessionId,
       username: String(body.username || 'seguidor.teste').slice(0, 60),
-      channel: 'simulador', triggerType, text: String(body.text || '').slice(0, 1000),
+      channel: 'simulador', triggerType, text: String(body.text || '').slice(0, 1000), postId: String(body.postId || '').slice(0, 80),
     });
     return sendJson(res, 200, {
       sessionId, replies,
@@ -9550,6 +9664,7 @@ async function handleApi(req, res, url) {
     if (req.method === 'POST' && !parts[2]) {
       const { schedule, error } = sanitizeSchedule(await readBody(req), workspace.id);
       if (error) return sendJson(res, 400, { ok: false, error });
+      if (schedule.type === 'youtube_short' && !youtubePlanAllowed(workspace)) return sendJson(res, 403, { ok:false, error: youtubePlanError() });
       if (schedule.instagramAccountId && !instagramAccountFor(workspace, schedule.instagramAccountId)) {
         return sendJson(res, 422, { ok: false, error: 'A conta de Instagram escolhida não está conectada ou está pausada pelo limite do plano.' });
       }
@@ -9580,6 +9695,7 @@ async function handleApi(req, res, url) {
       }
       const { schedule: updated, error } = sanitizeSchedule(await readBody(req), workspace.id, schedule);
       if (error) return sendJson(res, 400, { ok: false, error });
+      if (updated.type === 'youtube_short' && !youtubePlanAllowed(workspace)) return sendJson(res, 403, { ok:false, error: youtubePlanError() });
       const oldUrls = scheduleMediaUrls(schedule);
       db.schedules[db.schedules.indexOf(schedule)] = updated;
       const removed = oldUrls.filter((u) => !scheduleMediaUrls(updated).includes(u));
@@ -9618,6 +9734,7 @@ async function handleApi(req, res, url) {
       if (schedule.status === 'publicando' || schedule.status === 'publicado') {
         return sendJson(res, 409, { ok: false, error: 'Este agendamento já foi publicado ou está publicando.' });
       }
+      if (schedule.type === 'youtube_short' && !youtubePlanAllowed(workspace)) return sendJson(res, 403, { ok:false, error: youtubePlanError() });
       const result = await publishSchedule(schedule, user);
       return sendJson(res, result.status === 'publicado' ? 200 : 502,
         { ok: result.status === 'publicado', schedule: publicSchedule(result),
@@ -9840,15 +9957,22 @@ async function handleApi(req, res, url) {
         if(y.clientId!=null)c.clientId=String(y.clientId).trim().slice(0,300);
         if(String(y.googleClientSecret||'').trim())c.googleClientSecret=String(y.googleClientSecret).trim();
         if(y.clearClientSecret)c.googleClientSecret='';
-        c.keyword=String(y.keyword||'ABELHA').trim().toUpperCase().slice(0,40)||'ABELHA';
-        c.videoId=youtubeVideoId(y.videoId||'');
-        c.linkUrl=String(y.linkUrl||'').trim().slice(0,1000);
-        if(c.linkUrl&&!validUrl(c.linkUrl))return sendJson(res,400,{ok:false,error:'Link do material inválido (use https://).'});
-        c.replyText=String(y.replyText||'').trim().slice(0,900)||'Olá, {nome}! Aqui está o material que você pediu: {link}';
+        if(Array.isArray(y.rules)){
+          c.rules=normalizeYoutubeRules({rules:y.rules.map(r=>({id:r.id,name:r.name,enabled:r.enabled,keyword:r.keyword,videoId:youtubeVideoId(r.videoId||''),linkUrl:String(r.linkUrl||'').trim(),replyText:r.replyText}))});
+          for(const r of c.rules){if(r.linkUrl&&!validUrl(r.linkUrl))return sendJson(res,400,{ok:false,error:'Link do material inválido na regra '+r.keyword+' (use https://).'})}
+          const first=c.rules[0]||{};c.keyword=first.keyword||'ABELHA';c.videoId=first.videoId||'';c.linkUrl=first.linkUrl||'';c.replyText=first.replyText||'Olá, {nome}! Aqui está o material que você pediu: {link}';
+        }else{
+          c.keyword=String(y.keyword||'ABELHA').trim().toUpperCase().slice(0,40)||'ABELHA';
+          c.videoId=youtubeVideoId(y.videoId||'');
+          c.linkUrl=String(y.linkUrl||'').trim().slice(0,1000);
+          if(c.linkUrl&&!validUrl(c.linkUrl))return sendJson(res,400,{ok:false,error:'Link do material inválido (use https://).'});
+          c.replyText=String(y.replyText||'').trim().slice(0,900)||'Olá, {nome}! Aqui está o material que você pediu: {link}';
+          c.rules=normalizeYoutubeRules(c);
+        }
         c.dailyLimit=Math.min(100,Math.max(1,Number(y.dailyLimit)||50));
         if(y.enabled&&!c.consentAt&&!y.consent)return sendJson(res,400,{ok:false,error:'Marque o consentimento explícito para responder comentários automaticamente.'});
         if(y.consent&&!c.consentAt){c.consentAt=now();audit(user,'youtube.consent','Consentimento explícito para automação de comentários do YouTube em "'+workspace.name+'" (palavra-chave '+c.keyword+').',workspace.id)}
-        if(y.enabled&&(!c.token||!c.linkUrl))return sendJson(res,400,{ok:false,error:'Conecte o canal e informe o link do material antes de ligar.'});
+        if(y.enabled&&(!c.token||!normalizeYoutubeRules(c).some(r=>r.enabled&&r.linkUrl)))return sendJson(res,400,{ok:false,error:'Conecte o canal e informe o link do material em ao menos uma regra antes de ligar.'});
         c.enabled=Boolean(y.enabled);changed.push('YouTube (comentários)');
       }
       if (body.emailSmtp && typeof body.emailSmtp === 'object') {
@@ -11918,7 +12042,7 @@ var HELP_TEXTS={
 'prospeccao-busca':{t:'Buscar empresas',h:'<p>Informe segmento, região e porte. A busca usa a sua chave do Google Places (Integrações) e traz nome, telefone, site e avaliação das empresas encontradas.</p><p>Telefone celular com DDD é marcado como <strong>WhatsApp provável</strong>: é uma estimativa pelo formato do número, não uma confirmação da Meta. Confira antes de abordar em volume.</p><p>Sem chave do Google, importe uma lista CSV: a validação e a organização funcionam do mesmo jeito.</p>'},
 'prospeccao-abordagem':{t:'Abordagem sem spam',h:'<p>A abordagem vira um <strong>rascunho em Disparos</strong>: nada sai sem você revisar e clicar em enviar.</p><p>No primeiro contato pelo WhatsApp, a Meta exige <strong>template aprovado</strong> para quem nunca falou com você. Mensagem livre fora da janela de 24h pode não entregar e prejudicar seu número.</p><p>Quem responder aparece como <strong>Respondeu</strong> no pipeline e você recebe um alerta para o vendedor assumir a conversa.</p>'},
 'google-places':{t:'Google Places (prospecção)',h:'<p>Chave usada para buscar empresas por segmento e região na tela de Prospecção.</p><ol><li>No Google Cloud Console, crie ou escolha um projeto e ative a <strong>Places API</strong>.</li><li>Em APIs e serviços → Credenciais, crie uma <strong>chave de API</strong> e restrinja à Places API.</li><li>Cole a chave aqui e salve. Ela fica guardada criptografada e nunca aparece na tela.</li></ol><p>O Google cobra por busca/detalhe conforme a tabela dele, com cota gratuita mensal. Cada empresa buscada consome um detalhe.</p>'},
-'youtube-comentarios':{t:'YouTube — comentário com palavra-chave',h:'<p>Funciona pela <strong>YouTube Data API v3 oficial</strong>. O dono do canal autoriza uma vez com OAuth (permissão <code>youtube.force-ssl</code>) e a plataforma verifica comentários novos a cada 5 minutos — o YouTube não avisa comentário novo por webhook.</p><p>Quando alguém comenta a palavra-chave, a resposta sai <strong>no próprio comentário</strong>, com o link do material. Não existe direct/DM do YouTube pela API.</p><ol><li>No Google Cloud, ative a <strong>YouTube Data API v3</strong>.</li><li>Crie um cliente OAuth de aplicativo da Web e cadastre o redirecionamento mostrado no card.</li><li>Cole Client ID/Secret, salve e clique em <strong>Conectar canal</strong> com a conta dona do canal.</li><li>Informe palavra-chave e vídeo (ou deixe vazio para o canal).</li><li><strong>Hospede o PDF aqui mesmo</strong> no card (planos IA e Pro): envie o e-book/material e o link público entra sozinho no campo do link. Ou cole um link externo, se preferir.</li><li>Marque o consentimento e ligue.</li></ol><p><strong>Cota padrão:</strong> 10.000 unidades/dia por projeto; ler comentários custa 1 e cada resposta 50 — na prática, perto de 190 respostas/dia se nada mais usar a cota. Aqui o limite é menor por segurança.</p><p><strong>Anti-spam:</strong> só responde quem pediu pela palavra-chave, uma vez por pessoa em cada vídeo, com limite diário. Link repetido em volume pode ser tratado como spam pelo YouTube; use em vídeo específico e acompanhe as respostas.</p><p>Se o app OAuth estiver em modo de teste no Google, o acesso pode expirar em 7 dias e os usuários precisam estar como testadores; para clientes, publique/verifique o app e peça aumento de cota se precisar.</p>'},
+'youtube-comentarios':{t:'YouTube — comentário com palavra-chave',h:'<p>Funciona pela <strong>YouTube Data API v3 oficial</strong>. O dono do canal autoriza uma vez com OAuth (permissões <code>youtube.force-ssl</code> e <code>youtube.upload</code> (esta última para agendar Shorts; quem já conectou precisa reconectar)) e a plataforma verifica comentários novos a cada 5 minutos — o YouTube não avisa comentário novo por webhook.</p><p>Quando alguém comenta a palavra-chave, a resposta sai <strong>no próprio comentário</strong>, com o link do material. Não existe direct/DM do YouTube pela API.</p><ol><li>No Google Cloud, ative a <strong>YouTube Data API v3</strong>.</li><li>Crie um cliente OAuth de aplicativo da Web e cadastre o redirecionamento mostrado no card.</li><li>Cole Client ID/Secret, salve e clique em <strong>Conectar canal</strong> com a conta dona do canal.</li><li>Crie uma automação geral (vídeo vazio) e/ou automações específicas por vídeo, cada uma com palavra-chave e link.</li><li>Para agendar Short: Agendamentos → Novo agendamento → YouTube Shorts.</li><li><strong>Hospede o PDF aqui mesmo</strong> no card (planos IA e Pro): envie o e-book/material e o link público entra sozinho no campo do link. Ou cole um link externo, se preferir.</li><li>Marque o consentimento e ligue.</li></ol><p><strong>Cota padrão:</strong> 10.000 unidades/dia por projeto; ler comentários custa 1 e cada resposta 50 — na prática, perto de 190 respostas/dia se nada mais usar a cota. Aqui o limite é menor por segurança.</p><p><strong>Anti-spam:</strong> só responde quem pediu pela palavra-chave, uma vez por pessoa em cada vídeo, com limite diário. Link repetido em volume pode ser tratado como spam pelo YouTube; use em vídeo específico e acompanhe as respostas.</p><p>Se o app OAuth estiver em modo de teste no Google, o acesso pode expirar em 7 dias e os usuários precisam estar como testadores; para clientes, publique/verifique o app e peça aumento de cota se precisar.</p>'},
 'contatos':{t:'Contatos',h:'<p>Sua base para disparos e campanhas: importe, busque e organize por tags.</p><p>Importação: CSV com colunas <code>nome;whatsapp;email;tags</code> ou cole a lista direto. Contatos repetidos são atualizados, não duplicados.</p>'},
 'uso-custos':{t:'Uso e custos',h:'<p>Consumo do mês medido pela plataforma: tokens reais que o Gemini, OpenAI ou Claude reportam a cada resposta, imagens geradas e mensagens de WhatsApp.</p><p>O custo é uma estimativa pelos preços configurados nesta tela. A fatura oficial é a do provedor de IA e da Meta.</p><p>Você pode definir limites mensais por cliente para segurar o consumo.</p>'},
 'precos-uso':{t:'Preços para estimativa',h:'<p>Preços usados só para estimar o custo na tela. Ajuste quando o provedor mudar a tabela.</p><p>Valores em dólar: tokens de entrada e saída por milhão, custo por imagem e por mensagem de WhatsApp enviada, mais a cotação do dólar para converter.</p>'},
@@ -12758,7 +12882,7 @@ function toggleCampaignAccount(key,on){
 }
 
 async function viewCampaigns(el){
-  var d=await api(scoped('/api/campaigns'));state.campaigns=d.campaigns;state.channelAccounts=d.channelAccounts||[];state.smtpConfigured=Boolean(d.smtpConfigured);
+  var d=await api(scoped('/api/campaigns'));state.campaigns=d.campaigns;state.publishedPosts=d.publishedPosts||[];state.channelAccounts=d.channelAccounts||[];state.smtpConfigured=Boolean(d.smtpConfigured);
   if(state.editing!==null&&state.visualEditor){viewFlowEditor(el);return}
   if(state.editing!==null){viewCampaignEditor(el);return}
   el.innerHTML='<h1>Campanhas e <span class="grad">fluxos</span> '+infoBtn('campanhas')+'</h1>'
@@ -12766,8 +12890,9 @@ async function viewCampaigns(el){
     +'<p><button class="btn" onclick="newCampaign()">+ Nova campanha</button></p>'
     +(d.campaigns.length?d.campaigns.map(function(c){
       return '<div class="card hover" style="margin-bottom:14px"><div class="row"><div><h2>'+esc(c.name)+'</h2>'
-        +'<p class="muted" style="margin:0">Gatilho: '+(c.trigger.type==='comment'?'comentário em post':'direct')
-        +' com <strong style="color:#fff">'+esc(c.trigger.keyword)+'</strong> · '+c.steps.length+' passos</p><div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:7px">'+accountBadges(c.accountKeys)+'</div></div>'
+        +'<p class="muted" style="margin:0">Gatilho: '+(c.trigger.type==='comment'?(c.trigger.postId?'comentário em post específico':'comentário em qualquer post'):'direct')
+        +' com <strong style="color:#fff">'+esc(c.trigger.keyword)+'</strong> · '+c.steps.length+' passos'
+        +(c.trigger.postId?'<br>Post: '+esc(c.trigger.postLabel||c.trigger.postId):'')+'</p><div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:7px">'+accountBadges(c.accountKeys)+'</div></div>'
         +'<div style="flex:0 0 auto;display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">'
         +(c.status==='draft'
           ?'<span class="badge warn">● Rascunho</span>'
@@ -12788,7 +12913,7 @@ async function viewCampaigns(el){
     }).join('')
     :'<div class="card empty"><div class="big">⚡</div><h2>Nenhuma campanha ainda</h2><p>Crie a primeira e veja o Instagram trabalhando por você.</p></div>');
 }
-function newCampaign(){state.editing={name:'',active:true,status:'draft',includeCalendarLink:false,accountKeys:[],trigger:{type:'direct',keyword:'',intent:''},steps:[{type:'message',text:'',buttons:[]}]};render()}
+function newCampaign(){state.editing={name:'',active:true,status:'draft',includeCalendarLink:false,accountKeys:[],trigger:{type:'direct',keyword:'',intent:'',postId:'',postLabel:''},steps:[{type:'message',text:'',buttons:[]}]};render()}
 function editingFromCampaign(c){
   var e=JSON.parse(JSON.stringify(c));
   if(e.draft){e.name=e.draft.name;e.trigger=e.draft.trigger;e.steps=e.draft.steps;e.includeCalendarLink=e.draft.includeCalendarLink;e.accountKeys=e.draft.accountKeys||[]}
@@ -12971,6 +13096,19 @@ function flowArrows(c){
     +'<defs><marker id="arrow" markerWidth="9" markerHeight="9" refX="7" refY="3" orient="auto">'
     +'<path d="M0,0 L8,3 L0,6 Z" fill="#0e7490"/></marker></defs>'+paths+'</svg>';
 }
+function campaignPostPickerHtml(c){
+  if(c.trigger.type!=='comment')return '<p class="muted">Automação por post vale para gatilho de comentário. Troque o gatilho para “Palavra-chave em comentário” para escolher um post específico ou deixar geral.</p>';
+  var posts=state.publishedPosts||[];
+  return '<div style="border:1px solid var(--border,#333);border-radius:12px;padding:12px;margin:12px 0">'
+  +'<strong>Onde esta automação roda?</strong>'
+  +'<label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin:10px 0"><input type="radio" name="campPostScope" style="width:auto;margin:0" '+(!c.trigger.postId?'checked':'')+' onchange="state.editing.trigger.postId=\\'\\';state.editing.trigger.postLabel=\\'\\';render()"> Geral — qualquer post</label>'
+  +'<label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin:10px 0"><input type="radio" name="campPostScope" style="width:auto;margin:0" '+(c.trigger.postId?'checked':'')+' onchange="if(!state.editing.trigger.postId&&state.publishedPosts&&state.publishedPosts[0]){state.editing.trigger.postId=state.publishedPosts[0].mediaId;state.editing.trigger.postLabel=state.publishedPosts[0].label}render()"> Só neste post específico</label>'
+  +(c.trigger.postId?'<label>Post publicado pela plataforma</label><select onchange="var p=(state.publishedPosts||[]).find(function(x){return String(x.mediaId)===this.value});state.editing.trigger.postId=this.value;state.editing.trigger.postLabel=p?p.label:this.value">'
+    +posts.map(function(post){return '<option value="'+esc(post.mediaId)+'"'+(String(c.trigger.postId)===String(post.mediaId)?' selected':'')+'>'+esc((post.type||'post')+' · '+(post.label||post.mediaId))+'</option>'}).join('')
+    +'</select><label>Ou ID do post/mídia do Instagram</label><input value="'+esc(c.trigger.postId||'')+'" oninput="state.editing.trigger.postId=this.value.trim();state.editing.trigger.postLabel=this.value.trim()" placeholder="ID da mídia (não é o link curto)">'
+    +'<p class="muted">Esta campanha só dispara em comentários deste post e tem prioridade sobre a automação geral com a mesma palavra-chave.</p>':'<p class="muted">Sem post escolhido, vale para comentários em qualquer post. Se existir uma automação específica daquele post com a mesma palavra, a específica vence.</p>')
+  +'</div>';
+}
 function viewFlowEditor(el){
   var c=state.editing;ensureStepIds(c);
   var sel=c.steps[state.selectedStep];
@@ -12980,12 +13118,13 @@ function viewFlowEditor(el){
     +'</p>'
     +'<div class="card" style="margin-bottom:14px"><div class="row">'
     +'<div><label>Nome da campanha</label><input value="'+esc(c.name)+'" oninput="state.editing.name=this.value"></div>'
-    +'<div><label>Gatilho</label><select onchange="state.editing.trigger.type=this.value">'
+    +'<div><label>Gatilho</label><select onchange="state.editing.trigger.type=this.value;render()">'
     +'<option value="direct"'+(c.trigger.type==='direct'?' selected':'')+'>Palavra-chave no direct</option>'
     +'<option value="comment"'+(c.trigger.type==='comment'?' selected':'')+'>Palavra-chave em comentário</option></select></div>'
     +'<div><label>Palavra-chave</label><input value="'+esc(c.trigger.keyword)+'" oninput="state.editing.trigger.keyword=this.value"></div></div>'
     +'<label>Intenção (opcional — a IA dispara o fluxo quando a mensagem combina, mesmo sem a palavra-chave)</label>'
     +'<input value="'+esc(c.trigger.intent||'')+'" oninput="state.editing.trigger.intent=this.value" placeholder="ex.: pessoa quer saber preço ou pedir orçamento">'
+    +campaignPostPickerHtml(c)
     +accountPickerHtml(c.accountKeys,'toggleCampaignAccount')
     +'<div class="flow-palette"><span class="muted" style="align-self:center;font-weight:800">Adicionar:</span>'
     +Object.keys(STEP_LABELS).filter(function(t){return t!=='save'}).map(function(t){
@@ -13076,12 +13215,13 @@ function viewCampaignEditor(el){
     +'</p>'
     +'<p class="subtitle">Monte a conversa passo a passo. Salve como rascunho para continuar depois sem tirar a versão publicada do ar, ou publique para valer na hora.</p>'
     +'<div class="card"><label>Nome da campanha</label><input value="'+esc(c.name)+'" oninput="state.editing.name=this.value" placeholder="ex.: AGENTE no direct">'
-    +'<div class="row"><div><label>Gatilho</label><select onchange="state.editing.trigger.type=this.value">'
+    +'<div class="row"><div><label>Gatilho</label><select onchange="state.editing.trigger.type=this.value;render()">'
     +'<option value="direct"'+(c.trigger.type==='direct'?' selected':'')+'>Palavra-chave no direct</option>'
     +'<option value="comment"'+(c.trigger.type==='comment'?' selected':'')+'>Palavra-chave em comentário</option></select></div>'
     +'<div><label>Palavra-chave</label><input value="'+esc(c.trigger.keyword)+'" oninput="state.editing.trigger.keyword=this.value" placeholder="ex.: AGENTE"></div></div>'
     +'<label>Intenção (opcional — a IA dispara o fluxo quando a mensagem combina, mesmo sem a palavra-chave)</label>'
     +'<input value="'+esc(c.trigger.intent||'')+'" oninput="state.editing.trigger.intent=this.value" placeholder="ex.: pessoa quer saber preço ou pedir orçamento">'
+    +campaignPostPickerHtml(c)
     +accountPickerHtml(c.accountKeys,'toggleCampaignAccount')
     +'<label style="display:flex;gap:9px;align-items:center;margin:16px 0 4px;cursor:pointer">'
     +'<input type="checkbox" style="width:auto;margin:0" '+(c.includeCalendarLink?'checked':'')
@@ -13980,10 +14120,10 @@ function intStatus(ok,label){
   return '<span class="badge '+(ok?'on':'neutral')+'">● '+(ok?(label||'Configurado'):'Não configurado')+'</span>';
 }
 
-var SCHEDULE_LABELS={reel:'Reel',post:'Post (imagem)',carrossel:'Carrossel (2 a 10 imagens)',story:'Story (imagem ou vídeo 9:16)'};
+var SCHEDULE_LABELS={reel:'Reel',post:'Post (imagem)',carrossel:'Carrossel (2 a 10 imagens)',story:'Story (imagem ou vídeo 9:16)',youtube_short:'YouTube Shorts (vídeo)'};
 function scheduleMediaKind(sch){
   if(sch.mediaKind==='video'||sch.mediaKind==='image')return sch.mediaKind;
-  return /\\.(mp4|mov)(\\?|$)/i.test(String(sch.mediaUrl||''))?'video':'image';
+  return /\\.(mp4|mov|webm)(\\?|$)/i.test(String(sch.mediaUrl||''))?'video':'image';
 }
 var SCHEDULE_STATUS={agendado:['Agendado','neutral'],publicando:['Publicando…','neutral'],
   publicado:['Publicado','on'],erro:['Erro','off'],cancelado:['Cancelado','off']};
@@ -13999,7 +14139,7 @@ function igIcon(path){
 function igPreview(sch){
   var user=(state.igUsername||'').replace(/^@/,'')
     || String(state.me.workspace.name||'suaempresa').toLowerCase().replace(/[^a-z0-9._]/g,'');
-  var typeLabel=sch.type==='reel'?'Reel':(sch.type==='carrossel'?'Carrossel':(sch.type==='story'?'Story':'Post'));
+  var typeLabel=sch.type==='reel'?'Reel':(sch.type==='carrossel'?'Carrossel':(sch.type==='story'?'Story':(sch.type==='youtube_short'?'YouTube Shorts':'Post')));
   var slides=(sch.type==='carrossel'&&Array.isArray(sch.mediaUrls))
     ?sch.mediaUrls.filter(function(u){return String(u||'').trim()})
     :(sch.mediaUrl?[sch.mediaUrl]:[]);
@@ -14007,7 +14147,7 @@ function igPreview(sch){
   var media;
   if(!url){
     media='<div class="ig-placeholder" style="display:grid">Envie o arquivo ao lado<br>ou cole o link para ver a prévia aqui.</div>';
-  }else if((sch.type==='reel'||(sch.type==='story'&&scheduleMediaKind(sch)==='video'))&&!(sch.mediaCleanedAt&&sch.thumbUrl)){
+  }else if((sch.type==='reel'||sch.type==='youtube_short'||(sch.type==='story'&&scheduleMediaKind(sch)==='video'))&&!(sch.mediaCleanedAt&&sch.thumbUrl)){
     media='<video src="'+esc(url)+'"'+(sch.coverUrl?' poster="'+esc(sch.coverUrl)+'"':'')
       +' controls playsinline preload="metadata" '
       +'onerror="this.style.display=\\'none\\';this.nextElementSibling.style.display=\\'grid\\'"></video>'
@@ -14026,15 +14166,16 @@ function igPreview(sch){
   return '<div class="ig-preview">'
     +'<div class="ig-head">'+avatar
     +'<div><div class="ig-user">'+esc(user)+'</div>'
-    +'<div class="ig-sub">'+(sch.type==='reel'?'Vídeo · Reel':(sch.type==='story'?'Story · some em 24h':'Publicação do feed'))+'</div></div>'
+    +'<div class="ig-sub">'+(sch.type==='reel'?'Vídeo · Reel':(sch.type==='youtube_short'?'Vídeo · YouTube Shorts':(sch.type==='story'?'Story · some em 24h':'Publicação do feed')))+'</div></div>'
     +'<span class="badge neutral ig-type">'+typeLabel+'</span></div>'
-    +'<div class="ig-media'+((sch.type==='reel'||sch.type==='story')?' reel':'')+'">'+media
+    +'<div class="ig-media'+((sch.type==='reel'||sch.type==='story'||sch.type==='youtube_short')?' reel':'')+'">'+media
     +(sch.type==='carrossel'&&slides.length>1
       ?'<span class="ig-count">1/'+slides.length+'</span><span class="ig-dots">'
         +slides.map(function(_,i){return '<span'+(i===0?' class="on"':'')+'></span>'}).join('')+'</span>'
       :'')
     +'</div>'
-    +(sch.type==='story'
+    +(sch.type==='youtube_short'?'<div class="ig-caption"><b>'+esc(sch.title||'Short')+'</b> '+esc(richStrip(sch.description||sch.caption||''))+'</div>'
+      :sch.type==='story'
       ?'<div class="ig-caption">Story sem legenda, link ou enquete (limite da API do Instagram).</div>'
       :'<div class="ig-actions">'
     +igIcon('<path d="M12 20.7C6.4 17 3 13.6 3 9.9 3 7.2 5 5 7.6 5c1.7 0 3.4.9 4.4 2.4C13 5.9 14.7 5 16.4 5 19 5 21 7.2 21 9.9c0 3.7-3.4 7.1-9 10.8z"/>')
@@ -14049,11 +14190,12 @@ function igPreview(sch){
 }
 function uploadAccept(type){
   if(type==='story')return 'image/jpeg,image/png,video/mp4,video/quicktime,.jpg,.jpeg,.png,.mp4,.mov';
-  return type==='reel'?'video/mp4,video/quicktime,.mp4,.mov':'image/jpeg,image/png,.jpg,.jpeg,.png';
+  return (type==='reel'||type==='youtube_short')?'video/mp4,video/quicktime,.mp4,.mov':'image/jpeg,image/png,.jpg,.jpeg,.png';
 }
 function uploadHint(type){
   if(type==='story')return 'Story em pé 9:16 (ideal 1080x1920): imagem JPG/PNG (sai em JPEG até 8 MB) ou vídeo MP4/MOV de 3 a 60 segundos até 100 MB. Ao terminar o envio, a prévia atualiza sozinha.';
   if(type==='reel')return 'Vídeo do Reel em MP4 ou MOV, até 100 MB. Ao terminar o envio, a prévia atualiza sozinha.';
+  if(type==='youtube_short')return 'Short em pé 9:16, até 3 minutos, MP4 ou MOV até 100 MB. Planos IA e Pro; canal conectado em Integrações → YouTube.';
   if(type==='carrossel')return 'Imagens do carrossel em JPG ou PNG (de 2 a 10). Selecione várias de uma vez; a ordem de seleção é a ordem dos slides.';
   return 'Imagem do post em JPG ou PNG, até 100 MB. Ao terminar o envio, a prévia atualiza sozinha.';
 }
@@ -14141,7 +14283,7 @@ function uploadScheduleMedia(input,target){
   var file=input.files&&input.files[0];if(!file||state.uploadingMedia)return;
   var type=document.getElementById('schType').value;
   var isStory=target!=='cover'&&type==='story';
-  var expect=target==='cover'?'image':(type==='reel'?'video':(isStory?'':'image'));
+  var expect=target==='cover'?'image':((type==='reel'||type==='youtube_short')?'video':(isStory?'':'image'));
   var statusId=target==='cover'?'schCoverStatus':'schUploadStatus';
   var name=String(file.name||'').toLowerCase();
   var isVideoFile=name.endsWith('.mp4')||name.endsWith('.mov');
@@ -14151,7 +14293,7 @@ function uploadScheduleMedia(input,target){
     setUploadStatus(isStory
       ?'Para Story, escolha uma imagem JPG/PNG ou um vídeo MP4/MOV.'
       :expect==='video'
-        ?'Para Reel, escolha um vídeo MP4 ou MOV.'
+        ?'Para Reel/Shorts, escolha um vídeo MP4 ou MOV.'
         :'Para post, escolha uma imagem JPG ou PNG.','err',statusId);
     input.value='';return;
   }
@@ -14237,7 +14379,10 @@ function updateSchedulePreview(){
   var crossLabel=document.getElementById('schCrossFbLabel');
   if(crossLabel)crossLabel.style.display=type==='story'?'none':'flex';
   var fbBox=document.getElementById('schFbPageBox');
-  if(fbBox)fbBox.style.display=type==='story'?'none':'';
+  if(fbBox)fbBox.style.display=(type==='story'||type==='youtube_short')?'none':'';
+  var ytBox=document.getElementById('schYoutubeBox');if(ytBox)ytBox.style.display=type==='youtube_short'?'':'none';
+  var igBox=document.getElementById('schIgBox');if(igBox)igBox.style.display=type==='youtube_short'?'none':'';
+  if(captionBox&&type==='youtube_short')captionBox.style.display='none';
   var storyNote=document.getElementById('schStoryNote');
   if(storyNote)storyNote.style.display=type==='story'?'':'none';
   if(type==='carrossel')renderSlideThumbs();
@@ -14250,6 +14395,8 @@ function updateSchedulePreview(){
     mediaUrls:slides,
     coverUrl:coverInput?coverInput.value.trim():'',
     caption:document.getElementById('schCaption').value,
+    title:(document.getElementById('schTitle')||{}).value||'',
+    description:(document.getElementById('schDescription')||{}).value||'',
     scheduledAt:when?new Date(when).toISOString():''
   });
 }
@@ -14313,7 +14460,7 @@ async function refreshScheduleMetrics(force){
 }
 function sortSchedules(mode){state.scheduleSort=mode;render()}
 async function viewSchedules(el){
-  var d=await api(scoped('/api/schedules'));state.schedules=d.schedules;state.igUsername=d.instagramUsername||'';state.igProfilePictureUrl=d.instagramProfilePictureUrl||'';state.igAccounts=d.instagramAccounts||[];state.fbPages=d.facebookPages||[];
+  var d=await api(scoped('/api/schedules'));state.schedules=d.schedules;state.igUsername=d.instagramUsername||'';state.igProfilePictureUrl=d.instagramProfilePictureUrl||'';state.igAccounts=d.instagramAccounts||[];state.fbPages=d.facebookPages||[];state.youtubeSchedule=d.youtube||{};
   if(state.editingSchedule!==null)return viewScheduleEditor(el);
   var stale=d.schedules.some(function(sch){
     return sch.status==='publicado'&&sch.mediaId&&
@@ -14343,13 +14490,14 @@ async function viewSchedules(el){
       +(isTop?' <span class="badge star">⭐ Mais destaque</span>':'')
       +'<div class="muted" style="font-size:13px;max-width:340px">'+esc(sch.type==='story'
         ?('Story de '+(scheduleMediaKind(sch)==='video'?'vídeo':'imagem')+' · some em 24h · sem legenda/link pela API')
+        :sch.type==='youtube_short'?((sch.title||'Short')+' · '+(sch.youtubeUrl||'YouTube'))
         :(sch.caption||'').slice(0,110))+'</div>'
       +postMetricsHtml(sch,isTop)
       +(sch.type==='carrossel'&&Array.isArray(sch.mediaUrls)&&sch.mediaUrls.length>1
         ?'<div class="muted" style="font-size:12.5px">'+sch.mediaUrls.length+' slides</div>':'')
       +(sch.type==='reel'&&(sch.coverUrl||sch.thumbOffsetSeconds!=null)
         ?'<div class="muted" style="font-size:12.5px">capa '+(sch.coverUrl?'personalizada':'no segundo '+sch.thumbOffsetSeconds)+'</div>':'')
-      +'<div style="font-size:12px"><a href="'+esc(sch.mediaUrl)+'" target="_blank" rel="noopener">ver mídia</a></div></td>'
+      +'<div style="font-size:12px">'+(sch.youtubeUrl?'<a href="'+esc(sch.youtubeUrl)+'" target="_blank" rel="noopener">ver no YouTube</a> · ':'')+'<a href="'+esc(sch.mediaUrl)+'" target="_blank" rel="noopener">ver mídia</a></div></td>'
       +'<td>'+esc(fmtDate(sch.scheduledAt))
       +(sch.publishedAt?'<div class="muted" style="font-size:12.5px">publicado em '+esc(fmtDate(sch.publishedAt))+'</div>':'')+'</td>'
       +'<td><span class="badge '+st[1]+'">'+st[0]+'</span>'
@@ -14357,7 +14505,7 @@ async function viewSchedules(el){
       +'<td style="white-space:nowrap">'+actions+'</td></tr>';
   }).join('');
   el.innerHTML='<h1>Agendamentos '+infoBtn('agendamentos')+'</h1>'
-    +'<p class="subtitle">Programe Reels, posts, carrosséis e Stories do Instagram conectado e a plataforma publica sozinha no horário.</p>'
+    +'<p class="subtitle">Programe Reels, posts, carrosséis, Stories e YouTube Shorts. A plataforma publica sozinha no horário.</p>'
     +(isAdmin()
       ? '<div class="banner">Para publicar, a conta precisa estar conectada em <strong>Instagram</strong> e o app precisa da '
         +'permissão de publicação da Meta (<strong>instagram_content_publish</strong>, liberada após o App Review). '
@@ -14365,8 +14513,11 @@ async function viewSchedules(el){
         +'ou colada como <strong>URL pública https</strong> — a Meta baixa o arquivo desse endereço.</div>'
       : '<div class="banner">Programe o post, confira na <strong>prévia</strong> como ele vai ficar e a gente publica no seu Instagram no horário escolhido. Você pode enviar o arquivo do seu aparelho ou colar um link público (https).</div>')
     +(d.instagramConnected
-      ? '<p class="muted">Conta conectada: <strong>@'+esc(d.instagramUsername||'')+'</strong></p>'
+      ? '<p class="muted">Instagram conectado: <strong>@'+esc(d.instagramUsername||'')+'</strong></p>'
       : '<div class="banner err">Seu Instagram ainda não está conectado. Conecte na tela Instagram para os posts saírem.</div>')
+    +((d.youtube&&d.youtube.planAllowed===false)?'<div class="banner">YouTube Shorts é dos planos <strong>IA e Pro</strong>.</div>'
+      :(d.youtube&&d.youtube.connected?'<p class="muted">YouTube conectado: <strong>'+esc(d.youtube.channelTitle||'canal')+'</strong>. Para agendar Short, escolha o tipo YouTube Shorts no novo agendamento.</p>'
+      :'<div class="banner">Para agendar <strong>YouTube Shorts</strong>, conecte o canal em Integrações → YouTube. Se já conectou antes desta atualização, reconecte para autorizar o envio de vídeos.</div>'))
     +metricsSummaryHtml(d.schedules)
     +'<p style="display:flex;gap:9px;flex-wrap:wrap;align-items:center"><button class="btn" onclick="newSchedule()">+ Novo agendamento</button>'
     +'<button class="btn ghost" onclick="toggleAiCreative()">✦ Criar post com IA</button>'
@@ -14456,16 +14607,22 @@ function editSchedule(id){
 function viewScheduleEditor(el){
   var sch=state.editingSchedule;
   el.innerHTML='<h1>'+(sch.id?'Editar agendamento':'Novo agendamento')+'</h1>'
-    +'<p class="subtitle">Envie o arquivo do seu aparelho ou cole um link público, e veja ao lado como o post vai ficar no Instagram.</p>'
+    +'<p class="subtitle">Envie o arquivo do seu aparelho ou cole um link público, e veja a prévia ao lado.</p>'
     +'<div class="sch-layout"><div class="card">'
     +'<label>Tipo</label><select id="schType" onchange="updateSchedulePreview()">'
     +Object.keys(SCHEDULE_LABELS).map(function(t){
       return '<option value="'+t+'"'+(sch.type===t?' selected':'')+'>'+SCHEDULE_LABELS[t]+'</option>'}).join('')
     +'</select>'
-    +'<label>Conta do Instagram</label><select id="schIgAccount">'
+    +'<div id="schYoutubeBox"'+(sch.type==='youtube_short'?'':' style="display:none"')+'>'
+    +'<div class="banner">Shorts: vídeo em pé 9:16, até 3 minutos. Sai no canal conectado em Integrações → YouTube (planos IA e Pro). A plataforma acrescenta #Shorts na descrição se faltar.</div>'
+    +'<label>Título do Short</label><input id="schTitle" maxlength="100" value="'+esc(sch.title||'')+'" placeholder="Título do vídeo" oninput="updateSchedulePreview()">'
+    +'<label>Descrição</label><textarea id="schDescription" rows="4" maxlength="5000" placeholder="Descrição e hashtags" oninput="updateSchedulePreview()">'+esc(sch.description||sch.caption||'')+'</textarea>'
+    +'<div class="row"><div><label>Privacidade</label><select id="schPrivacy"><option value="public"'+(sch.privacyStatus!=='unlisted'&&sch.privacyStatus!=='private'?' selected':'')+'>Público</option><option value="unlisted"'+(sch.privacyStatus==='unlisted'?' selected':'')+'>Não listado</option><option value="private"'+(sch.privacyStatus==='private'?' selected':'')+'>Privado</option></select></div>'
+    +'<div><label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin-top:28px"><input type="checkbox" id="schKids" style="width:auto;margin:0"'+(sch.madeForKids?' checked':'')+'> Feito para crianças</label></div></div></div>'
+    +'<div id="schIgBox"'+(sch.type==='youtube_short'?' style="display:none"':'')+'><label>Conta do Instagram</label><select id="schIgAccount">'
     +((state.igAccounts&&state.igAccounts.length)?state.igAccounts.map(function(a){return '<option value="'+esc(a.accountId)+'"'+((sch.instagramAccountId?String(sch.instagramAccountId)===String(a.accountId):a.primary)?' selected':'')+(a.paused?' disabled':'')+'>@'+esc(a.username||a.accountId)+(a.primary?' (principal)':'')+(a.paused?' — pausada pelo plano':'')+'</option>'}).join(''):'<option value="">Conta principal conectada</option>')
-    +'</select>'
-    +'<div id="schFbPageBox"'+(sch.type==='story'?' style="display:none"':'')+'>'
+    +'</select></div>'
+    +'<div id="schFbPageBox"'+((sch.type==='story'||sch.type==='youtube_short')?' style="display:none"':'')+'>'
     +'<label>Página do Facebook (publicação cruzada)</label><select id="schFbPage"><option value="">Página principal/vinculada</option>'
     +((state.fbPages||[]).map(function(pg){return '<option value="'+esc(pg.id)+'"'+(String(sch.facebookPageId||'')===String(pg.id)?' selected':'')+(pg.paused?' disabled':'')+'>'+esc(pg.name||pg.id)+(pg.primary?' (principal)':'')+(pg.paused?' — pausada pelo plano':'')+'</option>'}).join(''))
     +'</select></div>'
@@ -14520,7 +14677,7 @@ function viewScheduleEditor(el){
     +'<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:6px">'
     +'<button class="btn" id="schSaveBtn" onclick="saveSchedule()">Salvar agendamento</button>'
     +'<button class="btn ghost" onclick="state.editingSchedule=null;render()">Voltar</button></div></div>'
-    +'<div class="preview-wrap"><p class="preview-title">Prévia no Instagram</p>'
+    +'<div class="preview-wrap"><p class="preview-title">Prévia</p>'
     +'<div id="schPreview">'+igPreview(sch)+'</div></div></div>';
   renderSlideThumbs();
 }
@@ -14546,25 +14703,29 @@ async function saveSchedule(){
     mediaUrls:type==='carrossel'?slides:[],
     mediaKind:type==='story'?(sch.mediaKind||scheduleMediaKind({mediaUrl:mediaUrlValue})):'',
     mediaSizeBytes:type==='story'?(sch.mediaSizeBytes||null):null,
-    mediaDurationSeconds:type==='story'?(sch.mediaDurationSeconds||null):null,
     coverUrl:type==='reel'?document.getElementById('schCover').value.trim():'',
     thumbOffsetSeconds:type==='reel'&&thumbRaw!==''?thumbRaw:null,
-    caption:type==='story'?'':document.getElementById('schCaption').value,
+    caption:type==='story'?'':(type==='youtube_short'?document.getElementById('schDescription').value:document.getElementById('schCaption').value),
+    title:type==='youtube_short'?document.getElementById('schTitle').value:'',
+    description:type==='youtube_short'?document.getElementById('schDescription').value:'',
+    privacyStatus:type==='youtube_short'?document.getElementById('schPrivacy').value:'public',
+    madeForKids:type==='youtube_short'?document.getElementById('schKids').checked:false,
+    mediaDurationSeconds:type==='youtube_short'?(sch.mediaDurationSeconds||null):(type==='story'?(sch.mediaDurationSeconds||null):null),
     thumbUrl:sch.thumbUrl||'',
-    crossPostFacebook:type==='story'?false:document.getElementById('schCrossFb').checked,
-    instagramAccountId:document.getElementById('schIgAccount').value,
-    facebookPageId:type==='story'?'':document.getElementById('schFbPage').value,
+    crossPostFacebook:(type==='story'||type==='youtube_short')?false:document.getElementById('schCrossFb').checked,
+    instagramAccountId:type==='youtube_short'?'':document.getElementById('schIgAccount').value,
+    facebookPageId:(type==='story'||type==='youtube_short')?'':document.getElementById('schFbPage').value,
     scheduledAt:when?new Date(when).toISOString():''};
   try{
     if(sch.id)await api(scoped('/api/schedules/'+sch.id),{method:'PUT',body:JSON.stringify(body)});
     else await api(scoped('/api/schedules'),{method:'POST',body:JSON.stringify(body)});
-    state.editingSchedule=null;toast('Pronto! '+(body.type==='story'?'Story programado':'Post programado')+' para '+fmtDate(body.scheduledAt)+'.');render();
+    state.editingSchedule=null;toast('Pronto! '+(body.type==='story'?'Story programado':body.type==='youtube_short'?'Short programado':'Post programado')+' para '+fmtDate(body.scheduledAt)+'.');render();
   }catch(e){toast(e.message)}
 }
 async function publishScheduleNow(id){
-  if(!confirm('Publicar agora no seu Instagram?'))return;
+  var sch=(state.schedules||[]).find(function(x){return x.id===id});if(!confirm(sch&&sch.type==='youtube_short'?'Publicar agora no YouTube?':'Publicar agora no seu Instagram?'))return;
   try{await api(scoped('/api/schedules/'+id+'/publish-now'),{method:'POST',body:'{}'});
-    toast('Publicado no seu Instagram.');}
+    toast(sch&&sch.type==='youtube_short'?'Publicado no YouTube.':'Publicado no seu Instagram.');}
   catch(e){toast(e.message)}
   render();
 }
@@ -15690,19 +15851,41 @@ async function setProspectStatus(id,status){
   try{await api(scoped('/api/prospecting/'+id+'/status'),{method:'POST',body:JSON.stringify({status:status})});render()}
   catch(e){toast(e.message);render()}
 }
+function youtubeRuleHtml(r,i){
+  return '<div class="yt-rule" data-i="'+i+'" style="border:1px solid var(--border,#333);border-radius:12px;padding:12px;margin:10px 0">'
+  +'<div class="row"><div><label>Nome da automação</label><input class="ytRuleName" value="'+esc(r.name||'')+'" placeholder="Ex.: Abelhas — e-book"></div>'
+  +'<div><label>Palavra-chave</label><input class="ytRuleKeyword" value="'+esc(r.keyword||'')+'" placeholder="ABELHA"></div></div>'
+  +'<label>Vídeo específico (link/ID; vazio = canal todo)</label><input class="ytRuleVideo" value="'+esc(r.videoId||'')+'" placeholder="Cole o link do Short/vídeo depois de publicar">'
+  +'<label>Link do e-book/material desta automação</label><input class="ytRuleLink" value="'+esc(r.linkUrl||'')+'" placeholder="https://...">'
+  +'<label>Resposta pública (use {nome} e {link})</label><textarea class="ytRuleReply" rows="2">'+esc(r.replyText||'Olá, {nome}! Aqui está o material que você pediu: {link}')+'</textarea>'
+  +'<div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center"><label style="display:flex;gap:8px;align-items:center;cursor:pointer"><input type="checkbox" class="ytRuleEnabled" style="width:auto;margin:0"'+(r.enabled!==false?' checked':'')+'> Ativa</label>'
+  +'<button class="btn danger small" type="button" onclick="this.closest(\\'.yt-rule\\').remove()">Excluir regra</button></div></div>';
+}
+function addYoutubeRule(){
+  var box=document.getElementById('ytRules');if(!box)return;
+  box.insertAdjacentHTML('beforeend',youtubeRuleHtml({name:'',enabled:true,keyword:'',videoId:'',linkUrl:'',replyText:'Olá, {nome}! Aqui está o material que você pediu: {link}'},box.children.length));
+}
+function collectYoutubeRules(){
+  return Array.prototype.slice.call(document.querySelectorAll('.yt-rule')).map(function(el,i){
+    return {id:'yt-rule-'+(i+1),name:el.querySelector('.ytRuleName').value,keyword:el.querySelector('.ytRuleKeyword').value,
+      videoId:el.querySelector('.ytRuleVideo').value,linkUrl:el.querySelector('.ytRuleLink').value,
+      replyText:el.querySelector('.ytRuleReply').value,enabled:el.querySelector('.ytRuleEnabled').checked};
+  }).filter(function(r){return r.keyword.trim()});
+}
 function youtubeCard(it){
   var y=it.youtube||{};var wsId=(state.workspace&&state.workspace.id)||'';
-  return '<div class="card"><div class="row"><div><h2>YouTube — comentário com palavra-chave '+infoBtn('youtube-comentarios')+'</h2></div>'
+  return '<div class="card"><div class="row"><div><h2>YouTube — Shorts e comentários por vídeo '+infoBtn('youtube-comentarios')+'</h2></div>'
   +'<div style="flex:0 0 auto">'+intStatus(y.enabled,y.enabled?'Ligado':(y.connected?'Conectado':'Configurado'))+'</div></div>'
-  +'<p class="muted" style="line-height:1.6">Quando alguém comentar a palavra-chave, a plataforma responde no próprio comentário com o link do material. O YouTube não tem direct pela API. Verificação a cada 5 minutos.</p>'
+  +'<p class="muted" style="line-height:1.6">Agende Shorts em <strong>Agendamentos → Novo → YouTube Shorts</strong>. Aqui você cria <strong>várias automações</strong>: uma geral para o canal e outras só para um vídeo específico, cada uma com palavra-chave e link próprios. Resposta pública no comentário, verificação a cada 5 minutos.</p>'
   +(y.planAllowed===false?'<div class="banner"><strong>Recurso dos planos IA e Pro.</strong> Seu plano atual'+(y.planName?' ('+esc(y.planName)+')':'')+' não inclui automação no YouTube. Faça upgrade em Minha assinatura.</div>':'')
   +(y.connected?'<p><strong>Canal:</strong> '+esc(y.channelTitle||y.channelId)+'</p>':'')
   +'<label>Client ID do Google (YouTube Data API v3)</label><input id="ytClientId" value="'+esc(y.clientId||'')+'" placeholder="...apps.googleusercontent.com">'
   +'<label>Client Secret</label><input id="ytClientSecret" type="password" autocomplete="off" placeholder="'+(y.hasClientSecret?'Configurado — deixe vazio para manter':'Cole o Client Secret')+'">'
   +'<p class="muted">Redirecionamento autorizado no Google Cloud:<br><code>'+esc(y.redirectUri||'')+'</code></p>'
-  +'<div class="row"><div><label>Palavra-chave</label><input id="ytKeyword" value="'+esc(y.keyword||'ABELHA')+'"></div>'
-  +'<div><label>Vídeo específico (link ou ID; vazio = canal todo)</label><input id="ytVideoId" value="'+esc(y.videoId||'')+'" placeholder="Cole depois de publicar"></div></div>'
-  +'<label>Link do e-book/material</label><input id="ytLink" value="'+esc(y.linkUrl||'')+'" placeholder="https://...">'
+  +'<h3 style="margin:16px 0 6px">Automações por vídeo</h3><div id="ytRules">'
+  +((y.rules&&y.rules.length?y.rules:[{name:'Canal todo',enabled:true,keyword:y.keyword||'ABELHA',videoId:y.videoId||'',linkUrl:y.linkUrl||'',replyText:y.replyText||''}]).map(function(r,i){return youtubeRuleHtml(r,i)}).join(''))
+  +'</div><button class="btn ghost small" type="button" onclick="addYoutubeRule()">+ Adicionar automação para outro vídeo</button>'
+  +'<p class="muted">Vídeo vazio = regra geral do canal. Com vídeo preenchido, só vale naquele vídeo e tem prioridade sobre a geral com a mesma palavra-chave.</p>'
   +'<div style="border:1px solid var(--border,#333);border-radius:12px;padding:12px;margin:10px 0">'
   +'<strong>Hospedar o PDF aqui na Techne Automações</strong>'
   +'<p class="muted" style="line-height:1.6;margin:6px 0">Envie o e-book em PDF (até '+Math.round((y.materialMaxBytes||26214400)/1024/1024)+' MB) e a plataforma gera o link público para a resposta automática. Recurso dos planos IA e Pro; quem tiver o link consegue abrir o PDF.</p>'
@@ -15711,7 +15894,6 @@ function youtubeCard(it){
   +'<p id="ytMaterialStatus" class="muted" style="margin:8px 0 0"></p>'
   +((y.materials&&y.materials.length)?'<div style="display:grid;gap:8px;margin-top:10px">'+y.materials.map(function(m){return '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;justify-content:space-between;border-top:1px solid var(--border,#333);padding-top:8px"><span><strong>'+esc(m.name)+'</strong><br><span class="muted">'+formatFileSize(m.size||0)+' · '+(m.downloads||0)+' abertura(s)</span></span><span style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn ghost small" onclick="useYoutubeMaterial(\\''+esc(m.url)+'\\')"'+(y.planAllowed===false?' disabled':'')+'>Usar este link</button>'+(y.planAllowed===false?'':'<a class="btn ghost small" style="text-decoration:none" href="'+esc(m.url)+'" target="_blank" rel="noopener">Abrir PDF</a>')+'<button class="btn danger small" onclick="deleteYoutubeMaterial(\\''+esc(m.id)+'\\')">Excluir</button></span></div>'}).join('')+'</div>':'<p class="muted" style="margin:8px 0 0">Nenhum PDF hospedado neste espaço ainda.</p>')
   +'</div>'
-  +'<label>Resposta pública (use {nome} e {link})</label><textarea id="ytReply" rows="3">'+esc(y.replyText||'Olá, {nome}! Aqui está o material que você pediu: {link}')+'</textarea>'
   +'<label>Limite de respostas por dia (máx. 100)</label><input id="ytDaily" type="number" min="1" max="100" value="'+esc(y.dailyLimit||50)+'">'
   +'<label style="display:flex;gap:8px;align-items:flex-start;cursor:pointer;margin:12px 0"><input type="checkbox" id="ytConsent" style="width:auto;margin:3px 0 0"'+(y.consentAt?' checked':'')+'> Autorizo a plataforma a responder automaticamente, em nome do meu canal, só comentários com a palavra-chave acima, com o link configurado.</label>'
   +'<label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin:8px 0"><input type="checkbox" id="ytEnabled" style="width:auto;margin:0"'+(y.enabled?' checked':'')+'> Automação ligada</label>'
@@ -15723,7 +15905,8 @@ function youtubeCard(it){
   +(y.connected?'<button class="btn danger" onclick="youtubeAction(\\'disconnect\\')">Desconectar</button>':'')+'</div></div>';
 }
 async function saveYoutube(){
-  try{await api(scoped('/api/integrations'),{method:'PUT',body:JSON.stringify({youtube:{clientId:document.getElementById('ytClientId').value,googleClientSecret:document.getElementById('ytClientSecret').value,keyword:document.getElementById('ytKeyword').value,videoId:document.getElementById('ytVideoId').value,linkUrl:document.getElementById('ytLink').value,replyText:document.getElementById('ytReply').value,dailyLimit:Number(document.getElementById('ytDaily').value),consent:document.getElementById('ytConsent').checked,enabled:document.getElementById('ytEnabled').checked}})});
+  var rules=collectYoutubeRules();if(!rules.length){toast('Adicione ao menos uma automação com palavra-chave.');return}
+  try{await api(scoped('/api/integrations'),{method:'PUT',body:JSON.stringify({youtube:{clientId:document.getElementById('ytClientId').value,googleClientSecret:document.getElementById('ytClientSecret').value,rules:rules,dailyLimit:Number(document.getElementById('ytDaily').value),consent:document.getElementById('ytConsent').checked,enabled:document.getElementById('ytEnabled').checked}})});
   toast('YouTube salvo.');render()}catch(e){toast(e.message)}
 }
 async function youtubeAction(action){
@@ -15731,7 +15914,7 @@ async function youtubeAction(action){
   toast(action==='run'?('Verificados '+d.checked+', responderam '+d.replied+'.'):(action==='test'?'Canal conectado: '+d.channelTitle:'YouTube desconectado.'));render()}catch(e){toast(e.message)}
 }
 function useYoutubeMaterial(url){
-  var input=document.getElementById('ytLink');if(input)input.value=url;
+  var input=document.querySelector('.ytRuleLink');if(input)input.value=url;
   toast('Link do PDF colocado no campo. Clique em Salvar para confirmar.');
 }
 async function uploadYoutubeMaterial(){
@@ -17320,7 +17503,7 @@ async function handleRequest(req, res) {
       pruneOAuthStates();const nonce=crypto.randomBytes(16).toString('hex');pendingOAuthStates.set(nonce,Date.now()+10*60*1000);
       const state=signPayload({purpose:'youtube_oauth',workspaceId:ws.id,userId:user.id,nonce,exp:Date.now()+10*60*1000});
       const redirectUri=(process.env.APP_URL||'https://automacoes.technedigital.com.br')+'/auth/youtube/callback';
-      const params=new URLSearchParams({client_id:c.clientId,redirect_uri:redirectUri,response_type:'code',scope:'https://www.googleapis.com/auth/youtube.force-ssl',access_type:'offline',prompt:'consent select_account',include_granted_scopes:'true',state});
+      const params=new URLSearchParams({client_id:c.clientId,redirect_uri:redirectUri,response_type:'code',scope:'https://www.googleapis.com/auth/youtube.force-ssl https://www.googleapis.com/auth/youtube.upload',access_type:'offline',prompt:'consent select_account',include_granted_scopes:'true',state});
       res.writeHead(302,{Location:'https://accounts.google.com/o/oauth2/v2/auth?'+params.toString()});return res.end();
     }
     if (url.pathname === '/auth/youtube/callback') {
