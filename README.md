@@ -204,5 +204,6 @@ O link público tem token aleatório (`/materiais/<token>.pdf`), entra direto
 no campo do link da automação e pode ser excluído no card — excluir derruba
 o link. A mesma trava IA/Pro vale para enviar, listar e baixar; o Essencial
 não usa. O e-book inicial “Por dentro da colmeia” entra uma única vez no
-workspace da Techne a partir de `assets/` e já fica como link da automação
-ABELHA se o campo estiver vazio.
+workspace da Techne a partir de `assets/`, já fica como link da automação
+ABELHA se o campo estiver vazio e também abre pelo endereço estável
+`/materiais/por-dentro-da-colmeia.pdf`.
