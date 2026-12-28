@@ -3928,7 +3928,9 @@ function sanitizeMaterialName(value) {
 }
 function publicMaterial(record) {
   const publicPath = record.seed === 'natureza-abelha'
-    ? '/materiais/por-dentro-da-colmeia.pdf' : '/materiais/' + record.fileName;
+    ? '/materiais/por-dentro-da-colmeia.pdf'
+    : record.seed === 'natureza-formiga'
+      ? '/materiais/a-fazenda-das-formigas.pdf' : '/materiais/' + record.fileName;
   return {
     id: record.id,
     name: record.originalName || 'material.pdf',
@@ -4108,9 +4110,11 @@ function handlePublicMaterial(req, res, url) {
   if (!Array.isArray(db.materials)) db.materials = [];
   // Endereço estável só do e-book público inicial das abelhas; os demais
   // materiais continuam apenas pelo token aleatório imprevisível.
-  const record = url.pathname === '/materiais/por-dentro-da-colmeia.pdf'
+  const seedByPath = { '/materiais/por-dentro-da-colmeia.pdf':'natureza-abelha',
+    '/materiais/a-fazenda-das-formigas.pdf':'natureza-formiga' };
+  const record = seedByPath[url.pathname]
     ? db.materials.find((m) => m.workspaceId === TECHNE_WORKSPACE_ID &&
-        m.seed === 'natureza-abelha' && !m.deletedAt)
+        m.seed === seedByPath[url.pathname] && !m.deletedAt)
     : (/^[a-f0-9]{64}\.pdf$/.test(fileName)
         ? db.materials.find((m) => m.fileName === fileName && !m.deletedAt)
         : null);
@@ -4181,60 +4185,74 @@ const SEED_MATERIAL = {
   assetPath: path.join(__dirname, 'assets', 'ebook-por-dentro-da-colmeia.pdf'),
   sha256: 'a6808a0beeec6cc0cca7fac8afea61075992dbbaeb3344852be675ebb877a610',
 };
+const SEED_MATERIALS = [
+  { ...SEED_MATERIAL, seed:'natureza-abelha', keyword:'ABELHA', videoId:'AYP67PBWZ54',
+    friendlyPath:'/materiais/por-dentro-da-colmeia.pdf',
+    name:'Abelhas — e-book Por dentro da colmeia',
+    replyText:'🐝 Chegou! Seu e-book "Por dentro da colmeia" está aqui: {link} Depois me conta: você sabia que a rainha não manda em nada?' },
+  { originalName:'ebook-a-fazenda-das-formigas.pdf',
+    assetPath:path.join(__dirname,'assets','ebook-a-fazenda-das-formigas.pdf'),
+    sha256:'518a322e8fdff0a21fcfb7d582ebec06e4dbcf09b54773b8d2b2e316df113468',
+    seed:'natureza-formiga', keyword:'FORMIGA', videoId:'',
+    friendlyPath:'/materiais/a-fazenda-das-formigas.pdf',
+    name:'Formigas — e-book A fazenda das formigas (aguardando vídeo)',
+    replyText:'🐜 Chegou! Seu e-book "A fazenda das formigas" está aqui: {link} Depois me conta: você sabia que a folha é adubo, não comida?' },
+];
 function ensureSeedMaterial() {
   try {
     if (!Array.isArray(db.materials)) db.materials = [];
     const workspace = (db.workspaces || []).find((w) => w.id === TECHNE_WORKSPACE_ID);
-    if (!workspace || !fs.existsSync(SEED_MATERIAL.assetPath)) return;
-    let record = db.materials.find((m) => m.workspaceId === workspace.id &&
-      m.seed === 'natureza-abelha');
-    if (record && record.deletedAt) return;
+    if (!workspace) return;
     fs.mkdirSync(MATERIALS_DIR, { recursive: true });
     let changed = false;
-    if (!record) {
-      let fileName;
-      let finalPath;
-      do {
-        fileName = crypto.randomBytes(32).toString('hex') + '.pdf';
-        finalPath = path.join(MATERIALS_DIR, fileName);
-      } while (fs.existsSync(finalPath) || db.materials.some((m) => m.fileName === fileName));
-      fs.copyFileSync(SEED_MATERIAL.assetPath, finalPath);
-      fs.chmodSync(finalPath, 0o644);
-      const stat = fs.statSync(finalPath);
-      record = {
-        id: uid('material'), workspaceId: workspace.id, fileName,
-        originalName: SEED_MATERIAL.originalName, contentType: 'application/pdf',
-        size: stat.size, sha256: SEED_MATERIAL.sha256, downloads: 0,
-        lastDownloadAt: null, createdAt: now(), createdBy: 'sistema',
-        deletedAt: null, seed: 'natureza-abelha',
-      };
-      db.materials.unshift(record);
-      changed = true;
-      audit(null, 'material.seeded',
-        'Material PDF "' + SEED_MATERIAL.originalName + '" hospedado no workspace da Techne para a automação ABELHA.',
-        workspace.id);
-    } else {
-      const finalPath = path.join(MATERIALS_DIR, record.fileName);
-      if (!fs.existsSync(finalPath) || record.sha256 !== SEED_MATERIAL.sha256) {
-        fs.copyFileSync(SEED_MATERIAL.assetPath, finalPath);
-        fs.chmodSync(finalPath, 0o644);
-        record.sha256 = SEED_MATERIAL.sha256;
-        record.size = fs.statSync(finalPath).size;
-        changed = true;
+    const c = youtubeCfg(workspace);
+    c.rules = normalizeYoutubeRules(c);
+    for (const seed of SEED_MATERIALS) {
+      if (!fs.existsSync(seed.assetPath)) continue;
+      let record = db.materials.find((m) => m.workspaceId === workspace.id && m.seed === seed.seed);
+      if (record && record.deletedAt) continue;
+      if (!record) {
+        let fileName, finalPath;
+        do { fileName = crypto.randomBytes(32).toString('hex') + '.pdf';
+          finalPath = path.join(MATERIALS_DIR, fileName);
+        } while (fs.existsSync(finalPath) || db.materials.some((m) => m.fileName === fileName));
+        fs.copyFileSync(seed.assetPath, finalPath); fs.chmodSync(finalPath, 0o644);
+        record = { id: uid('material'), workspaceId: workspace.id, fileName,
+          originalName: seed.originalName, contentType: 'application/pdf',
+          size: fs.statSync(finalPath).size, sha256: seed.sha256, downloads: 0,
+          lastDownloadAt: null, createdAt: now(), createdBy: 'sistema',
+          deletedAt: null, seed: seed.seed };
+        db.materials.unshift(record); changed = true;
+        audit(null, 'material.seeded', 'Material PDF "' + seed.originalName + '" hospedado para a automação ' + seed.keyword + '.', workspace.id);
+      } else {
+        const finalPath = path.join(MATERIALS_DIR, record.fileName);
+        if (!fs.existsSync(finalPath) || record.sha256 !== seed.sha256) {
+          fs.copyFileSync(seed.assetPath, finalPath); fs.chmodSync(finalPath, 0o644);
+          record.sha256 = seed.sha256; record.size = fs.statSync(finalPath).size; changed = true;
+        }
+      }
+      const friendlyUrl = appBaseUrl() + seed.friendlyPath;
+      let rule = c.rules.find((r) => youtubeNormalize(r.keyword) === seed.keyword);
+      if (!rule) {
+        rule = { id: 'yt-' + seed.keyword.toLowerCase(), name: seed.name, enabled: true,
+          keyword: seed.keyword, videoId: seed.videoId, linkUrl: friendlyUrl, replyText: seed.replyText };
+        c.rules.push(rule); changed = true;
+      } else {
+        if (!rule.linkUrl) { rule.linkUrl = friendlyUrl; changed = true; }
+        if (seed.videoId && !rule.videoId) { rule.videoId = seed.videoId; changed = true; }
+        if (!rule.name) { rule.name = seed.name; changed = true; }
+      }
+      if (seed.keyword === 'ABELHA' && (!c.linkUrl || /\/materiais\/[a-f0-9]{64}\.pdf$/.test(c.linkUrl))) {
+        if (c.linkUrl !== friendlyUrl) changed = true; c.linkUrl = friendlyUrl;
       }
     }
-    const c = youtubeCfg(workspace);
     if (!c.keyword) { c.keyword = 'ABELHA'; changed = true; }
-    const friendlyUrl = appBaseUrl() + '/materiais/por-dentro-da-colmeia.pdf';
-    const tokenUrl = appBaseUrl() + '/materiais/' + record.fileName;
-    if (!c.linkUrl || c.linkUrl === tokenUrl) {
-      if (c.linkUrl !== friendlyUrl) changed = true;
-      c.linkUrl = friendlyUrl;
-    }
+    // Marcelo pediu ligar: só liga com canal conectado + consentimento já registrado.
+    if (!c.enabled && c.token && c.channelId && c.consentAt &&
+        c.rules.some((r) => r.enabled && r.linkUrl)) { c.enabled = true; changed = true;
+      audit(null,'youtube.enabled','Automação do YouTube ligada (canal conectado e consentimento registrado).',workspace.id); }
     if (changed) saveDb();
-  } catch (err) {
-    console.error('[materiais] seed do e-book falhou:', err.message);
-  }
+  } catch (err) { console.error('[materiais] seed do e-book falhou:', err.message); }
 }
 
 /* ================================================================== */
@@ -15875,10 +15893,17 @@ function collectYoutubeRules(){
 function youtubeCard(it){
   var y=it.youtube||{};var wsId=(state.workspace&&state.workspace.id)||'';
   return '<div class="card"><div class="row"><div><h2>YouTube — Shorts e comentários por vídeo '+infoBtn('youtube-comentarios')+'</h2></div>'
-  +'<div style="flex:0 0 auto">'+intStatus(y.enabled,y.enabled?'Ligado':(y.connected?'Conectado':'Configurado'))+'</div></div>'
+  +'<div style="flex:0 0 auto">'+intStatus(y.connected||y.configured||y.enabled,y.enabled?'Ligado':(y.connected?'Conectado — automação desligada':(y.configured?'Configurado':'Não configurado')))+'</div></div>'
   +'<p class="muted" style="line-height:1.6">Agende Shorts em <strong>Agendamentos → Novo → YouTube Shorts</strong>. Aqui você cria <strong>várias automações</strong>: uma geral para o canal e outras só para um vídeo específico, cada uma com palavra-chave e link próprios. Resposta pública no comentário, verificação a cada 5 minutos.</p>'
   +(y.planAllowed===false?'<div class="banner"><strong>Recurso dos planos IA e Pro.</strong> Seu plano atual'+(y.planName?' ('+esc(y.planName)+')':'')+' não inclui automação no YouTube. Faça upgrade em Minha assinatura.</div>':'')
   +(y.connected?'<p><strong>Canal:</strong> '+esc(y.channelTitle||y.channelId)+'</p>':'')
+  +'<div style="border:1px solid var(--border,#333);border-radius:12px;padding:12px;margin:10px 0"><strong>Para vender este recurso</strong><ul style="margin:8px 0;padding-left:18px;line-height:1.7">'
+  +'<li>'+(y.clientId&&y.hasClientSecret?'✅':'⬜')+' Credenciais Google salvas</li>'
+  +'<li>'+(y.connected?'✅':'⬜')+' Canal conectado</li>'
+  +'<li>'+(y.consentAt?'✅':'⬜')+' Consentimento marcado</li>'
+  +'<li>'+(y.rules&&y.rules.some(function(r){return r.enabled&&r.linkUrl})?'✅':'⬜')+' Regra ativa com link do material</li>'
+  +'<li>'+(y.enabled?'✅':'⬜')+' Automação ligada</li></ul>'
+  +'<p class="muted" style="line-height:1.6;margin:0">Hoje cada cliente usa o <strong>próprio projeto no Google Cloud</strong> (Client ID/Secret dele). Para vender em escala sem esse passo, a Techne precisa de <strong>um app Google central verificado</strong> (escopos youtube.force-ssl e youtube.upload são confidenciais: exigem vídeo de demonstração e verificação) e <strong>aumento de cota</strong> — a padrão é 10.000 unidades/dia por projeto: ler comentários 1, responder 50, enviar Short ~1.600. Sem verificação, o Google mostra tela de app não verificado e pode limitar usuários.</p></div>'
   +'<label>Client ID do Google (YouTube Data API v3)</label><input id="ytClientId" value="'+esc(y.clientId||'')+'" placeholder="...apps.googleusercontent.com">'
   +'<label>Client Secret</label><input id="ytClientSecret" type="password" autocomplete="off" placeholder="'+(y.hasClientSecret?'Configurado — deixe vazio para manter':'Cole o Client Secret')+'">'
   +'<p class="muted">Redirecionamento autorizado no Google Cloud:<br><code>'+esc(y.redirectUri||'')+'</code></p>'
