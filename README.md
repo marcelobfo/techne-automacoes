@@ -181,3 +181,18 @@ proxy apontando para a máquina do Easypanel na 443.
 <!-- deploy automático ativo -->
 
 <!-- redeploy automático confirmado -->
+
+## YouTube — comentário com palavra-chave (planos IA e Pro)
+
+Integração em Integrações → YouTube, via YouTube Data API v3 oficial e OAuth do
+dono do canal (`youtube.force-ssl`). Sem webhook de comentários: a plataforma
+verifica a cada 5 minutos e responde publicamente no próprio comentário com o
+link configurado (não existe DM do YouTube pela API). Travas: consentimento
+explícito, uma resposta por pessoa/vídeo, limite diário (máx. 100) e no máximo
+5 respostas por rodada. Cota padrão do Google: 10.000 unidades/dia por projeto;
+ler comentários custa 1 e responder custa 50. Recurso travado no plano
+Essencial (backend e tela); liberado nos planos IA e Pro. Para usar: ativar a
+YouTube Data API v3 no Google Cloud, criar cliente OAuth Web com o
+redirecionamento `/auth/youtube/callback` mostrado no card, colar Client
+ID/Secret na plataforma (nunca no chat) e conectar com a conta dona do canal.
+App OAuth em modo de teste pode expirar o acesso em 7 dias.
