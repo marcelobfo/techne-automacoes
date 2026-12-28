@@ -141,6 +141,7 @@ function emptyIntegrations() {
     crm: { url: '', provider: '' },
     asaas: { apiKey: '', environment: 'sandbox', webhookToken: '' },
     googlePlaces: { apiKey: '' },
+    youtube: { enabled:false, consentAt:null, clientId:'', googleClientSecret:'', token:'', accessToken:'', accessExpiresAt:0, channelId:'', channelTitle:'', connectedAt:null, keyword:'ABELHA', videoId:'', linkUrl:'', replyText:'Olá, {nome}! Aqui está o material que você pediu: {link}', dailyLimit:50, processed:[], quotaDate:'', quotaUnits:0, repliesDate:'', repliesToday:0, lastPollAt:null, lastReplyAt:null, lastError:'' },
     emailSmtp: { host: '', port: 587, secure: false, user: '', pass: '', from: '' },
     messaging: { whatsappEnabled: true },
     quickReplies: ['Olá! Como posso ajudar?', 'Obrigado pelo contato! Já te respondo.', 'Pode me passar seu WhatsApp com DDD?'],
@@ -204,6 +205,7 @@ function normalizeIntegrations(raw) {
     meetingReminders: normalizeMeetingReminderSettings(raw.meetingReminders),
     asaas: { ...base.asaas, ...(raw.asaas || {}) },
     googlePlaces: { ...base.googlePlaces, ...(raw.googlePlaces || {}) },
+    youtube: { ...base.youtube, ...(raw.youtube || {}), processed:Array.isArray(raw.youtube&&raw.youtube.processed)?raw.youtube.processed.slice(-1000):[] },
     emailSmtp: { ...base.emailSmtp, ...(raw.emailSmtp || {}) },
     messaging: { whatsappEnabled: !(raw.messaging && raw.messaging.whatsappEnabled === false) },
     quickReplies: Array.isArray(raw.quickReplies) ? raw.quickReplies.map((q) => String(q).slice(0, 500)).slice(0, 20) : base.quickReplies,
@@ -222,7 +224,9 @@ function normalizeIntegrations(raw) {
   };
 }
 function getIntegrations(workspace) {
-  workspace.integrations = normalizeIntegrations(workspace.integrations);
+  if (!(workspace.integrations && workspace.integrations.youtube && workspace.integrations.ai && workspace.integrations.whatsapp)) {
+    workspace.integrations = normalizeIntegrations(workspace.integrations);
+  }
   const ai = workspace.integrations.ai;
   ai.model = normalizeAiModel(ai.provider, ai.model);
   return workspace.integrations;
@@ -268,6 +272,7 @@ function publicIntegrations(workspace) {
       from: it.emailSmtp.from || '', hasPass: Boolean(it.emailSmtp.pass),
       configured: Boolean(it.emailSmtp.host && it.emailSmtp.from) },
     googlePlaces: { hasApiKey: Boolean(it.googlePlaces.apiKey), configured: Boolean(it.googlePlaces.apiKey) },
+    youtube: { enabled:Boolean(it.youtube.enabled), consentAt:it.youtube.consentAt||null, clientId:it.youtube.clientId||'', hasClientSecret:Boolean(it.youtube.googleClientSecret), connected:Boolean(it.youtube.token&&it.youtube.channelId), channelId:it.youtube.channelId||'', channelTitle:it.youtube.channelTitle||'', connectedAt:it.youtube.connectedAt||null, keyword:it.youtube.keyword||'ABELHA', videoId:it.youtube.videoId||'', linkUrl:it.youtube.linkUrl||'', replyText:it.youtube.replyText||'', dailyLimit:Number(it.youtube.dailyLimit)||50, quotaDate:it.youtube.quotaDate||'', quotaUnits:Number(it.youtube.quotaUnits)||0, repliesToday:it.youtube.repliesDate===youtubeQuotaDate()?Number(it.youtube.repliesToday)||0:0, lastPollAt:it.youtube.lastPollAt||null, lastReplyAt:it.youtube.lastReplyAt||null, lastError:it.youtube.lastError||'', redirectUri:(process.env.APP_URL||'https://automacoes.technedigital.com.br')+'/auth/youtube/callback', configured:Boolean(it.youtube.clientId&&it.youtube.googleClientSecret&&it.youtube.token), planAllowed:youtubePlanAllowed(workspace), planName:(workspacePlan(workspace)||{}).name||null },
     channelAccounts: channelAccounts(workspace),
     meetingReminders: normalizeMeetingReminderSettings(it.meetingReminders),
     calendar: { link: it.calendar.link, icalUrl: it.calendar.icalUrl || '', hasCalendlyToken: Boolean(it.calendar.calendlyToken), calendlyEventType: it.calendar.calendlyEventType || '', configured: Boolean(it.calendar.link || it.calendar.icalUrl || it.calendar.calendlyToken) },
@@ -1038,6 +1043,79 @@ async function fireWebhook(workspace, event, { campaign = null, contact = {}, te
 }
 
 /* Envia o evento para todos os destinos configurados (webhook, Sheets, Zapier/Make, CRM). */
+
+/* YouTube: comentários por palavra-chave via Data API v3 oficial.
+ * Sem webhook de comentários: polling. Resposta pública no próprio
+ * comentário (não existe DM do YouTube pela API). Travas anti-spam:
+ * consentimento explícito do dono, 1 resposta por pessoa/vídeo,
+ * limite diário configurável (máx. 100), no máx. 5 por rodada. */
+function youtubeQuotaDate(){try{return new Intl.DateTimeFormat('en-CA',{timeZone:'America/Los_Angeles',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date())}catch{return new Date().toISOString().slice(0,10)}}
+function youtubeCfg(ws){return getIntegrations(ws).youtube}
+function youtubeQuota(ws,units){const c=youtubeCfg(ws),d=youtubeQuotaDate();if(c.quotaDate!==d){c.quotaDate=d;c.quotaUnits=0}if(c.repliesDate!==d){c.repliesDate=d;c.repliesToday=0}c.quotaUnits=(Number(c.quotaUnits)||0)+units;return c.quotaUnits}
+function youtubeNormalize(v){return String(v||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toUpperCase()}
+function youtubeKeywordMatch(text,keyword){const k=youtubeNormalize(keyword).trim();if(!k)return false;const t=' '+youtubeNormalize(text).replace(/[^A-Z0-9]+/g,' ')+' ';return t.includes(' '+k.replace(/[^A-Z0-9]+/g,' ').trim()+' ')}
+function youtubeVideoId(v){const x=String(v||'').trim();const m=x.match(/(?:youtu\.be\/|youtube\.com\/(?:watch\?v=|shorts\/|live\/))([A-Za-z0-9_-]{4,})/);return (m?m[1]:x).slice(0,40)}
+async function youtubeToken(ws,force){
+ const c=youtubeCfg(ws); if(!c.clientId||!c.googleClientSecret||!c.token)throw new Error('YouTube não conectado. Salve Client ID/Secret e clique em Conectar canal.');
+ if(!force&&c.accessToken&&Number(c.accessExpiresAt)>Date.now()+60000)return c.accessToken;
+ const r=await fetch(process.env.GOOGLE_OAUTH_TOKEN_URL||'https://oauth2.googleapis.com/token',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({client_id:c.clientId,client_secret:c.googleClientSecret,refresh_token:c.token,grant_type:'refresh_token'}),signal:AbortSignal.timeout(15000)});
+ const d=await r.json().catch(()=>({})); if(!r.ok||!d.access_token)throw new Error('Google recusou renovar o acesso ao YouTube. Reconecte o canal. '+(d.error_description||d.error||''));
+ c.accessToken=d.access_token;c.accessExpiresAt=Date.now()+(Number(d.expires_in)||3600)*1000;saveDb();return c.accessToken;
+}
+async function youtubeApi(ws,path,opts={}){
+ let token=await youtubeToken(ws,false);
+ const call=async()=>fetch((process.env.YOUTUBE_API_BASE||'https://www.googleapis.com/youtube/v3')+path,{method:opts.method||'GET',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:opts.body?JSON.stringify(opts.body):undefined,signal:AbortSignal.timeout(20000)});
+ let r=await call(); if(r.status===401){token=await youtubeToken(ws,true);r=await call()}
+ const d=await r.json().catch(()=>({}));
+ if(!r.ok){const msg=((d.error&&d.error.message)||('HTTP '+r.status));const e=new Error('YouTube API: '+msg);e.status=r.status;e.reason=d.error&&d.error.errors&&d.error.errors[0]&&d.error.errors[0].reason;throw e}
+ return d;
+}
+async function youtubePollWorkspace(ws,manual){
+ const c=youtubeCfg(ws); const out={checked:0,matched:0,replied:0,skipped:0};
+ if(!c.enabled&&!manual)return out;
+ if(automationsBlocked(ws))return out;
+ if(!youtubePlanAllowed(ws)){if(manual)throw new Error(youtubePlanError());return out}
+ if(!c.consentAt)throw new Error('Ligue a automação marcando o consentimento explícito primeiro.');
+ if(!c.linkUrl)throw new Error('Informe o link do e-book/material antes de ligar.');
+ youtubeQuota(ws,0);
+ const daily=Math.min(100,Math.max(1,Number(c.dailyLimit)||50));
+ if((Number(c.repliesToday)||0)>=daily){c.lastError='Limite diário de respostas atingido ('+daily+').';saveDb();return out}
+ const params=new URLSearchParams({part:'snippet',order:'time',maxResults:'50',textFormat:'plainText'});
+ if(c.videoId)params.set('videoId',c.videoId);else if(c.channelId)params.set('allThreadsRelatedToChannelId',c.channelId);else throw new Error('Conecte o canal ou informe o vídeo.');
+ youtubeQuota(ws,1);
+ const data=await youtubeApi(ws,'/commentThreads?'+params.toString());
+ c.lastPollAt=now();c.lastError='';
+ const processed=new Set((c.processed||[]).map(x=>x.commentId));
+ const authorVideo=new Set((c.processed||[]).filter(x=>x.replied).map(x=>x.authorChannelId+'|'+x.videoId));
+ for(const thread of (data.items||[]).slice().reverse()){
+  const sn=thread.snippet||{},top=sn.topLevelComment||{},cs=top.snippet||{};
+  const commentId=top.id||thread.id,videoId=sn.videoId||c.videoId||'',authorId=(cs.authorChannelId&&cs.authorChannelId.value)||'';
+  out.checked++;
+  if(!commentId||processed.has(commentId)||authorId===c.channelId){out.skipped++;continue}
+  if(!youtubeKeywordMatch(cs.textOriginal||cs.textDisplay||'',c.keyword)){out.skipped++;continue}
+  out.matched++;
+  if(authorVideo.has(authorId+'|'+videoId)){c.processed.push({commentId,authorChannelId:authorId,videoId,replied:false,reason:'ja-respondido',at:now()});out.skipped++;continue}
+  if(out.replied>=5||(Number(c.repliesToday)||0)>=daily)break;
+  const nome=String(cs.authorDisplayName||'').replace(/^@/,'').split(/\s+/)[0]||'';
+  let text=String(c.replyText||'Aqui está o material que você pediu: {link}').replaceAll('{nome}',nome).replaceAll('{link}',c.linkUrl).trim();
+  if(!text.includes(c.linkUrl))text+=' '+c.linkUrl;
+  youtubeQuota(ws,50);
+  const created=await youtubeApi(ws,'/comments?part=snippet',{method:'POST',body:{snippet:{parentId:thread.id,textOriginal:text.slice(0,900)}}});
+  c.processed.push({commentId,threadId:thread.id,replyId:created.id||'',authorChannelId:authorId,authorName:cs.authorDisplayName||'',videoId,replied:true,at:now()});
+  authorVideo.add(authorId+'|'+videoId);c.repliesToday=(Number(c.repliesToday)||0)+1;c.lastReplyAt=now();out.replied++;
+  recordEvent(ws.id,'comment','YouTube: palavra-chave '+c.keyword,'Respondi '+(cs.authorDisplayName||'um comentário')+' com o link configurado.','youtube',{section:'integrations'});
+  audit(null,'youtube.comment_replied','Resposta automática no YouTube para comentário com '+c.keyword+' no vídeo '+videoId+'.',ws.id);
+  if(out.replied<5)await new Promise(r=>setTimeout(r,2000));
+ }
+ c.processed=(c.processed||[]).slice(-1000);saveDb();return out;
+}
+let youtubePolling=false;
+async function runYoutubePoll(){
+ if(youtubePolling)return;youtubePolling=true;
+ try{for(const ws of db.workspaces||[]){const c=youtubeCfg(ws);if(c.enabled&&c.token){try{await youtubePollWorkspace(ws,false)}catch(e){c.lastError=String(e.message||e).slice(0,300);saveDb();console.error('[youtube]',ws.slug,e.message)}}}}
+ finally{youtubePolling=false}
+}
+
 function fireIntegrations(workspace, event, opts = {}) {
   for (const dest of ['webhook', 'sheets', 'zapier', 'crm']) {
     void fireWebhook(workspace, event, { ...opts, dest });
@@ -4817,7 +4895,7 @@ function billingSettings() {
 const DEFAULT_PLAN_CATALOG = [
   { id: 'essencial', name: 'Essencial', value: 149, featured: false,
     description: 'Automação completa para atender e vender, com a sua própria chave de IA.',
-    aiIncluded: false, aiPosts: false, monthlyTokens: 0, monthlyImages: 0,
+    aiIncluded: false, aiPosts: false, youtubeAutomation: false, monthlyTokens: 0, monthlyImages: 0,
     maxInstagramAccounts: 1, maxWhatsappAccounts: 1, maxFacebookPages: 1, maxUsers: 1, maxDepartments: 1,
     features: ['1 usuário da equipe', 'Instagram e WhatsApp oficiais (API da Meta)',
       'Contatos ilimitados, sem custo por contato',
@@ -4828,7 +4906,7 @@ const DEFAULT_PLAN_CATALOG = [
       'Agente de IA com a sua chave (Gemini, OpenAI ou Claude)'] },
   { id: 'ia', name: 'IA', value: 249, featured: true,
     description: 'Tudo do Essencial com a IA já integrada, sem configurar chave.',
-    aiIncluded: true, aiPosts: true, monthlyTokens: 1000000, monthlyImages: 30,
+    aiIncluded: true, aiPosts: true, youtubeAutomation: true, monthlyTokens: 1000000, monthlyImages: 30,
     maxInstagramAccounts: 1, maxWhatsappAccounts: 1, maxFacebookPages: 1, maxUsers: 3, maxDepartments: 3,
     features: ['Tudo do plano Essencial', 'Até 3 usuários da equipe, com setores',
       'Contatos ilimitados, sem custo por contato',
@@ -4839,7 +4917,7 @@ const DEFAULT_PLAN_CATALOG = [
       'Acabou o limite? Use sua chave ou faça upgrade'] },
   { id: 'pro', name: 'Pro', value: 499, featured: false,
     description: 'Para quem vende muito: até 3 contas de cada canal, limites maiores de IA e suporte prioritário.',
-    aiIncluded: true, aiPosts: true, monthlyTokens: 3000000, monthlyImages: 100,
+    aiIncluded: true, aiPosts: true, youtubeAutomation: true, monthlyTokens: 3000000, monthlyImages: 100,
     maxInstagramAccounts: 3, maxWhatsappAccounts: 3, maxFacebookPages: 3, maxUsers: 10, maxDepartments: 10,
     features: ['Tudo do plano IA', 'Até 10 usuários da equipe, com setores',
       'Até 3 contas de Instagram, WhatsApp e Facebook no mesmo espaço',
@@ -4866,6 +4944,7 @@ function sanitizePlan(p, i) {
     featured: Boolean(p.featured),
     aiIncluded: Boolean(p.aiIncluded),
     aiPosts: Boolean(p.aiPosts),
+    youtubeAutomation: p.youtubeAutomation != null ? Boolean(p.youtubeAutomation) : Boolean(base.youtubeAutomation),
     monthlyTokens: Math.max(0, Math.floor(Number(p.monthlyTokens) || 0)),
     monthlyImages: Math.max(0, Math.floor(Number(p.monthlyImages) || 0)),
     maxInstagramAccounts: Math.min(10, Math.max(1, Math.floor(Number(p.maxInstagramAccounts) || Number(base.maxInstagramAccounts) || 1))),
@@ -4884,15 +4963,19 @@ function planCatalog() {
   const catalog = b.planCatalog.map((p, i) => sanitizePlan(p, i));
   // Limites pré-registrados dos planos oficiais (26/12/2026): corrigem
   // catálogos antigos salvos sem os valores e valem já na troca de plano.
-  const presetAi = { essencial: { aiIncluded: false, aiPosts: false, monthlyTokens: 0, monthlyImages: 0 },
-    ia: { aiIncluded: true, aiPosts: true, monthlyTokens: 1000000, monthlyImages: 30 },
-    pro: { aiIncluded: true, aiPosts: true, monthlyTokens: 3000000, monthlyImages: 100 } };
+  const presetAi = { essencial: { aiIncluded: false, aiPosts: false, youtubeAutomation: false, monthlyTokens: 0, monthlyImages: 0 },
+    ia: { aiIncluded: true, aiPosts: true, youtubeAutomation: true, monthlyTokens: 1000000, monthlyImages: 30 },
+    pro: { aiIncluded: true, aiPosts: true, youtubeAutomation: true, monthlyTokens: 3000000, monthlyImages: 100 } };
   for (const plan of catalog) {
     if (presetAi[plan.id]) Object.assign(plan, presetAi[plan.id]);
     plan.features = plan.features.filter((f) => !/usu[aá]rios? da equipe/i.test(f));
     plan.features.splice(Math.min(2, plan.features.length), 0,
       plan.maxUsers === 1 ? '1 usuário da equipe'
         : 'Até ' + plan.maxUsers + ' usuários da equipe, com setores');
+    if (plan.youtubeAutomation && !plan.features.some((f) => /YouTube/i.test(f))) {
+      plan.features.splice(Math.min(3, plan.features.length), 0,
+        'Automação de comentários no YouTube por palavra-chave');
+    }
     if (plan.id === 'pro') {
       if (Number(plan.value) === 399) plan.value = 499;
       const feat = 'Até 3 contas de Instagram, WhatsApp e Facebook no mesmo espaço';
@@ -5039,6 +5122,17 @@ function workspacePlan(workspace) {
   const cleanName = String(sub.planName || '').replace(/^Techne Automações\s+/i, '').trim();
   return planCatalog().find((p) => (sub.planId && p.id === sub.planId) ||
     (!sub.planId && (p.name === sub.planName || p.name === cleanName))) || null;
+}
+function youtubePlanAllowed(workspace) {
+  if (!workspace || workspace.id === TECHNE_WORKSPACE_ID) return true;
+  const sub = workspaceSubscription(workspace);
+  if (!sub) return true;
+  const plan = workspacePlan(workspace);
+  if (!plan) return true;
+  return Boolean(plan.youtubeAutomation);
+}
+function youtubePlanError() {
+  return 'Automação de comentários no YouTube é dos planos IA e Pro. Faça upgrade em Minha assinatura para usar.';
 }
 /* Direito à IA integrada (token da plataforma) deste workspace.
  * Sem assinatura (espaço da Techne e clientes criados manualmente antes
@@ -9144,14 +9238,15 @@ async function handleApi(req, res, url) {
     if (req.method === 'GET' && !parts[2]) {
       const pub = publicIntegrations(workspace);
       const limited = clientRoleOf(user) === 'owner'
-        ? { whatsapp: pub.whatsapp, messaging: pub.messaging, asaas: pub.asaas, emailSmtp: pub.emailSmtp, googlePlaces: pub.googlePlaces, quickReplies: pub.quickReplies }
+        ? { whatsapp: pub.whatsapp, messaging: pub.messaging, asaas: pub.asaas, emailSmtp: pub.emailSmtp, googlePlaces: pub.googlePlaces, youtube: pub.youtube, quickReplies: pub.quickReplies }
         : { quickReplies: pub.quickReplies };
       return sendJson(res, 200, { integrations: isAdminUser ? pub : limited });
     }
     if (!isAdminUser && !(req.method === 'PUT' && !parts[2]) &&
         !(req.method === 'POST' && parts[2] === 'asaas' && parts[3] === 'test') &&
         !(req.method === 'POST' && parts[2] === 'whatsapp' && ['embedded-connect', 'disconnect'].includes(parts[3])) &&
-        !(req.method === 'POST' && parts[2] === 'email' && parts[3] === 'test')) {
+        !(req.method === 'POST' && parts[2] === 'email' && parts[3] === 'test') &&
+        !(req.method === 'POST' && parts[2] === 'youtube' && ['test','run','disconnect'].includes(parts[3]))) {
       return sendJson(res, 403, { ok: false, error: 'Integrações são configuradas pela Techne. Fale com a gente para conectar uma ferramenta.' });
     }
     if (req.method === 'POST' && parts[2] === 'whatsapp' && parts[3] === 'embedded-connect') {
@@ -9196,6 +9291,16 @@ async function handleApi(req, res, url) {
       if (r.status !== 200) return sendJson(res, r.status, { ok: false, error: r.error });
       return sendJson(res, 200, { ok: true, environment: r.environment });
     }
+    if (req.method === 'POST' && parts[2] === 'youtube' && ['test','run','disconnect'].includes(parts[3])) {
+      if (!isAdminUser && clientRoleOf(user) !== 'owner') return sendJson(res,403,{ok:false,error:'Só o dono da conta configura o YouTube.'});
+      const c=youtubeCfg(workspace);
+      if(parts[3]!=='disconnect'&&!youtubePlanAllowed(workspace))return sendJson(res,403,{ok:false,error:youtubePlanError()});
+      try{
+        if(parts[3]==='disconnect'){c.token='';c.accessToken='';c.accessExpiresAt=0;c.channelId='';c.channelTitle='';c.connectedAt=null;c.enabled=false;audit(user,'youtube.disconnected','Canal do YouTube desconectado em "'+workspace.name+'".',workspace.id);saveDb();return sendJson(res,200,{ok:true,integrations:publicIntegrations(workspace)})}
+        if(parts[3]==='test'){youtubeQuota(workspace,1);const d=await youtubeApi(workspace,'/channels?part=snippet&mine=true');const ch=(d.items||[])[0];if(!ch)throw new Error('Nenhum canal encontrado nesta conta Google.');c.channelId=ch.id;c.channelTitle=(ch.snippet&&ch.snippet.title)||c.channelTitle;c.lastError='';saveDb();return sendJson(res,200,{ok:true,channelId:ch.id,channelTitle:c.channelTitle,integrations:publicIntegrations(workspace)})}
+        const result=await youtubePollWorkspace(workspace,true);return sendJson(res,200,{ok:true,...result,integrations:publicIntegrations(workspace)});
+      }catch(e){c.lastError=String(e.message||e).slice(0,300);saveDb();return sendJson(res,422,{ok:false,error:e.message})}
+    }
     if (req.method === 'PUT' && !parts[2]) {
       const rawBody = await readBody(req);
       const body = isAdminUser ? rawBody
@@ -9203,7 +9308,8 @@ async function handleApi(req, res, url) {
             asaas: rawBody.asaas, quickReplies: rawBody.quickReplies,
             googlePlaces: clientRoleOf(user) === 'owner' ? rawBody.googlePlaces : undefined,
             messaging: clientRoleOf(user) === 'owner' ? rawBody.messaging : undefined,
-            emailSmtp: clientRoleOf(user) === 'owner' ? rawBody.emailSmtp : undefined };
+            emailSmtp: clientRoleOf(user) === 'owner' ? rawBody.emailSmtp : undefined,
+            youtube: clientRoleOf(user) === 'owner' ? rawBody.youtube : undefined };
       const it = getIntegrations(workspace);
       const changed = [];
       const validUrl = (v) => {
@@ -9333,6 +9439,23 @@ async function handleApi(req, res, url) {
         if (placesKey) it.googlePlaces.apiKey = placesKey;
         if (body.googlePlaces.clearApiKey) it.googlePlaces.apiKey = '';
         changed.push('Google Places (prospecção)');
+      }
+      if (body.youtube && typeof body.youtube === 'object') {
+        if(!youtubePlanAllowed(workspace))return sendJson(res,403,{ok:false,error:youtubePlanError()});
+        const y=body.youtube,c=it.youtube;
+        if(y.clientId!=null)c.clientId=String(y.clientId).trim().slice(0,300);
+        if(String(y.googleClientSecret||'').trim())c.googleClientSecret=String(y.googleClientSecret).trim();
+        if(y.clearClientSecret)c.googleClientSecret='';
+        c.keyword=String(y.keyword||'ABELHA').trim().toUpperCase().slice(0,40)||'ABELHA';
+        c.videoId=youtubeVideoId(y.videoId||'');
+        c.linkUrl=String(y.linkUrl||'').trim().slice(0,1000);
+        if(c.linkUrl&&!validUrl(c.linkUrl))return sendJson(res,400,{ok:false,error:'Link do material inválido (use https://).'});
+        c.replyText=String(y.replyText||'').trim().slice(0,900)||'Olá, {nome}! Aqui está o material que você pediu: {link}';
+        c.dailyLimit=Math.min(100,Math.max(1,Number(y.dailyLimit)||50));
+        if(y.enabled&&!c.consentAt&&!y.consent)return sendJson(res,400,{ok:false,error:'Marque o consentimento explícito para responder comentários automaticamente.'});
+        if(y.consent&&!c.consentAt){c.consentAt=now();audit(user,'youtube.consent','Consentimento explícito para automação de comentários do YouTube em "'+workspace.name+'" (palavra-chave '+c.keyword+').',workspace.id)}
+        if(y.enabled&&(!c.token||!c.linkUrl))return sendJson(res,400,{ok:false,error:'Conecte o canal e informe o link do material antes de ligar.'});
+        c.enabled=Boolean(y.enabled);changed.push('YouTube (comentários)');
       }
       if (body.emailSmtp && typeof body.emailSmtp === 'object') {
         const sm = body.emailSmtp;
@@ -11401,6 +11524,7 @@ var HELP_TEXTS={
 'prospeccao-busca':{t:'Buscar empresas',h:'<p>Informe segmento, região e porte. A busca usa a sua chave do Google Places (Integrações) e traz nome, telefone, site e avaliação das empresas encontradas.</p><p>Telefone celular com DDD é marcado como <strong>WhatsApp provável</strong>: é uma estimativa pelo formato do número, não uma confirmação da Meta. Confira antes de abordar em volume.</p><p>Sem chave do Google, importe uma lista CSV: a validação e a organização funcionam do mesmo jeito.</p>'},
 'prospeccao-abordagem':{t:'Abordagem sem spam',h:'<p>A abordagem vira um <strong>rascunho em Disparos</strong>: nada sai sem você revisar e clicar em enviar.</p><p>No primeiro contato pelo WhatsApp, a Meta exige <strong>template aprovado</strong> para quem nunca falou com você. Mensagem livre fora da janela de 24h pode não entregar e prejudicar seu número.</p><p>Quem responder aparece como <strong>Respondeu</strong> no pipeline e você recebe um alerta para o vendedor assumir a conversa.</p>'},
 'google-places':{t:'Google Places (prospecção)',h:'<p>Chave usada para buscar empresas por segmento e região na tela de Prospecção.</p><ol><li>No Google Cloud Console, crie ou escolha um projeto e ative a <strong>Places API</strong>.</li><li>Em APIs e serviços → Credenciais, crie uma <strong>chave de API</strong> e restrinja à Places API.</li><li>Cole a chave aqui e salve. Ela fica guardada criptografada e nunca aparece na tela.</li></ol><p>O Google cobra por busca/detalhe conforme a tabela dele, com cota gratuita mensal. Cada empresa buscada consome um detalhe.</p>'},
+'youtube-comentarios':{t:'YouTube — comentário com palavra-chave',h:'<p>Funciona pela <strong>YouTube Data API v3 oficial</strong>. O dono do canal autoriza uma vez com OAuth (permissão <code>youtube.force-ssl</code>) e a plataforma verifica comentários novos a cada 5 minutos — o YouTube não avisa comentário novo por webhook.</p><p>Quando alguém comenta a palavra-chave, a resposta sai <strong>no próprio comentário</strong>, com o link do material. Não existe direct/DM do YouTube pela API.</p><ol><li>No Google Cloud, ative a <strong>YouTube Data API v3</strong>.</li><li>Crie um cliente OAuth de aplicativo da Web e cadastre o redirecionamento mostrado no card.</li><li>Cole Client ID/Secret, salve e clique em <strong>Conectar canal</strong> com a conta dona do canal.</li><li>Informe palavra-chave, vídeo (ou deixe vazio para o canal), link, marque o consentimento e ligue.</li></ol><p><strong>Cota padrão:</strong> 10.000 unidades/dia por projeto; ler comentários custa 1 e cada resposta 50 — na prática, perto de 190 respostas/dia se nada mais usar a cota. Aqui o limite é menor por segurança.</p><p><strong>Anti-spam:</strong> só responde quem pediu pela palavra-chave, uma vez por pessoa em cada vídeo, com limite diário. Link repetido em volume pode ser tratado como spam pelo YouTube; use em vídeo específico e acompanhe as respostas.</p><p>Se o app OAuth estiver em modo de teste no Google, o acesso pode expirar em 7 dias e os usuários precisam estar como testadores; para clientes, publique/verifique o app e peça aumento de cota se precisar.</p>'},
 'contatos':{t:'Contatos',h:'<p>Sua base para disparos e campanhas: importe, busque e organize por tags.</p><p>Importação: CSV com colunas <code>nome;whatsapp;email;tags</code> ou cole a lista direto. Contatos repetidos são atualizados, não duplicados.</p>'},
 'uso-custos':{t:'Uso e custos',h:'<p>Consumo do mês medido pela plataforma: tokens reais que o Gemini, OpenAI ou Claude reportam a cada resposta, imagens geradas e mensagens de WhatsApp.</p><p>O custo é uma estimativa pelos preços configurados nesta tela. A fatura oficial é a do provedor de IA e da Meta.</p><p>Você pode definir limites mensais por cliente para segurar o consumo.</p>'},
 'precos-uso':{t:'Preços para estimativa',h:'<p>Preços usados só para estimar o custo na tela. Ajuste quando o provedor mudar a tabela.</p><p>Valores em dólar: tokens de entrada e saída por milhão, custo por imagem e por mensagem de WhatsApp enviada, mais a cotação do dólar para converter.</p>'},
@@ -14223,7 +14347,7 @@ async function viewIntegrations(el){
   var d=await api(scoped('/api/integrations'));var it=d.integrations;state.smtpConfigured=Boolean(it.emailSmtp&&it.emailSmtp.configured);state.channelAccounts=it.channelAccounts||state.channelAccounts||[];aiAccountSelection=(it.ai.accountKeys||[]).slice();
   if(!isAdmin()){
     el.innerHTML='<h1>Integrações</h1><p class="subtitle">Conecte seu WhatsApp e configure o recebimento das suas vendas pelo chat.</p>'
-      +'<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr))">'+whatsappCard(it,false)+asaasCard(it)+emailSmtpCard(it)+placesCard(it)+'</div>';
+      +'<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr))">'+whatsappCard(it,false)+asaasCard(it)+emailSmtpCard(it)+placesCard(it)+youtubeCard(it)+'</div>';
     return;
   }
   var ev=function(name,label){
@@ -14294,7 +14418,7 @@ async function viewIntegrations(el){
     +'<button class="btn" onclick="saveAi()">Salvar</button>'
     +'<button class="btn ghost" onclick="testIntegration(\\'ai\\')">Testar chave</button></div></div>'
 
-    +asaasCard(it)+emailSmtpCard(it)+placesCard(it)
+    +asaasCard(it)+emailSmtpCard(it)+placesCard(it)+youtubeCard(it)
     +'<div class="card"><div class="row"><div><h2>Atendimento: follow-up, horário e respostas rápidas '+infoBtn('atendimento')+'</h2>'
     +'</div>'
     +'<div style="flex:0 0 auto">'+intStatus(it.followUp.enabled||it.businessHours.enabled)+'</div></div>'
@@ -15171,6 +15295,38 @@ async function aiProspectMessage(){
 async function setProspectStatus(id,status){
   try{await api(scoped('/api/prospecting/'+id+'/status'),{method:'POST',body:JSON.stringify({status:status})});render()}
   catch(e){toast(e.message);render()}
+}
+function youtubeCard(it){
+  var y=it.youtube||{};var wsId=(state.workspace&&state.workspace.id)||'';
+  return '<div class="card"><div class="row"><div><h2>YouTube — comentário com palavra-chave '+infoBtn('youtube-comentarios')+'</h2></div>'
+  +'<div style="flex:0 0 auto">'+intStatus(y.enabled,y.enabled?'Ligado':(y.connected?'Conectado':'Configurado'))+'</div></div>'
+  +'<p class="muted" style="line-height:1.6">Quando alguém comentar a palavra-chave, a plataforma responde no próprio comentário com o link do material. O YouTube não tem direct pela API. Verificação a cada 5 minutos.</p>'
+  +(y.planAllowed===false?'<div class="banner"><strong>Recurso dos planos IA e Pro.</strong> Seu plano atual'+(y.planName?' ('+esc(y.planName)+')':'')+' não inclui automação no YouTube. Faça upgrade em Minha assinatura.</div>':'')
+  +(y.connected?'<p><strong>Canal:</strong> '+esc(y.channelTitle||y.channelId)+'</p>':'')
+  +'<label>Client ID do Google (YouTube Data API v3)</label><input id="ytClientId" value="'+esc(y.clientId||'')+'" placeholder="...apps.googleusercontent.com">'
+  +'<label>Client Secret</label><input id="ytClientSecret" type="password" autocomplete="off" placeholder="'+(y.hasClientSecret?'Configurado — deixe vazio para manter':'Cole o Client Secret')+'">'
+  +'<p class="muted">Redirecionamento autorizado no Google Cloud:<br><code>'+esc(y.redirectUri||'')+'</code></p>'
+  +'<div class="row"><div><label>Palavra-chave</label><input id="ytKeyword" value="'+esc(y.keyword||'ABELHA')+'"></div>'
+  +'<div><label>Vídeo específico (link ou ID; vazio = canal todo)</label><input id="ytVideoId" value="'+esc(y.videoId||'')+'" placeholder="Cole depois de publicar"></div></div>'
+  +'<label>Link do e-book/material</label><input id="ytLink" value="'+esc(y.linkUrl||'')+'" placeholder="https://...">'
+  +'<label>Resposta pública (use {nome} e {link})</label><textarea id="ytReply" rows="3">'+esc(y.replyText||'Olá, {nome}! Aqui está o material que você pediu: {link}')+'</textarea>'
+  +'<label>Limite de respostas por dia (máx. 100)</label><input id="ytDaily" type="number" min="1" max="100" value="'+esc(y.dailyLimit||50)+'">'
+  +'<label style="display:flex;gap:8px;align-items:flex-start;cursor:pointer;margin:12px 0"><input type="checkbox" id="ytConsent" style="width:auto;margin:3px 0 0"'+(y.consentAt?' checked':'')+'> Autorizo a plataforma a responder automaticamente, em nome do meu canal, só comentários com a palavra-chave acima, com o link configurado.</label>'
+  +'<label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin:8px 0"><input type="checkbox" id="ytEnabled" style="width:auto;margin:0"'+(y.enabled?' checked':'')+'> Automação ligada</label>'
+  +'<p class="muted">Hoje: '+(y.repliesToday||0)+' resposta(s) · cota estimada '+(y.quotaUnits||0)+'/10.000 unidades'+(y.lastPollAt?' · última verificação '+esc(new Date(y.lastPollAt).toLocaleString('pt-BR')):'')+'</p>'
+  +(y.lastError?'<div class="banner">'+esc(y.lastError)+'</div>':'')
+  +'<div style="display:flex;gap:9px;flex-wrap:wrap;margin-top:10px"><button class="btn" onclick="saveYoutube()"'+(y.planAllowed===false?' disabled':'')+'>Salvar</button>'
+  +'<a class="btn ghost" style="text-decoration:none" href="'+(y.planAllowed===false?'#':'/auth/youtube?workspaceId='+encodeURIComponent(wsId))+'">Conectar canal</a>'
+  +'<button class="btn ghost" onclick="youtubeAction(\\'test\\')"'+(y.planAllowed===false?' disabled':'')+'>Testar</button><button class="btn ghost" onclick="youtubeAction(\\'run\\')"'+(y.planAllowed===false?' disabled':'')+'>Verificar agora</button>'
+  +(y.connected?'<button class="btn danger" onclick="youtubeAction(\\'disconnect\\')">Desconectar</button>':'')+'</div></div>';
+}
+async function saveYoutube(){
+  try{await api(scoped('/api/integrations'),{method:'PUT',body:JSON.stringify({youtube:{clientId:document.getElementById('ytClientId').value,googleClientSecret:document.getElementById('ytClientSecret').value,keyword:document.getElementById('ytKeyword').value,videoId:document.getElementById('ytVideoId').value,linkUrl:document.getElementById('ytLink').value,replyText:document.getElementById('ytReply').value,dailyLimit:Number(document.getElementById('ytDaily').value),consent:document.getElementById('ytConsent').checked,enabled:document.getElementById('ytEnabled').checked}})});
+  toast('YouTube salvo.');render()}catch(e){toast(e.message)}
+}
+async function youtubeAction(action){
+  try{var d=await api(scoped('/api/integrations/youtube/'+action),{method:'POST',body:'{}'});
+  toast(action==='run'?('Verificados '+d.checked+', responderam '+d.replied+'.'):(action==='test'?'Canal conectado: '+d.channelTitle:'YouTube desconectado.'));render()}catch(e){toast(e.message)}
 }
 function placesCard(it){
   var gp=it.googlePlaces||{configured:false,hasApiKey:false};
@@ -16727,6 +16883,38 @@ async function handleRequest(req, res) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ ok: true }));
     }
+    if (url.pathname === '/auth/youtube') {
+      const user=currentUser(req); const ws=user?resolveWorkspace(req,url,user):null;
+      if(!user||!ws||(user.role!=='admin'&&clientRoleOf(user)!=='owner')){res.writeHead(302,{Location:'/?youtube=sem-permissao'});return res.end()}
+      if(!youtubePlanAllowed(ws)){res.writeHead(302,{Location:'/?youtube=plano-ia-pro'});return res.end()}
+      const c=youtubeCfg(ws);
+      if(!c.clientId||!c.googleClientSecret){res.writeHead(302,{Location:'/?youtube=sem-credenciais'});return res.end()}
+      pruneOAuthStates();const nonce=crypto.randomBytes(16).toString('hex');pendingOAuthStates.set(nonce,Date.now()+10*60*1000);
+      const state=signPayload({purpose:'youtube_oauth',workspaceId:ws.id,userId:user.id,nonce,exp:Date.now()+10*60*1000});
+      const redirectUri=(process.env.APP_URL||'https://automacoes.technedigital.com.br')+'/auth/youtube/callback';
+      const params=new URLSearchParams({client_id:c.clientId,redirect_uri:redirectUri,response_type:'code',scope:'https://www.googleapis.com/auth/youtube.force-ssl',access_type:'offline',prompt:'consent select_account',include_granted_scopes:'true',state});
+      res.writeHead(302,{Location:'https://accounts.google.com/o/oauth2/v2/auth?'+params.toString()});return res.end();
+    }
+    if (url.pathname === '/auth/youtube/callback') {
+      const state=verifySigned(url.searchParams.get('state')||'');const code=url.searchParams.get('code')||'';
+      const fail=(m)=>{res.writeHead(302,{Location:'/?youtube='+m});return res.end()};
+      if(!code||!state||state.purpose!=='youtube_oauth'||!consumeOAuthState(state))return fail('autorizacao-invalida');
+      const ws=db.workspaces.find(w=>w.id===state.workspaceId);if(!ws)return fail('workspace-nao-encontrado');
+      const c=youtubeCfg(ws);
+      try{
+        const redirectUri=(process.env.APP_URL||'https://automacoes.technedigital.com.br')+'/auth/youtube/callback';
+        const tr=await fetch(process.env.GOOGLE_OAUTH_TOKEN_URL||'https://oauth2.googleapis.com/token',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({code,client_id:c.clientId,client_secret:c.googleClientSecret,redirect_uri:redirectUri,grant_type:'authorization_code'}),signal:AbortSignal.timeout(15000)});
+        const td=await tr.json().catch(()=>({}));if(!tr.ok||!td.access_token)throw new Error('token');
+        if(td.refresh_token)c.token=td.refresh_token;
+        if(!c.token)throw new Error('sem-refresh');
+        c.accessToken=td.access_token;c.accessExpiresAt=Date.now()+(Number(td.expires_in)||3600)*1000;
+        youtubeQuota(ws,1);const chd=await youtubeApi(ws,'/channels?part=snippet&mine=true');const ch=(chd.items||[])[0];
+        if(!ch)throw new Error('sem-canal');
+        c.channelId=ch.id;c.channelTitle=(ch.snippet&&ch.snippet.title)||'';c.connectedAt=now();c.lastError='';
+        audit(db.users.find(u=>u.id===state.userId)||null,'youtube.connected','Canal do YouTube conectado em "'+ws.name+'": '+c.channelTitle+'.',ws.id);saveDb();
+        res.writeHead(302,{Location:'/?youtube=conectado'});return res.end();
+      }catch(e){c.lastError='Falha ao conectar YouTube: '+String(e.message||e).slice(0,200);saveDb();return fail('erro')}
+    }
     if (url.pathname === '/auth/google') {
       const social = db.settings.social || {};
       if (!social.googleClientId) {
@@ -16821,6 +17009,8 @@ dbReady.then(() => server.listen(PORT, () => {
   void runMeetingReminders();
   setInterval(() => { void runMeetingReminders(); }, 60 * 1000).unref();
   setInterval(() => { void runBroadcastScheduler(); }, 60 * 1000).unref();
+  setTimeout(() => { void runYoutubePoll(); }, 45 * 1000).unref();
+  setInterval(() => { void runYoutubePoll(); }, 5 * 60 * 1000).unref();
   setInterval(() => { void runMetricsRefresh(); }, 6 * 3600 * 1000).unref();
   setTimeout(() => { void runMetricsRefresh(); }, 90 * 1000).unref();
   void runBroadcastScheduler();
