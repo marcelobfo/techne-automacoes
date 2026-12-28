@@ -4140,6 +4140,7 @@ function handlePublicMaterial(req, res, url) {
   stream.on('error', () => { res.destroy(); });
   stream.pipe(res);
 }
+/* build: hospedagem de materiais PDF IA/Pro + e-book ABELHA */
 /* Material inicial aprovado por Marcelo (e-book das abelhas): entra uma
  * única vez no workspace da Techne a partir do asset da imagem e já fica
  * como link da automação ABELHA se o campo estiver vazio. Se ele excluir
