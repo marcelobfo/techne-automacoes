@@ -4148,7 +4148,7 @@ function handlePublicMaterial(req, res, url) {
 const SEED_MATERIAL = {
   originalName: 'ebook-por-dentro-da-colmeia.pdf',
   assetPath: path.join(__dirname, 'assets', 'ebook-por-dentro-da-colmeia.pdf'),
-  sha256: '96c72716994001fda84246012564561350a6e2831f67a5ade5ba34225f27e872',
+  sha256: 'a6808a0beeec6cc0cca7fac8afea61075992dbbaeb3344852be675ebb877a610',
 };
 function ensureSeedMaterial() {
   try {
@@ -4156,7 +4156,7 @@ function ensureSeedMaterial() {
     const workspace = (db.workspaces || []).find((w) => w.id === TECHNE_WORKSPACE_ID);
     if (!workspace || !fs.existsSync(SEED_MATERIAL.assetPath)) return;
     let record = db.materials.find((m) => m.workspaceId === workspace.id &&
-      m.sha256 === SEED_MATERIAL.sha256);
+      m.seed === 'natureza-abelha');
     if (record && record.deletedAt) return;
     fs.mkdirSync(MATERIALS_DIR, { recursive: true });
     let changed = false;
@@ -4184,9 +4184,11 @@ function ensureSeedMaterial() {
         workspace.id);
     } else {
       const finalPath = path.join(MATERIALS_DIR, record.fileName);
-      if (!fs.existsSync(finalPath)) {
+      if (!fs.existsSync(finalPath) || record.sha256 !== SEED_MATERIAL.sha256) {
         fs.copyFileSync(SEED_MATERIAL.assetPath, finalPath);
         fs.chmodSync(finalPath, 0o644);
+        record.sha256 = SEED_MATERIAL.sha256;
+        record.size = fs.statSync(finalPath).size;
         changed = true;
       }
     }
