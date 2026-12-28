@@ -3898,12 +3898,14 @@ function sanitizeMaterialName(value) {
   return name;
 }
 function publicMaterial(record) {
+  const publicPath = record.seed === 'natureza-abelha'
+    ? '/materiais/por-dentro-da-colmeia.pdf' : '/materiais/' + record.fileName;
   return {
     id: record.id,
     name: record.originalName || 'material.pdf',
     size: Number(record.size) || 0,
-    path: '/materiais/' + record.fileName,
-    url: appBaseUrl() + '/materiais/' + record.fileName,
+    path: publicPath,
+    url: appBaseUrl() + publicPath,
     downloads: Number(record.downloads) || 0,
     createdAt: record.createdAt || null,
     lastDownloadAt: record.lastDownloadAt || null,
@@ -4072,14 +4074,20 @@ function handlePublicMaterial(req, res, url) {
     return res.end('Método não permitido.');
   }
   const fileName = url.pathname.slice('/materiais/'.length);
-  if (!/^[a-f0-9]{64}\.pdf$/.test(fileName)) return notFound();
   if (!Array.isArray(db.materials)) db.materials = [];
-  const record = db.materials.find((m) => m.fileName === fileName && !m.deletedAt);
+  // Endereço estável só do e-book público inicial das abelhas; os demais
+  // materiais continuam apenas pelo token aleatório imprevisível.
+  const record = url.pathname === '/materiais/por-dentro-da-colmeia.pdf'
+    ? db.materials.find((m) => m.workspaceId === TECHNE_WORKSPACE_ID &&
+        m.seed === 'natureza-abelha' && !m.deletedAt)
+    : (/^[a-f0-9]{64}\.pdf$/.test(fileName)
+        ? db.materials.find((m) => m.fileName === fileName && !m.deletedAt)
+        : null);
   if (!record) return notFound();
   const workspace = (db.workspaces || []).find((w) => w.id === record.workspaceId);
   if (!workspace || !workspace.active || !youtubePlanAllowed(workspace) ||
       workspaceBlockInfo(workspace)) return notFound();
-  const filePath = path.join(MATERIALS_DIR, fileName);
+  const filePath = path.join(MATERIALS_DIR, record.fileName);
   if (path.dirname(filePath) !== MATERIALS_DIR) return notFound();
   let stat;
   try { stat = fs.statSync(filePath); } catch { return notFound(); }
@@ -4183,9 +4191,11 @@ function ensureSeedMaterial() {
     }
     const c = youtubeCfg(workspace);
     if (!c.keyword) { c.keyword = 'ABELHA'; changed = true; }
-    if (!c.linkUrl) {
-      c.linkUrl = appBaseUrl() + '/materiais/' + record.fileName;
-      changed = true;
+    const friendlyUrl = appBaseUrl() + '/materiais/por-dentro-da-colmeia.pdf';
+    const tokenUrl = appBaseUrl() + '/materiais/' + record.fileName;
+    if (!c.linkUrl || c.linkUrl === tokenUrl) {
+      if (c.linkUrl !== friendlyUrl) changed = true;
+      c.linkUrl = friendlyUrl;
     }
     if (changed) saveDb();
   } catch (err) {
@@ -9492,7 +9502,9 @@ async function handleApi(req, res, url) {
       catch { /* arquivo já não existe */ }
       const c = youtubeCfg(workspace);
       let youtubeLinkCleared = false;
-      if (String(c.linkUrl || '').includes('/materiais/' + record.fileName)) {
+      if (String(c.linkUrl || '').includes('/materiais/' + record.fileName) ||
+          (record.seed === 'natureza-abelha' &&
+           String(c.linkUrl || '').includes('/materiais/por-dentro-da-colmeia.pdf'))) {
         c.linkUrl = '';
         c.enabled = false;
         youtubeLinkCleared = true;
