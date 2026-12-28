@@ -58,6 +58,15 @@ const TECHNE_WORKSPACE_ID = 'ws-techne';
 // Upload de mídia dos agendamentos: arquivos em DATA_DIR/media, servidos
 // publicamente em /media/<nome-aleatório> para a Meta baixar.
 const MEDIA_DIR = path.join(DATA_DIR, 'media');
+// Materiais (PDF) hospedados para automações: arquivo no volume, registro
+// por workspace no estado e link público com token aleatório imprevisível.
+const MATERIALS_DIR = path.join(DATA_DIR, 'materials');
+const MATERIAL_MAX_BYTES = (() => {
+  const v = Number(process.env.MATERIAL_MAX_BYTES || 0);
+  return Number.isFinite(v) && v >= 1024 * 1024 ? Math.floor(v) : 25 * 1024 * 1024;
+})();
+const MATERIAL_MAX_FILES = 20;
+const MATERIAL_MAX_TOTAL_BYTES = 200 * 1024 * 1024;
 const MEDIA_MAX_BYTES = (() => {
   const v = Number(process.env.MEDIA_MAX_BYTES || 0);
   return Number.isFinite(v) && v >= 1024 * 1024 ? Math.floor(v) : 100 * 1024 * 1024;
@@ -272,7 +281,7 @@ function publicIntegrations(workspace) {
       from: it.emailSmtp.from || '', hasPass: Boolean(it.emailSmtp.pass),
       configured: Boolean(it.emailSmtp.host && it.emailSmtp.from) },
     googlePlaces: { hasApiKey: Boolean(it.googlePlaces.apiKey), configured: Boolean(it.googlePlaces.apiKey) },
-    youtube: { enabled:Boolean(it.youtube.enabled), consentAt:it.youtube.consentAt||null, clientId:it.youtube.clientId||'', hasClientSecret:Boolean(it.youtube.googleClientSecret), connected:Boolean(it.youtube.token&&it.youtube.channelId), channelId:it.youtube.channelId||'', channelTitle:it.youtube.channelTitle||'', connectedAt:it.youtube.connectedAt||null, keyword:it.youtube.keyword||'ABELHA', videoId:it.youtube.videoId||'', linkUrl:it.youtube.linkUrl||'', replyText:it.youtube.replyText||'', dailyLimit:Number(it.youtube.dailyLimit)||50, quotaDate:it.youtube.quotaDate||'', quotaUnits:Number(it.youtube.quotaUnits)||0, repliesToday:it.youtube.repliesDate===youtubeQuotaDate()?Number(it.youtube.repliesToday)||0:0, lastPollAt:it.youtube.lastPollAt||null, lastReplyAt:it.youtube.lastReplyAt||null, lastError:it.youtube.lastError||'', redirectUri:(process.env.APP_URL||'https://automacoes.technedigital.com.br')+'/auth/youtube/callback', configured:Boolean(it.youtube.clientId&&it.youtube.googleClientSecret&&it.youtube.token), planAllowed:youtubePlanAllowed(workspace), planName:(workspacePlan(workspace)||{}).name||null },
+    youtube: { enabled:Boolean(it.youtube.enabled), consentAt:it.youtube.consentAt||null, clientId:it.youtube.clientId||'', hasClientSecret:Boolean(it.youtube.googleClientSecret), connected:Boolean(it.youtube.token&&it.youtube.channelId), channelId:it.youtube.channelId||'', channelTitle:it.youtube.channelTitle||'', connectedAt:it.youtube.connectedAt||null, keyword:it.youtube.keyword||'ABELHA', videoId:it.youtube.videoId||'', linkUrl:it.youtube.linkUrl||'', replyText:it.youtube.replyText||'', dailyLimit:Number(it.youtube.dailyLimit)||50, quotaDate:it.youtube.quotaDate||'', quotaUnits:Number(it.youtube.quotaUnits)||0, repliesToday:it.youtube.repliesDate===youtubeQuotaDate()?Number(it.youtube.repliesToday)||0:0, lastPollAt:it.youtube.lastPollAt||null, lastReplyAt:it.youtube.lastReplyAt||null, lastError:it.youtube.lastError||'', redirectUri:(process.env.APP_URL||'https://automacoes.technedigital.com.br')+'/auth/youtube/callback', configured:Boolean(it.youtube.clientId&&it.youtube.googleClientSecret&&it.youtube.token), planAllowed:youtubePlanAllowed(workspace), planName:(workspacePlan(workspace)||{}).name||null, materials:publicMaterials(workspace), materialMaxBytes:MATERIAL_MAX_BYTES },
     channelAccounts: channelAccounts(workspace),
     meetingReminders: normalizeMeetingReminderSettings(it.meetingReminders),
     calendar: { link: it.calendar.link, icalUrl: it.calendar.icalUrl || '', hasCalendlyToken: Boolean(it.calendar.calendlyToken), calendlyEventType: it.calendar.calendlyEventType || '', configured: Boolean(it.calendar.link || it.calendar.icalUrl || it.calendar.calendlyToken) },
@@ -313,6 +322,7 @@ function seedDb() {
     events: [],
     schedules: [],
     media: [],
+    materials: [],
     prospects: [], prospectSearches: [], meetings: [],
     contacts: [],
     broadcasts: [],
@@ -508,6 +518,7 @@ function decryptStateInPlace(state) {
 
 function ensureStateShape() {
   if (!db || typeof db !== 'object') return;
+  if (!Array.isArray(db.materials)) db.materials = [];
   if (!Array.isArray(db.prospects)) db.prospects = [];
   if (!Array.isArray(db.prospectSearches)) db.prospectSearches = [];
   if (!Array.isArray(db.meetings)) db.meetings = [];
@@ -3869,6 +3880,319 @@ function handlePublicMedia(req, res, url) {
   stream.pipe(res);
 }
 
+
+/* ================================================================== */
+/* 6.4b Materiais hospedados (PDF) para automações                    */
+/* ================================================================== */
+
+/* O dono/admin do workspace (planos IA e Pro, mesma trava do YouTube)
+ * envia um PDF binário; a plataforma valida os magic bytes e o rodapé
+ * %%EOF, guarda no volume com nome aleatório de 64 hex e devolve um
+ * link público /materiais/<token>.pdf. O nome original nunca vira
+ * caminho. Excluir derruba o link; downgrade para Essencial também
+ * suspende o download público até voltar para IA/Pro. */
+function sanitizeMaterialName(value) {
+  let name = String(value || 'material.pdf').split(/[\\/]/).pop().trim();
+  name = name.replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 120) || 'material.pdf';
+  if (!/\.pdf$/i.test(name)) name += '.pdf';
+  return name;
+}
+function publicMaterial(record) {
+  return {
+    id: record.id,
+    name: record.originalName || 'material.pdf',
+    size: Number(record.size) || 0,
+    path: '/materiais/' + record.fileName,
+    url: appBaseUrl() + '/materiais/' + record.fileName,
+    downloads: Number(record.downloads) || 0,
+    createdAt: record.createdAt || null,
+    lastDownloadAt: record.lastDownloadAt || null,
+  };
+}
+function activeMaterials(workspace) {
+  if (!Array.isArray(db.materials)) db.materials = [];
+  return db.materials.filter((m) => m.workspaceId === workspace.id && !m.deletedAt);
+}
+function publicMaterials(workspace) {
+  return activeMaterials(workspace)
+    .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
+    .map(publicMaterial);
+}
+function materialOwnerAllowed(user) {
+  return user.role === 'admin' || clientRoleOf(user) === 'owner';
+}
+async function handleMaterialUpload(req, res, url, user, workspace) {
+  if (!materialOwnerAllowed(user)) {
+    req.resume();
+    return sendJson(res, 403, { ok: false, error: 'Só o dono da conta hospeda materiais.' });
+  }
+  if (!youtubePlanAllowed(workspace)) {
+    req.resume();
+    return sendJson(res, 403, { ok: false, error: youtubePlanError() });
+  }
+  const block = workspaceBlockInfo(workspace);
+  if (block) {
+    req.resume();
+    return sendJson(res, 403, { ok: false, error: block.message });
+  }
+  const existing = activeMaterials(workspace);
+  if (existing.length >= MATERIAL_MAX_FILES) {
+    req.resume();
+    return sendJson(res, 422, { ok: false,
+      error: 'Limite de ' + MATERIAL_MAX_FILES + ' materiais hospedados neste espaço. Exclua um material antigo para enviar outro.' });
+  }
+  const usedBytes = existing.reduce((sum, m) => sum + (Number(m.size) || 0), 0);
+  fs.mkdirSync(MATERIALS_DIR, { recursive: true });
+  const tmpPath = path.join(MATERIALS_DIR, '.upload-' + crypto.randomBytes(16).toString('hex') + '.tmp');
+  const discardLimit = MATERIAL_MAX_BYTES * 2 + 1024 * 1024;
+  let handle = null;
+  let total = 0;
+  let tooLarge = false;
+  let head = Buffer.alloc(0);
+  let tail = Buffer.alloc(0);
+  const hash = crypto.createHash('sha256');
+  try {
+    handle = await fs.promises.open(tmpPath, 'wx', 0o600);
+    for await (const chunk of req) {
+      total += chunk.length;
+      if (head.length < 16) head = Buffer.concat([head, chunk.subarray(0, 16 - head.length)]);
+      tail = Buffer.concat([tail, chunk]).subarray(-4096);
+      if (total > MATERIAL_MAX_BYTES) tooLarge = true;
+      if (!tooLarge) {
+        hash.update(chunk);
+        await handle.write(chunk);
+      }
+      if (total > discardLimit) {
+        await handle.close().catch(() => {});
+        handle = null;
+        await fs.promises.unlink(tmpPath).catch(() => {});
+        req.destroy();
+        return;
+      }
+    }
+    await handle.close();
+    handle = null;
+  } catch (err) {
+    if (handle) await handle.close().catch(() => {});
+    await fs.promises.unlink(tmpPath).catch(() => {});
+    if (!res.headersSent && !req.destroyed) {
+      return sendJson(res, 400, { ok: false, error: 'O envio foi interrompido. Tente enviar o PDF de novo.' });
+    }
+    return;
+  }
+  const discard = () => fs.promises.unlink(tmpPath).catch(() => {});
+  if (tooLarge) {
+    await discard();
+    return sendJson(res, 413, { ok: false,
+      error: 'PDF grande demais (' + formatMediaSize(total) + '). O limite é ' +
+        Math.round(MATERIAL_MAX_BYTES / 1024 / 1024) + ' MB. Envie um arquivo menor.' });
+  }
+  if (total === 0) {
+    await discard();
+    return sendJson(res, 400, { ok: false, error: 'O arquivo enviado está vazio. Escolha o PDF de novo.' });
+  }
+  if (!head.subarray(0, 5).equals(Buffer.from('%PDF-')) ||
+      !tail.includes(Buffer.from('%%EOF'))) {
+    await discard();
+    return sendJson(res, 400, { ok: false,
+      error: 'Formato não aceito. Envie um PDF válido (o arquivo não passou na conferência de PDF).' });
+  }
+  if (usedBytes + total > MATERIAL_MAX_TOTAL_BYTES) {
+    await discard();
+    return sendJson(res, 422, { ok: false,
+      error: 'Limite de armazenamento de materiais deste espaço atingido (200 MB). Exclua um material antigo para enviar outro.' });
+  }
+  const sha256 = hash.digest('hex');
+  const originalName = sanitizeMaterialName(url.searchParams.get('name') || 'material.pdf');
+  let record = existing.find((m) => m.sha256 === sha256);
+  let reused = false;
+  if (record) {
+    reused = true;
+    const finalPath = path.join(MATERIALS_DIR, record.fileName);
+    if (fs.existsSync(finalPath)) {
+      await discard();
+    } else {
+      // Arquivo sumiu do volume: o reenvio do mesmo PDF restaura o mesmo link.
+      await fs.promises.rename(tmpPath, finalPath);
+      await fs.promises.chmod(finalPath, 0o644).catch(() => {});
+    }
+  }
+  if (!record) {
+    let fileName;
+    let finalPath;
+    do {
+      fileName = crypto.randomBytes(32).toString('hex') + '.pdf';
+      finalPath = path.join(MATERIALS_DIR, fileName);
+    } while (fs.existsSync(finalPath) || (db.materials || []).some((m) => m.fileName === fileName));
+    try {
+      await fs.promises.rename(tmpPath, finalPath);
+      await fs.promises.chmod(finalPath, 0o644).catch(() => {});
+    } catch (err) {
+      await discard();
+      console.error('[materiais] falha ao gravar arquivo:', err.message);
+      return sendJson(res, 500, { ok: false, error: 'Não conseguimos guardar o PDF. Tente de novo em instantes.' });
+    }
+    record = {
+      id: uid('material'), workspaceId: workspace.id, fileName, originalName,
+      contentType: 'application/pdf', size: total, sha256,
+      downloads: 0, lastDownloadAt: null, createdAt: now(), createdBy: user.id,
+      deletedAt: null,
+    };
+    if (!Array.isArray(db.materials)) db.materials = [];
+    db.materials.unshift(record);
+  }
+  const material = publicMaterial(record);
+  material.url = publicBaseUrl(req) + material.path;
+  let youtubeLinkUpdated = false;
+  if (url.searchParams.get('useForYoutube') === '1') {
+    const c = youtubeCfg(workspace);
+    c.linkUrl = material.url;
+    youtubeLinkUpdated = true;
+  }
+  audit(user, reused ? 'material.reused' : 'material.uploaded',
+    'Material PDF "' + record.originalName + '" (' + formatMediaSize(record.size) + ') ' +
+    (reused ? 'já hospedado' : 'hospedado') + ' em "' + workspace.name + '"' +
+    (youtubeLinkUpdated ? ' e definido como link da automação do YouTube' : '') + '.',
+    workspace.id);
+  saveDb();
+  return sendJson(res, reused ? 200 : 201, {
+    ok: true, reused, youtubeLinkUpdated, material,
+    materials: publicMaterials(workspace),
+    integrations: publicIntegrations(workspace),
+  });
+}
+function handlePublicMaterial(req, res, url) {
+  const notFound = () => {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8',
+      'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' });
+    res.end('Material não encontrado.');
+  };
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.writeHead(405, { Allow: 'GET, HEAD', 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end('Método não permitido.');
+  }
+  const fileName = url.pathname.slice('/materiais/'.length);
+  if (!/^[a-f0-9]{64}\.pdf$/.test(fileName)) return notFound();
+  if (!Array.isArray(db.materials)) db.materials = [];
+  const record = db.materials.find((m) => m.fileName === fileName && !m.deletedAt);
+  if (!record) return notFound();
+  const workspace = (db.workspaces || []).find((w) => w.id === record.workspaceId);
+  if (!workspace || !workspace.active || !youtubePlanAllowed(workspace) ||
+      workspaceBlockInfo(workspace)) return notFound();
+  const filePath = path.join(MATERIALS_DIR, fileName);
+  if (path.dirname(filePath) !== MATERIALS_DIR) return notFound();
+  let stat;
+  try { stat = fs.statSync(filePath); } catch { return notFound(); }
+  if (!stat.isFile() || stat.size === 0) return notFound();
+  const safeName = sanitizeMaterialName(record.originalName);
+  const asciiName = safeName.normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^\w. -]/g, '_') || 'material.pdf';
+  const headers = {
+    'Content-Type': 'application/pdf',
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'public, max-age=300',
+    'Content-Disposition': 'inline; filename="' + asciiName + '"; filename*=UTF-8\'\'' +
+      encodeURIComponent(safeName),
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy': "default-src 'none'; sandbox",
+    'Referrer-Policy': 'no-referrer',
+  };
+  let start = 0;
+  let end = stat.size - 1;
+  let status = 200;
+  const range = req.headers.range;
+  if (range && !String(range).includes(',')) {
+    const m = /^bytes=(\d*)-(\d*)$/.exec(String(range).trim());
+    const unsatisfiable = () => {
+      res.writeHead(416, { 'Content-Range': 'bytes */' + stat.size,
+        'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Intervalo inválido.');
+    };
+    if (!m || (m[1] === '' && m[2] === '')) return unsatisfiable();
+    if (m[1] === '') {
+      const suffix = Number(m[2]);
+      if (!suffix) return unsatisfiable();
+      start = Math.max(0, stat.size - suffix);
+    } else {
+      start = Number(m[1]);
+      end = m[2] === '' ? stat.size - 1 : Math.min(Number(m[2]), stat.size - 1);
+      if (start >= stat.size || start > end) return unsatisfiable();
+    }
+    status = 206;
+    headers['Content-Range'] = 'bytes ' + start + '-' + end + '/' + stat.size;
+  }
+  headers['Content-Length'] = String(end - start + 1);
+  if (req.method === 'GET' && start === 0) {
+    record.downloads = (Number(record.downloads) || 0) + 1;
+    record.lastDownloadAt = now();
+  }
+  res.writeHead(status, headers);
+  if (req.method === 'HEAD') return res.end();
+  const stream = fs.createReadStream(filePath, { start, end });
+  stream.on('error', () => { res.destroy(); });
+  stream.pipe(res);
+}
+/* Material inicial aprovado por Marcelo (e-book das abelhas): entra uma
+ * única vez no workspace da Techne a partir do asset da imagem e já fica
+ * como link da automação ABELHA se o campo estiver vazio. Se ele excluir
+ * o material no painel, o registro excluído impede recriar no restart. */
+const SEED_MATERIAL = {
+  originalName: 'ebook-por-dentro-da-colmeia.pdf',
+  assetPath: path.join(__dirname, 'assets', 'ebook-por-dentro-da-colmeia.pdf'),
+  sha256: '96c72716994001fda84246012564561350a6e2831f67a5ade5ba34225f27e872',
+};
+function ensureSeedMaterial() {
+  try {
+    if (!Array.isArray(db.materials)) db.materials = [];
+    const workspace = (db.workspaces || []).find((w) => w.id === TECHNE_WORKSPACE_ID);
+    if (!workspace || !fs.existsSync(SEED_MATERIAL.assetPath)) return;
+    let record = db.materials.find((m) => m.workspaceId === workspace.id &&
+      m.sha256 === SEED_MATERIAL.sha256);
+    if (record && record.deletedAt) return;
+    fs.mkdirSync(MATERIALS_DIR, { recursive: true });
+    let changed = false;
+    if (!record) {
+      let fileName;
+      let finalPath;
+      do {
+        fileName = crypto.randomBytes(32).toString('hex') + '.pdf';
+        finalPath = path.join(MATERIALS_DIR, fileName);
+      } while (fs.existsSync(finalPath) || db.materials.some((m) => m.fileName === fileName));
+      fs.copyFileSync(SEED_MATERIAL.assetPath, finalPath);
+      fs.chmodSync(finalPath, 0o644);
+      const stat = fs.statSync(finalPath);
+      record = {
+        id: uid('material'), workspaceId: workspace.id, fileName,
+        originalName: SEED_MATERIAL.originalName, contentType: 'application/pdf',
+        size: stat.size, sha256: SEED_MATERIAL.sha256, downloads: 0,
+        lastDownloadAt: null, createdAt: now(), createdBy: 'sistema',
+        deletedAt: null, seed: 'natureza-abelha',
+      };
+      db.materials.unshift(record);
+      changed = true;
+      audit(null, 'material.seeded',
+        'Material PDF "' + SEED_MATERIAL.originalName + '" hospedado no workspace da Techne para a automação ABELHA.',
+        workspace.id);
+    } else {
+      const finalPath = path.join(MATERIALS_DIR, record.fileName);
+      if (!fs.existsSync(finalPath)) {
+        fs.copyFileSync(SEED_MATERIAL.assetPath, finalPath);
+        fs.chmodSync(finalPath, 0o644);
+        changed = true;
+      }
+    }
+    const c = youtubeCfg(workspace);
+    if (!c.keyword) { c.keyword = 'ABELHA'; changed = true; }
+    if (!c.linkUrl) {
+      c.linkUrl = appBaseUrl() + '/materiais/' + record.fileName;
+      changed = true;
+    }
+    if (changed) saveDb();
+  } catch (err) {
+    console.error('[materiais] seed do e-book falhou:', err.message);
+  }
+}
+
 /* ================================================================== */
 /* 6.5 Agendamento de postagens no Instagram                           */
 /* ================================================================== */
@@ -4972,9 +5296,11 @@ function planCatalog() {
     plan.features.splice(Math.min(2, plan.features.length), 0,
       plan.maxUsers === 1 ? '1 usuário da equipe'
         : 'Até ' + plan.maxUsers + ' usuários da equipe, com setores');
+    plan.features = plan.features.map((f) => f === 'Automação de comentários no YouTube por palavra-chave'
+      ? 'Automação de comentários no YouTube por palavra-chave, com hospedagem de PDF/material' : f);
     if (plan.youtubeAutomation && !plan.features.some((f) => /YouTube/i.test(f))) {
       plan.features.splice(Math.min(3, plan.features.length), 0,
-        'Automação de comentários no YouTube por palavra-chave');
+        'Automação de comentários no YouTube por palavra-chave, com hospedagem de PDF/material');
     }
     if (plan.id === 'pro') {
       if (Number(plan.value) === 399) plan.value = 499;
@@ -6478,6 +6804,7 @@ function workspaceExport(workspace) {
     contacts: pick(db.contacts),
     conversations: pick(db.conversations),
     schedules: pick(db.schedules),
+    materials: pick(db.materials),
     broadcasts: pick(db.broadcasts),
     prospects: pick(db.prospects), prospectSearches: pick(db.prospectSearches),
     products: pick(db.products),
@@ -6507,6 +6834,15 @@ function deleteWorkspaceData(workspace, actor) {
     const before = db.media.length;
     db.media = db.media.filter((x) => x.workspaceId !== id);
     counts.media = before - db.media.length;
+  }
+  if (Array.isArray(db.materials)) {
+    for (const m of db.materials.filter((x) => x.workspaceId === id)) {
+      try { fs.unlinkSync(path.join(MATERIALS_DIR, path.basename(String(m.fileName || '')))); }
+      catch { /* arquivo já não existe */ }
+    }
+    const beforeMaterials = db.materials.length;
+    db.materials = db.materials.filter((x) => x.workspaceId !== id);
+    counts.materials = beforeMaterials - db.materials.length;
   }
   const userIds = (db.users || []).filter((u) => u.workspaceId === id).map((u) => u.id);
   db.users = (db.users || []).filter((u) => u.workspaceId !== id);
@@ -9128,6 +9464,49 @@ async function handleApi(req, res, url) {
     }
   }
 
+  /* ---------- materiais hospedados (PDF) ---------- */
+  if (resource === 'materials') {
+    if (req.method === 'GET' && !parts[2]) {
+      if (!materialOwnerAllowed(user) && clientRoleOf(user) !== 'viewer') {
+        return sendJson(res, 403, { ok: false, error: 'Só o dono da conta vê os materiais hospedados.' });
+      }
+      if (!youtubePlanAllowed(workspace)) {
+        return sendJson(res, 403, { ok: false, error: youtubePlanError() });
+      }
+      return sendJson(res, 200, { ok: true, materials: publicMaterials(workspace),
+        materialMaxBytes: MATERIAL_MAX_BYTES, planAllowed: true });
+    }
+    if (req.method === 'POST' && parts[2] === 'upload' && !parts[3]) {
+      return await handleMaterialUpload(req, res, url, user, workspace);
+    }
+    if (req.method === 'DELETE' && parts[2] && !parts[3]) {
+      if (!materialOwnerAllowed(user)) {
+        return sendJson(res, 403, { ok: false, error: 'Só o dono da conta exclui materiais.' });
+      }
+      if (!Array.isArray(db.materials)) db.materials = [];
+      const record = db.materials.find((m) => m.id === parts[2] &&
+        m.workspaceId === workspace.id && !m.deletedAt);
+      if (!record) return sendJson(res, 404, { ok: false, error: 'Material não encontrado neste espaço.' });
+      record.deletedAt = now();
+      try { fs.unlinkSync(path.join(MATERIALS_DIR, path.basename(record.fileName))); }
+      catch { /* arquivo já não existe */ }
+      const c = youtubeCfg(workspace);
+      let youtubeLinkCleared = false;
+      if (String(c.linkUrl || '').includes('/materiais/' + record.fileName)) {
+        c.linkUrl = '';
+        c.enabled = false;
+        youtubeLinkCleared = true;
+      }
+      audit(user, 'material.deleted',
+        'Material PDF "' + record.originalName + '" excluído de "' + workspace.name +
+        '"; o link público deixou de funcionar.', workspace.id);
+      saveDb();
+      return sendJson(res, 200, { ok: true, youtubeLinkCleared,
+        materials: publicMaterials(workspace), integrations: publicIntegrations(workspace) });
+    }
+    return sendJson(res, 404, { ok: false, error: 'Rota não encontrada.' });
+  }
+
   /* ---------- upload de mídia (arquivo do aparelho) ---------- */
   if (resource === 'media') {
     if (req.method === 'POST' && parts[2] === 'upload' && !parts[3]) {
@@ -11524,7 +11903,7 @@ var HELP_TEXTS={
 'prospeccao-busca':{t:'Buscar empresas',h:'<p>Informe segmento, região e porte. A busca usa a sua chave do Google Places (Integrações) e traz nome, telefone, site e avaliação das empresas encontradas.</p><p>Telefone celular com DDD é marcado como <strong>WhatsApp provável</strong>: é uma estimativa pelo formato do número, não uma confirmação da Meta. Confira antes de abordar em volume.</p><p>Sem chave do Google, importe uma lista CSV: a validação e a organização funcionam do mesmo jeito.</p>'},
 'prospeccao-abordagem':{t:'Abordagem sem spam',h:'<p>A abordagem vira um <strong>rascunho em Disparos</strong>: nada sai sem você revisar e clicar em enviar.</p><p>No primeiro contato pelo WhatsApp, a Meta exige <strong>template aprovado</strong> para quem nunca falou com você. Mensagem livre fora da janela de 24h pode não entregar e prejudicar seu número.</p><p>Quem responder aparece como <strong>Respondeu</strong> no pipeline e você recebe um alerta para o vendedor assumir a conversa.</p>'},
 'google-places':{t:'Google Places (prospecção)',h:'<p>Chave usada para buscar empresas por segmento e região na tela de Prospecção.</p><ol><li>No Google Cloud Console, crie ou escolha um projeto e ative a <strong>Places API</strong>.</li><li>Em APIs e serviços → Credenciais, crie uma <strong>chave de API</strong> e restrinja à Places API.</li><li>Cole a chave aqui e salve. Ela fica guardada criptografada e nunca aparece na tela.</li></ol><p>O Google cobra por busca/detalhe conforme a tabela dele, com cota gratuita mensal. Cada empresa buscada consome um detalhe.</p>'},
-'youtube-comentarios':{t:'YouTube — comentário com palavra-chave',h:'<p>Funciona pela <strong>YouTube Data API v3 oficial</strong>. O dono do canal autoriza uma vez com OAuth (permissão <code>youtube.force-ssl</code>) e a plataforma verifica comentários novos a cada 5 minutos — o YouTube não avisa comentário novo por webhook.</p><p>Quando alguém comenta a palavra-chave, a resposta sai <strong>no próprio comentário</strong>, com o link do material. Não existe direct/DM do YouTube pela API.</p><ol><li>No Google Cloud, ative a <strong>YouTube Data API v3</strong>.</li><li>Crie um cliente OAuth de aplicativo da Web e cadastre o redirecionamento mostrado no card.</li><li>Cole Client ID/Secret, salve e clique em <strong>Conectar canal</strong> com a conta dona do canal.</li><li>Informe palavra-chave, vídeo (ou deixe vazio para o canal), link, marque o consentimento e ligue.</li></ol><p><strong>Cota padrão:</strong> 10.000 unidades/dia por projeto; ler comentários custa 1 e cada resposta 50 — na prática, perto de 190 respostas/dia se nada mais usar a cota. Aqui o limite é menor por segurança.</p><p><strong>Anti-spam:</strong> só responde quem pediu pela palavra-chave, uma vez por pessoa em cada vídeo, com limite diário. Link repetido em volume pode ser tratado como spam pelo YouTube; use em vídeo específico e acompanhe as respostas.</p><p>Se o app OAuth estiver em modo de teste no Google, o acesso pode expirar em 7 dias e os usuários precisam estar como testadores; para clientes, publique/verifique o app e peça aumento de cota se precisar.</p>'},
+'youtube-comentarios':{t:'YouTube — comentário com palavra-chave',h:'<p>Funciona pela <strong>YouTube Data API v3 oficial</strong>. O dono do canal autoriza uma vez com OAuth (permissão <code>youtube.force-ssl</code>) e a plataforma verifica comentários novos a cada 5 minutos — o YouTube não avisa comentário novo por webhook.</p><p>Quando alguém comenta a palavra-chave, a resposta sai <strong>no próprio comentário</strong>, com o link do material. Não existe direct/DM do YouTube pela API.</p><ol><li>No Google Cloud, ative a <strong>YouTube Data API v3</strong>.</li><li>Crie um cliente OAuth de aplicativo da Web e cadastre o redirecionamento mostrado no card.</li><li>Cole Client ID/Secret, salve e clique em <strong>Conectar canal</strong> com a conta dona do canal.</li><li>Informe palavra-chave e vídeo (ou deixe vazio para o canal).</li><li><strong>Hospede o PDF aqui mesmo</strong> no card (planos IA e Pro): envie o e-book/material e o link público entra sozinho no campo do link. Ou cole um link externo, se preferir.</li><li>Marque o consentimento e ligue.</li></ol><p><strong>Cota padrão:</strong> 10.000 unidades/dia por projeto; ler comentários custa 1 e cada resposta 50 — na prática, perto de 190 respostas/dia se nada mais usar a cota. Aqui o limite é menor por segurança.</p><p><strong>Anti-spam:</strong> só responde quem pediu pela palavra-chave, uma vez por pessoa em cada vídeo, com limite diário. Link repetido em volume pode ser tratado como spam pelo YouTube; use em vídeo específico e acompanhe as respostas.</p><p>Se o app OAuth estiver em modo de teste no Google, o acesso pode expirar em 7 dias e os usuários precisam estar como testadores; para clientes, publique/verifique o app e peça aumento de cota se precisar.</p>'},
 'contatos':{t:'Contatos',h:'<p>Sua base para disparos e campanhas: importe, busque e organize por tags.</p><p>Importação: CSV com colunas <code>nome;whatsapp;email;tags</code> ou cole a lista direto. Contatos repetidos são atualizados, não duplicados.</p>'},
 'uso-custos':{t:'Uso e custos',h:'<p>Consumo do mês medido pela plataforma: tokens reais que o Gemini, OpenAI ou Claude reportam a cada resposta, imagens geradas e mensagens de WhatsApp.</p><p>O custo é uma estimativa pelos preços configurados nesta tela. A fatura oficial é a do provedor de IA e da Meta.</p><p>Você pode definir limites mensais por cliente para segurar o consumo.</p>'},
 'precos-uso':{t:'Preços para estimativa',h:'<p>Preços usados só para estimar o custo na tela. Ajuste quando o provedor mudar a tabela.</p><p>Valores em dólar: tokens de entrada e saída por milhão, custo por imagem e por mensagem de WhatsApp enviada, mais a cotação do dólar para converter.</p>'},
@@ -15309,6 +15688,14 @@ function youtubeCard(it){
   +'<div class="row"><div><label>Palavra-chave</label><input id="ytKeyword" value="'+esc(y.keyword||'ABELHA')+'"></div>'
   +'<div><label>Vídeo específico (link ou ID; vazio = canal todo)</label><input id="ytVideoId" value="'+esc(y.videoId||'')+'" placeholder="Cole depois de publicar"></div></div>'
   +'<label>Link do e-book/material</label><input id="ytLink" value="'+esc(y.linkUrl||'')+'" placeholder="https://...">'
+  +'<div style="border:1px solid var(--border,#333);border-radius:12px;padding:12px;margin:10px 0">'
+  +'<strong>Hospedar o PDF aqui na Techne Automações</strong>'
+  +'<p class="muted" style="line-height:1.6;margin:6px 0">Envie o e-book em PDF (até '+Math.round((y.materialMaxBytes||26214400)/1024/1024)+' MB) e a plataforma gera o link público para a resposta automática. Recurso dos planos IA e Pro; quem tiver o link consegue abrir o PDF.</p>'
+  +'<div style="display:flex;gap:9px;flex-wrap:wrap;align-items:center"><input id="ytMaterialFile" type="file" accept="application/pdf,.pdf" style="max-width:100%"'+(y.planAllowed===false?' disabled':'')+'>'
+  +'<button class="btn ghost" onclick="uploadYoutubeMaterial()"'+(y.planAllowed===false?' disabled':'')+'>Hospedar PDF e usar este link</button></div>'
+  +'<p id="ytMaterialStatus" class="muted" style="margin:8px 0 0"></p>'
+  +((y.materials&&y.materials.length)?'<div style="display:grid;gap:8px;margin-top:10px">'+y.materials.map(function(m){return '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;justify-content:space-between;border-top:1px solid var(--border,#333);padding-top:8px"><span><strong>'+esc(m.name)+'</strong><br><span class="muted">'+formatFileSize(m.size||0)+' · '+(m.downloads||0)+' abertura(s)</span></span><span style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn ghost small" onclick="useYoutubeMaterial(\\''+esc(m.url)+'\\')"'+(y.planAllowed===false?' disabled':'')+'>Usar este link</button>'+(y.planAllowed===false?'':'<a class="btn ghost small" style="text-decoration:none" href="'+esc(m.url)+'" target="_blank" rel="noopener">Abrir PDF</a>')+'<button class="btn danger small" onclick="deleteYoutubeMaterial(\\''+esc(m.id)+'\\')">Excluir</button></span></div>'}).join('')+'</div>':'<p class="muted" style="margin:8px 0 0">Nenhum PDF hospedado neste espaço ainda.</p>')
+  +'</div>'
   +'<label>Resposta pública (use {nome} e {link})</label><textarea id="ytReply" rows="3">'+esc(y.replyText||'Olá, {nome}! Aqui está o material que você pediu: {link}')+'</textarea>'
   +'<label>Limite de respostas por dia (máx. 100)</label><input id="ytDaily" type="number" min="1" max="100" value="'+esc(y.dailyLimit||50)+'">'
   +'<label style="display:flex;gap:8px;align-items:flex-start;cursor:pointer;margin:12px 0"><input type="checkbox" id="ytConsent" style="width:auto;margin:3px 0 0"'+(y.consentAt?' checked':'')+'> Autorizo a plataforma a responder automaticamente, em nome do meu canal, só comentários com a palavra-chave acima, com o link configurado.</label>'
@@ -15327,6 +15714,32 @@ async function saveYoutube(){
 async function youtubeAction(action){
   try{var d=await api(scoped('/api/integrations/youtube/'+action),{method:'POST',body:'{}'});
   toast(action==='run'?('Verificados '+d.checked+', responderam '+d.replied+'.'):(action==='test'?'Canal conectado: '+d.channelTitle:'YouTube desconectado.'));render()}catch(e){toast(e.message)}
+}
+function useYoutubeMaterial(url){
+  var input=document.getElementById('ytLink');if(input)input.value=url;
+  toast('Link do PDF colocado no campo. Clique em Salvar para confirmar.');
+}
+async function uploadYoutubeMaterial(){
+  var input=document.getElementById('ytMaterialFile');
+  var file=input&&input.files&&input.files[0];
+  var status=document.getElementById('ytMaterialStatus');
+  if(!file){toast('Escolha um PDF primeiro.');return}
+  if(!/\.pdf$/i.test(file.name||'')){toast('Escolha um arquivo PDF.');return}
+  if(file.size>25*1024*1024){toast('PDF grande demais. O limite é 25 MB.');return}
+  if(status)status.textContent='Enviando '+file.name+'…';
+  try{
+    var res=await fetch(scoped('/api/materials/upload?useForYoutube=1&name='+encodeURIComponent(file.name)),{method:'POST',headers:{'Content-Type':'application/pdf'},body:file});
+    var data={};try{data=await res.json()}catch(e){}
+    if(res.status===401){showLogin();throw new Error('Sua sessão expirou. Entre de novo para continuar.')}
+    if(!res.ok||!data.material)throw new Error(data.error||'Não conseguimos hospedar o PDF. Tente de novo.');
+    toast(data.reused?'Esse PDF já estava hospedado; link reaproveitado.':'PDF hospedado e link configurado na automação.');
+    render();
+  }catch(e){if(status)status.textContent=e.message;toast(e.message)}
+}
+async function deleteYoutubeMaterial(id){
+  if(!confirm('Excluir este PDF hospedado? O link público deixa de funcionar na hora.'))return;
+  try{await api(scoped('/api/materials/'+encodeURIComponent(id)),{method:'DELETE'});
+  toast('PDF excluído e link desativado.');render()}catch(e){toast(e.message)}
 }
 function placesCard(it){
   var gp=it.googlePlaces||{configured:false,hasApiKey:false};
@@ -16986,6 +17399,7 @@ async function handleRequest(req, res) {
       return res.end(RESET_PAGE);
     }
     if (SEO_PATHS.includes(url.pathname)) return handleSeoRoute(req, res, url);
+    if (url.pathname.startsWith('/materiais/')) return handlePublicMaterial(req, res, url);
     if (url.pathname.startsWith('/media/')) return handlePublicMedia(req, res, url);
     if (url.pathname.startsWith('/api/')) return await handleApi(req, res, url);
     if (url.pathname === '/' || url.pathname === '/index.html') {
@@ -17001,6 +17415,7 @@ async function handleRequest(req, res) {
 }
 
 dbReady.then(() => server.listen(PORT, () => {
+  ensureSeedMaterial();
   runScheduler(); // retoma agendamentos vencidos ao subir
   setInterval(runScheduler, 60 * 1000).unref();
   runSectorQueueScheduler(); setInterval(runSectorQueueScheduler, 60 * 1000).unref();
