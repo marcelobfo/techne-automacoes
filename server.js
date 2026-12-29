@@ -1149,6 +1149,7 @@ async function youtubeSyncInbox(ws){
  youtubeQuota(ws,1);
  const data=await youtubeApi(ws,'/commentThreads?'+params.toString());
  c.lastPollAt=now();c.lastError='';
+ if(!c.channelHandle||!c.channelThumb){try{youtubeQuota(ws,1);const chd=await youtubeApi(ws,'/channels?part=snippet&mine=true');const ch=(chd.items||[])[0];if(ch&&ch.snippet){c.channelTitle=ch.snippet.title||c.channelTitle;c.channelHandle=ch.snippet.customUrl||c.channelHandle||'';c.channelThumb=((ch.snippet.thumbnails||{}).default||{}).url||c.channelThumb||''}}catch(e){}}
  const threads=data.items||[];
  const missing=[...new Set(threads.map(t=>(t.snippet||{}).videoId).filter(Boolean))]
   .filter(id=>!(c.videoTitles&&c.videoTitles[id])).slice(0,50);
