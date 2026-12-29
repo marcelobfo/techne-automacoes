@@ -9088,6 +9088,7 @@ async function handleApi(req, res, url) {
             label: (sch.caption || sch.title || sch.type).slice(0, 90), permalink: (sch.metrics && sch.metrics.permalink) || '',
             publishedAt: sch.publishedAt || sch.scheduledAt })),
         channelAccounts: channelAccounts(workspace),
+        youtube: publicIntegrations(workspace).youtube,
         smtpConfigured: Boolean((getIntegrations(workspace).emailSmtp||{}).host && (getIntegrations(workspace).emailSmtp||{}).from) });
     }
     if (req.method === 'POST' && !parts[2]) {
@@ -10631,6 +10632,9 @@ const PAGE = `<!doctype html>
   th{color:var(--muted);font-size:11px;letter-spacing:.09em;text-transform:uppercase}
   tr:last-child td{border-bottom:0}
   .row{display:flex;gap:14px;flex-wrap:wrap}.row>*{flex:1;min-width:190px}
+  .automation-create{display:grid;grid-template-columns:minmax(170px,.8fr) minmax(220px,1.2fr) auto;gap:12px;align-items:end}
+  .automation-create label{margin-top:0}.automation-create select{width:100%;min-width:0}
+  @media (max-width:700px){.automation-create{grid-template-columns:1fr}.automation-create .btn{width:100%}}
   .muted{color:var(--muted)} .warn{color:var(--warn);font-weight:700}
   input,select,textarea{width:100%;background:#fff;color:var(--text);border:1px solid #ccd6e0;
     border-radius:10px;padding:11px 13px;margin:6px 0 14px;font:inherit;outline:none}
@@ -12119,10 +12123,10 @@ const PAGE = `<!doctype html>
 
 <script>
 var state={section:'dashboard',me:null,workspaceId:null,campaigns:[],editing:null,editingSchedule:null,schedules:[],
-  simSession:null,simChannel:'direct',simMessages:[],clients:[],previewId:null,igUsername:'',
+  simSession:null,simChannel:'direct',simMessages:[],clients:[],previewId:null,igUsername:'',automationChannel:'instagram',editingYoutube:null,youtube:null,
   uploadingMedia:false,events:[],unreadEvents:0,eventsSince:null,eventsTimer:null,alertCards:[],scheduleSort:'data'};
 var SECTIONS=[
-  ['dashboard','Dashboard','▦'],['campaigns','Campanhas e fluxos','⚡'],
+  ['dashboard','Dashboard','▦'],['campaigns','Automações','⚡'],
   ['inbox','Caixa de entrada','✉'],['team','Equipe e setores','👥'],['leads','Leads','◎'],['meetings','Reuniões','📅'],['sales','Vendas','🛒'],
   ['simulator','Simulador','◐'],['instagram','Instagram','⬢'],
   ['schedules','Agendamentos','▤'],['prospecting','Prospecção','◎'],['broadcasts','Disparos','➤'],['contacts','Contatos','☎'],
@@ -12136,7 +12140,7 @@ function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){
 /* ===== Ajuda "i": instrucoes de configuracao em popover ===== */
 var HELP_VARS={};
 var HELP_TEXTS={
-'campanhas':{t:'Campanhas e fluxos',h:'<p>Cada campanha espera uma palavra-chave no direct ou num comentário e conduz a conversa passo a passo até virar lead.</p><ul><li><strong>Editor visual:</strong> arraste os cards e ligue as setinhas.</li><li><strong>Editar fluxo:</strong> o mesmo fluxo em lista.</li><li>Pausar não apaga nada: a campanha só para de responder.</li></ul><p>Teste antes no Simulador para ver a conversa como o seguidor vê.</p>'},
+'campanhas':{t:'Automações',h:'<p>Escolha primeiro o canal (Instagram ou YouTube) e depois a conta/canal. No Instagram, a automação espera uma palavra-chave no direct ou num comentário e conduz a conversa até virar lead. No YouTube, responde publicamente ao comentário com a palavra-chave.</p><p>Integrações serve só para conectar as contas; criar e editar automações é aqui.</p><ul><li><strong>Editor visual:</strong> arraste os cards e ligue as setinhas.</li><li><strong>Editar fluxo:</strong> o mesmo fluxo em lista.</li><li>Pausar não apaga nada: a campanha só para de responder.</li></ul><p>Teste antes no Simulador para ver a conversa como o seguidor vê.</p>'},
 'editor-fluxo':{t:'Editor visual de fluxos',h:'<p>Arraste os cards para organizar. Para ligar um passo ao próximo, clique no círculo de saída do card e depois no card de destino.</p><p>Clique num card para editar o conteúdo dele ao lado. Use <strong>Expandir editor</strong> para trabalhar em tela cheia e <strong>Esc</strong> para sair.</p><p>Passos úteis: mensagem com botões, coletar nome/WhatsApp/e-mail, tag, link, WhatsApp, webhook, planilha, CRM, agente de IA e agendamento.</p>'},
 'inbox':{t:'Caixa de entrada',h:'<p>Escolha a conta no seletor para ver só a caixa daquele número de WhatsApp, @ do Instagram, Página do Facebook ou canal do YouTube (comentários dos vídeos), ou veja todas juntas. Responder num comentário do YouTube publica a resposta no próprio comentário.</p><p>Ao <strong>assumir uma conversa</strong>, a IA e os fluxos automáticos pausam nela e você responde manualmente pelo mesmo canal. Devolva para a automação quando terminar.</p>'},
 'reunioes':{t:'Reuniões agendadas',h:'<p>Reuniões marcadas pelo agente de IA nas conversas e as criadas manualmente ficam aqui, com calendário, link para participar e o lead.</p><p><strong>Google Agenda:</strong> use <strong>Adicionar ao Google Agenda</strong> ou baixe o arquivo <strong>.ics</strong> em cada reunião. Ainda não há sincronização automática de ida e volta sem conectar sua conta Google; cada reunião ganha uma sala de vídeo própria e estável criada automaticamente (quem tem o link entra, sem conta); o link de agendamento configurado em Integrações → Calendário fica separado e serve para consultar ocupados. Para sala Google Meet com gravação na conta Google, será preciso conectar o Google no futuro.</p><p>Você recebe alerta 1 hora antes e no horário. O participante recebe lembrete automático por WhatsApp/mensagem e e-mail (configurável na tela Reuniões, padrão 1h e 15min antes, com o link da sala). WhatsApp fora da janela de 24h só sai com template aprovado configurado; e-mail só sai pelo SMTP individual deste cliente (Integrações → E-mail SMTP) — sem ele, fica registrado no card e o WhatsApp segue normal.</p>'},
@@ -12954,7 +12958,7 @@ async function viewDashboard(el){
     +(ig.status==='connected'
       ? 'Seu Instagram <strong>@'+esc(ig.username||ig.accountId)+'</strong> está conectado: as automações respondem sozinhas e os posts agendados saem no horário.'
       : 'Conecte seu Instagram para as automações responderem e os posts saírem sozinhos. Enquanto isso, você pode testar tudo no Simulador.')
-    +'</p><button class="btn" onclick="go(\\'campaigns\\')">Ver campanhas</button> '
+    +'</p><button class="btn" onclick="go(\\'campaigns\\')">Ver automações</button> '
     +'<button class="btn ghost" onclick="go(\\'instagram\\')">'+(ig.status==='connected'?'Gerenciar Instagram':'Conectar Instagram')+'</button></div>'
     +'<div class="grid">'
     +metric(d.campaignsActive+' / '+d.campaignsTotal,'Campanhas ativas')
@@ -13010,13 +13014,133 @@ function toggleCampaignAccount(key,on){
   state.editing.accountKeys=on?keys.concat([key]):keys.filter(function(k){return k!==key});
 }
 
+function automationCreatorHtml(){
+  var channel=state.automationChannel==='youtube'?'youtube':'instagram';
+  var ig=(state.channelAccounts||[]).filter(function(a){return a.channel==='instagram'&&!a.paused});
+  var y=state.youtube||{};
+  var accounts=channel==='instagram'
+    ?ig.map(function(a){return '<option value="'+esc(a.key)+'">'+esc(accountDisplay(a))+'</option>'}).join('')
+    :(y.connected?'<option value="'+esc(y.channelId||'youtube')+'">▶️ YouTube '+esc(y.channelTitle||'canal conectado')+'</option>':'');
+  var empty=channel==='instagram'?'Nenhum Instagram conectado — conectar em Integrações':'Nenhum canal conectado — conectar em Integrações';
+  return '<div class="card" style="margin-bottom:16px"><h2>Criar automação</h2>'
+    +'<p class="muted" style="line-height:1.6;margin-top:0">Escolha o canal e a conta. Integrações é só para conectar; a automação nasce aqui.</p>'
+    +'<div class="automation-create"><div><label>Canal</label><select id="automationChannel" onchange="state.automationChannel=this.value;render()">'
+    +'<option value="instagram"'+(channel==='instagram'?' selected':'')+'>📷 Instagram</option>'
+    +'<option value="youtube"'+(channel==='youtube'?' selected':'')+'>▶️ YouTube</option></select></div>'
+    +'<div><label>'+(channel==='instagram'?'Qual Instagram?':'Qual canal do YouTube?')+'</label><select id="automationAccount">'
+    +(accounts||'<option value="">'+empty+'</option>')+'</select></div>'
+    +'<button class="btn" onclick="createAutomationFromSelector()">+ Nova automação</button></div>'
+    +(channel==='youtube'&&y.planAllowed===false?'<div class="banner" style="margin-top:12px"><strong>YouTube é dos planos IA e Pro.</strong> Faça upgrade em Minha assinatura para criar automação no YouTube.</div>':'')
+    +'</div>';
+}
+function createAutomationFromSelector(){
+  var channel=document.getElementById('automationChannel').value;
+  var account=document.getElementById('automationAccount').value;
+  state.automationChannel=channel;
+  if(!account){toast(channel==='youtube'?'Conecte o canal em Integrações primeiro.':'Conecte o Instagram em Integrações primeiro.');go('integrations');return}
+  if(channel==='youtube'){
+    if(state.youtube&&state.youtube.planAllowed===false){toast('Automação no YouTube é dos planos IA e Pro.');return}
+    newYoutubeAutomation();return;
+  }
+  newCampaign(account);
+}
+function youtubeRulesVisible(){
+  var y=state.youtube||{};var rules=y.rules||[];
+  if(!y.connected&&!y.enabled&&!rules.some(function(r){return r.linkUrl}))return [];
+  return rules;
+}
+function youtubeAutomationCardsHtml(){
+  var y=state.youtube||{};var rules=youtubeRulesVisible();
+  if(!rules.length)return '';
+  return '<h2 style="margin:22px 0 12px">▶️ YouTube — '+esc(y.channelTitle||'canal')+'</h2>'
+    +rules.map(function(r){
+      var active=Boolean(y.enabled&&r.enabled!==false);
+      return '<div class="card hover" style="margin-bottom:14px"><div class="row"><div><h2>'+esc(r.name||r.keyword)+'</h2>'
+        +'<p class="muted" style="margin:0">Comentário com <strong style="color:#fff">'+esc(r.keyword)+'</strong> · '
+        +(r.videoId?'só neste vídeo':'canal todo')+(r.linkUrl?'<br>Material: '+esc(r.linkUrl):'')+'</p>'
+        +'<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:7px"><span class="badge neutral">▶️ YouTube '+esc(y.channelTitle||'canal')+'</span></div></div>'
+        +'<div style="flex:0 0 auto"><span class="badge '+(active?'on':'off')+'">● '+(active?'Ativa':'Pausada')+'</span></div></div>'
+        +'<div style="margin-top:14px;display:flex;gap:9px;flex-wrap:wrap">'
+        +'<button class="btn small" onclick="editYoutubeAutomation(\\''+esc(r.id)+'\\')">Editar automação</button>'
+        +'<button class="btn ghost small" onclick="toggleYoutubeAutomation(\\''+esc(r.id)+'\\')">'+(r.enabled!==false?'Pausar':'Ativar')+'</button>'
+        +'<button class="btn danger small" onclick="deleteYoutubeAutomation(\\''+esc(r.id)+'\\')">Excluir</button>'
+        +'</div></div>';
+    }).join('');
+}
+async function saveYoutubeRules(rules,extra){
+  var y=state.youtube||{};extra=extra||{};
+  var payload={rules:rules,dailyLimit:Number(extra.dailyLimit||y.dailyLimit||50),
+    consent:extra.consent!=null?extra.consent:Boolean(y.consentAt),
+    enabled:extra.enabled!=null?extra.enabled:Boolean(y.enabled)};
+  await api(scoped('/api/integrations'),{method:'PUT',body:JSON.stringify({youtube:payload})});
+}
+function newYoutubeAutomation(){
+  state.editingYoutube={id:'yt-rule-'+Date.now().toString(36),name:'',enabled:true,keyword:'',videoId:'',linkUrl:'',
+    replyText:'Olá, {nome}! Aqui está o material que você pediu: {link}',_isNew:true};
+  render();
+}
+function editYoutubeAutomation(id){
+  var r=youtubeRulesVisible().find(function(x){return x.id===id});
+  if(!r)return;state.editingYoutube=JSON.parse(JSON.stringify(r));render();
+}
+async function toggleYoutubeAutomation(id){
+  var rules=(state.youtube.rules||[]).map(function(r){return r.id===id?Object.assign({},r,{enabled:r.enabled===false}):r});
+  try{await saveYoutubeRules(rules);toast('Automação do YouTube atualizada.');render()}catch(e){toast(e.message)}
+}
+async function deleteYoutubeAutomation(id){
+  if(!confirm('Excluir esta automação do YouTube?'))return;
+  var rules=(state.youtube.rules||[]).filter(function(r){return r.id!==id});
+  try{await saveYoutubeRules(rules);toast('Automação do YouTube excluída.');render()}catch(e){toast(e.message)}
+}
+function youtubeMaterialHtml(y){
+  return '<div style="border:1px solid var(--border,#333);border-radius:12px;padding:12px;margin:10px 0">'
+  +'<strong>Hospedar o PDF aqui na Techne Automações</strong>'
+  +'<p class="muted" style="line-height:1.6;margin:6px 0">Envie o e-book em PDF (até '+Math.round((y.materialMaxBytes||26214400)/1024/1024)+' MB) e use o link público nesta automação.</p>'
+  +'<div style="display:flex;gap:9px;flex-wrap:wrap;align-items:center"><input id="ytMaterialFile" type="file" accept="application/pdf,.pdf" style="max-width:100%">'
+  +'<button class="btn ghost" type="button" onclick="uploadYoutubeMaterial()">Hospedar PDF e usar este link</button></div>'
+  +'<p id="ytMaterialStatus" class="muted" style="margin:8px 0 0"></p>'
+  +((y.materials&&y.materials.length)?'<div style="display:grid;gap:8px;margin-top:10px">'+y.materials.map(function(m){
+      return '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;justify-content:space-between;border-top:1px solid var(--border,#333);padding-top:8px"><span><strong>'+esc(m.name)+'</strong><br><span class="muted">'+formatFileSize(m.size||0)+' · '+(m.downloads||0)+' abertura(s)</span></span><span style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn ghost small" type="button" onclick="useYoutubeMaterial(\\''+esc(m.url)+'\\')">Usar este link</button><a class="btn ghost small" style="text-decoration:none" href="'+esc(m.url)+'" target="_blank" rel="noopener">Abrir PDF</a><button class="btn danger small" type="button" onclick="deleteYoutubeMaterial(\\''+esc(m.id)+'\\')">Excluir</button></span></div>';
+    }).join('')+'</div>':'<p class="muted" style="margin:8px 0 0">Nenhum PDF hospedado neste espaço ainda.</p>')
+  +'</div>';
+}
+function viewYoutubeAutomationEditor(el){
+  var y=state.youtube||{};var r=state.editingYoutube;
+  el.innerHTML='<h1>'+(r._isNew?'Nova automação':'Editar automação')+' <span class="grad">YouTube</span></h1>'
+    +'<p class="subtitle">Responde publicamente ao comentário com a palavra-chave. Vídeo vazio = canal todo; com vídeo, só vale nele e vence a regra geral.</p>'
+    +'<div class="card"><div class="automation-create" style="margin-bottom:6px"><div><label>Canal</label><select disabled><option>▶️ YouTube</option></select></div>'
+    +'<div><label>Qual canal do YouTube?</label><select disabled><option>▶️ '+esc(y.channelTitle||'canal conectado')+'</option></select></div><span></span></div>'
+    +'<div id="ytRules">'+youtubeRuleHtml(r,0)+'</div>'
+    +youtubeMaterialHtml(y)
+    +'<label>Limite de respostas por dia (máx. 100)</label><input id="ytDaily" type="number" min="1" max="100" value="'+esc(y.dailyLimit||50)+'">'
+    +'<label style="display:flex;gap:8px;align-items:flex-start;cursor:pointer;margin:12px 0"><input type="checkbox" id="ytConsent" style="width:auto;margin:3px 0 0"'+(y.consentAt?' checked':'')+'> Autorizo a plataforma a responder automaticamente, em nome do meu canal, só comentários com a palavra-chave, com o link configurado.</label>'
+    +'<label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin:8px 0"><input type="checkbox" id="ytEnabled" style="width:auto;margin:0"'+(y.enabled?' checked':'')+'> Automações do YouTube ligadas neste canal</label>'
+    +'<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:14px"><button class="btn" onclick="saveYoutubeAutomation()">Salvar automação</button>'
+    +'<button class="btn ghost" onclick="state.editingYoutube=null;render()">Cancelar</button></div></div>';
+}
+async function saveYoutubeAutomation(){
+  var one=collectYoutubeRules()[0];
+  if(!one){toast('Informe a palavra-chave.');return}
+  one.id=state.editingYoutube.id;
+  var rules=(state.youtube.rules||[]).slice();
+  var ix=rules.findIndex(function(r){return r.id===one.id});
+  if(ix>=0)rules[ix]=one;else rules.push(one);
+  try{
+    await saveYoutubeRules(rules,{dailyLimit:Number(document.getElementById('ytDaily').value),
+      consent:document.getElementById('ytConsent').checked,enabled:document.getElementById('ytEnabled').checked});
+    state.editingYoutube=null;toast('Automação do YouTube salva.');render();
+  }catch(e){toast(e.message)}
+}
+
 async function viewCampaigns(el){
-  var d=await api(scoped('/api/campaigns'));state.campaigns=d.campaigns;state.publishedPosts=d.publishedPosts||[];state.channelAccounts=d.channelAccounts||[];state.smtpConfigured=Boolean(d.smtpConfigured);
+  var d=await api(scoped('/api/campaigns'));state.campaigns=d.campaigns;state.publishedPosts=d.publishedPosts||[];state.channelAccounts=d.channelAccounts||[];state.youtube=d.youtube||{};state.smtpConfigured=Boolean(d.smtpConfigured);
+  if(state.editingYoutube){viewYoutubeAutomationEditor(el);return}
   if(state.editing!==null&&state.visualEditor){viewFlowEditor(el);return}
   if(state.editing!==null){viewCampaignEditor(el);return}
-  el.innerHTML='<h1>Campanhas e <span class="grad">fluxos</span> '+infoBtn('campanhas')+'</h1>'
-    +'<p class="subtitle">Cada campanha espera uma palavra-chave e conduz a conversa até virar lead. Ative, pause e ajuste quando quiser.</p>'
-    +'<p><button class="btn" onclick="newCampaign()">+ Nova campanha</button></p>'
+  el.innerHTML='<h1>Automações '+infoBtn('campanhas')+'</h1>'
+    +'<p class="subtitle">Instagram e YouTube no mesmo lugar: escolha o canal, a conta e crie. Ative, pause e ajuste quando quiser.</p>'
+    +automationCreatorHtml()
+    +'<h2 style="margin:22px 0 12px">📷 Instagram</h2>'
     +(d.campaigns.length?d.campaigns.map(function(c){
       return '<div class="card hover" style="margin-bottom:14px"><div class="row"><div><h2>'+esc(c.name)+'</h2>'
         +'<p class="muted" style="margin:0">Gatilho: '+(c.trigger.type==='comment'?(c.trigger.postId?'comentário em post específico':'comentário em qualquer post'):'direct')
@@ -13040,9 +13164,10 @@ async function viewCampaigns(el){
         +'<button class="btn danger small" onclick="deleteCampaign(\\''+c.id+'\\')">Excluir</button>'
         +'</div></div>';
     }).join('')
-    :'<div class="card empty"><div class="big">⚡</div><h2>Nenhuma campanha ainda</h2><p>Crie a primeira e veja o Instagram trabalhando por você.</p></div>');
+    :'<div class="card empty"><div class="big">⚡</div><h2>Nenhuma automação do Instagram ainda</h2><p>Escolha o Instagram acima e crie a primeira.</p></div>')
+    +youtubeAutomationCardsHtml();
 }
-function newCampaign(){state.editing={name:'',active:true,status:'draft',includeCalendarLink:false,accountKeys:[],trigger:{type:'direct',keyword:'',intent:'',postId:'',postLabel:''},steps:[{type:'message',text:'',buttons:[]}]};render()}
+function newCampaign(accountKey){state.editing={name:'',active:true,status:'draft',includeCalendarLink:false,accountKeys:accountKey?[accountKey]:[],trigger:{type:'direct',keyword:'',intent:'',postId:'',postLabel:''},steps:[{type:'message',text:'',buttons:[]}]};render()}
 function editingFromCampaign(c){
   var e=JSON.parse(JSON.stringify(c));
   if(e.draft){e.name=e.draft.name;e.trigger=e.draft.trigger;e.steps=e.draft.steps;e.includeCalendarLink=e.draft.includeCalendarLink;e.accountKeys=e.draft.accountKeys||[]}
@@ -13338,7 +13463,7 @@ function dragNode(ev,i){
 }
 function viewCampaignEditor(el){
   var c=state.editing;
-  el.innerHTML='<h1>'+(c.id?'Editar campanha':'Nova campanha')+'</h1>'
+  el.innerHTML='<h1>'+(c.id?'Editar automação — Instagram':'Nova automação — Instagram')+'</h1>'
     +'<p style="margin:0 0 8px">'+campaignStatusBadges(c)
     +(c.status!=='draft'&&c.id?' <button class="btn ghost small" onclick="toggleCampaign(\\''+c.id+'\\')">'+(c.active?'Pausar fluxo':'Ativar fluxo')+'</button>':'')
     +'</p>'
@@ -15990,11 +16115,7 @@ function youtubeRuleHtml(r,i){
   +'<label>Link do e-book/material desta automação</label><input class="ytRuleLink" value="'+esc(r.linkUrl||'')+'" placeholder="https://...">'
   +'<label>Resposta pública (use {nome} e {link})</label><textarea class="ytRuleReply" rows="2">'+esc(r.replyText||'Olá, {nome}! Aqui está o material que você pediu: {link}')+'</textarea>'
   +'<div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center"><label style="display:flex;gap:8px;align-items:center;cursor:pointer"><input type="checkbox" class="ytRuleEnabled" style="width:auto;margin:0"'+(r.enabled!==false?' checked':'')+'> Ativa</label>'
-  +'<button class="btn danger small" type="button" onclick="this.closest(\\'.yt-rule\\').remove()">Excluir regra</button></div></div>';
-}
-function addYoutubeRule(){
-  var box=document.getElementById('ytRules');if(!box)return;
-  box.insertAdjacentHTML('beforeend',youtubeRuleHtml({name:'',enabled:true,keyword:'',videoId:'',linkUrl:'',replyText:'Olá, {nome}! Aqui está o material que você pediu: {link}'},box.children.length));
+  +'</div></div>';
 }
 function collectYoutubeRules(){
   return Array.prototype.slice.call(document.querySelectorAll('.yt-rule')).map(function(el,i){
@@ -16004,10 +16125,10 @@ function collectYoutubeRules(){
   }).filter(function(r){return r.keyword.trim()});
 }
 function youtubeCard(it){
-  var y=it.youtube||{};var wsId=(state.workspace&&state.workspace.id)||'';
+  var y=it.youtube||{};state.youtubeIntegration=y;var wsId=(state.workspace&&state.workspace.id)||'';
   return '<div class="card"><div class="row"><div><h2>YouTube — Shorts e comentários por vídeo '+infoBtn('youtube-comentarios')+'</h2></div>'
   +'<div style="flex:0 0 auto">'+intStatus(y.connected||y.configured||y.enabled,y.enabled?'Ligado':(y.connected?'Conectado — automação desligada':(y.configured?'Configurado':'Não configurado')))+'</div></div>'
-  +'<p class="muted" style="line-height:1.6">Agende <strong>Shorts e vídeo longo</strong> em Agendamentos → Novo → YouTube Shorts / YouTube vídeo longo. Cada vídeo pode ter sua automação e seu e-book próprios abaixo. Aqui você cria <strong>várias automações</strong>: uma geral para o canal e outras só para um vídeo específico, cada uma com palavra-chave e link próprios. Resposta pública no comentário, verificação a cada 5 minutos.</p>'
+  +'<p class="muted" style="line-height:1.6">Agende <strong>Shorts e vídeo longo</strong> em Agendamentos → Novo → YouTube Shorts / YouTube vídeo longo. <strong>Aqui é só conectar o canal.</strong> Criar e editar automações (palavra-chave por vídeo/canal, e-book e resposta) fica em <strong>Automações → Canal: YouTube</strong>.</p>'
   +(y.planAllowed===false?'<div class="banner"><strong>Recurso dos planos IA e Pro.</strong> Seu plano atual'+(y.planName?' ('+esc(y.planName)+')':'')+' não inclui automação no YouTube. Faça upgrade em Minha assinatura.</div>':'')
   +(y.connected?'<p><strong>Canal:</strong> '+esc(y.channelTitle||y.channelId)+'</p>':'')
   +'<div style="border:1px solid var(--border,#333);border-radius:12px;padding:12px;margin:10px 0"><strong>Para vender este recurso</strong><ul style="margin:8px 0;padding-left:18px;line-height:1.7">'
@@ -16020,32 +16141,18 @@ function youtubeCard(it){
   +'<label>Client ID do Google (YouTube Data API v3)</label><input id="ytClientId" value="'+esc(y.clientId||'')+'" placeholder="...apps.googleusercontent.com">'
   +'<label>Client Secret</label><input id="ytClientSecret" type="password" autocomplete="off" placeholder="'+(y.hasClientSecret?'Configurado — deixe vazio para manter':'Cole o Client Secret')+'">'
   +'<p class="muted">Redirecionamento autorizado no Google Cloud:<br><code>'+esc(y.redirectUri||'')+'</code></p>'
-  +'<h3 style="margin:16px 0 6px">Automações por vídeo</h3><div id="ytRules">'
-  +((y.rules&&y.rules.length?y.rules:[{name:'Canal todo',enabled:true,keyword:y.keyword||'ABELHA',videoId:y.videoId||'',linkUrl:y.linkUrl||'',replyText:y.replyText||''}]).map(function(r,i){return youtubeRuleHtml(r,i)}).join(''))
-  +'</div><button class="btn ghost small" type="button" onclick="addYoutubeRule()">+ Adicionar automação para outro vídeo</button>'
-  +'<p class="muted">Vídeo vazio = regra geral do canal. Com vídeo preenchido, só vale naquele vídeo e tem prioridade sobre a geral com a mesma palavra-chave.</p>'
-  +'<div style="border:1px solid var(--border,#333);border-radius:12px;padding:12px;margin:10px 0">'
-  +'<strong>Hospedar o PDF aqui na Techne Automações</strong>'
-  +'<p class="muted" style="line-height:1.6;margin:6px 0">Envie o e-book em PDF (até '+Math.round((y.materialMaxBytes||26214400)/1024/1024)+' MB) e a plataforma gera o link público para a resposta automática. Recurso dos planos IA e Pro; quem tiver o link consegue abrir o PDF.</p>'
-  +'<div style="display:flex;gap:9px;flex-wrap:wrap;align-items:center"><input id="ytMaterialFile" type="file" accept="application/pdf,.pdf" style="max-width:100%"'+(y.planAllowed===false?' disabled':'')+'>'
-  +'<button class="btn ghost" onclick="uploadYoutubeMaterial()"'+(y.planAllowed===false?' disabled':'')+'>Hospedar PDF e usar este link</button></div>'
-  +'<p id="ytMaterialStatus" class="muted" style="margin:8px 0 0"></p>'
-  +((y.materials&&y.materials.length)?'<div style="display:grid;gap:8px;margin-top:10px">'+y.materials.map(function(m){return '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;justify-content:space-between;border-top:1px solid var(--border,#333);padding-top:8px"><span><strong>'+esc(m.name)+'</strong><br><span class="muted">'+formatFileSize(m.size||0)+' · '+(m.downloads||0)+' abertura(s)</span></span><span style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn ghost small" onclick="useYoutubeMaterial(\\''+esc(m.url)+'\\')"'+(y.planAllowed===false?' disabled':'')+'>Usar este link</button>'+(y.planAllowed===false?'':'<a class="btn ghost small" style="text-decoration:none" href="'+esc(m.url)+'" target="_blank" rel="noopener">Abrir PDF</a>')+'<button class="btn danger small" onclick="deleteYoutubeMaterial(\\''+esc(m.id)+'\\')">Excluir</button></span></div>'}).join('')+'</div>':'<p class="muted" style="margin:8px 0 0">Nenhum PDF hospedado neste espaço ainda.</p>')
-  +'</div>'
-  +'<label>Limite de respostas por dia (máx. 100)</label><input id="ytDaily" type="number" min="1" max="100" value="'+esc(y.dailyLimit||50)+'">'
-  +'<label style="display:flex;gap:8px;align-items:flex-start;cursor:pointer;margin:12px 0"><input type="checkbox" id="ytConsent" style="width:auto;margin:3px 0 0"'+(y.consentAt?' checked':'')+'> Autorizo a plataforma a responder automaticamente, em nome do meu canal, só comentários com a palavra-chave acima, com o link configurado.</label>'
-  +'<label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin:8px 0"><input type="checkbox" id="ytEnabled" style="width:auto;margin:0"'+(y.enabled?' checked':'')+'> Automação ligada</label>'
+  +'<div style="border:1px solid var(--border,#333);border-radius:12px;padding:12px;margin:12px 0"><strong>Automações deste canal</strong><p class="muted" style="line-height:1.6;margin:6px 0 10px">'+((y.rules||[]).length)+' automação(ões) configurada(s). Crie e edite em Automações, escolhendo YouTube e este canal.</p><button class="btn ghost small" type="button" onclick="state.automationChannel=\\'youtube\\';go(\\'campaigns\\')">Abrir Automações do YouTube</button></div>'
   +'<p class="muted">Hoje: '+(y.repliesToday||0)+' resposta(s) · cota estimada '+(y.quotaUnits||0)+'/10.000 unidades'+(y.lastPollAt?' · última verificação '+esc(new Date(y.lastPollAt).toLocaleString('pt-BR')):'')+'</p>'
   +(y.lastError?'<div class="banner">'+esc(y.lastError)+'</div>':'')
-  +'<div style="display:flex;gap:9px;flex-wrap:wrap;margin-top:10px"><button class="btn" onclick="saveYoutube()"'+(y.planAllowed===false?' disabled':'')+'>Salvar</button>'
+  +'<div style="display:flex;gap:9px;flex-wrap:wrap;margin-top:10px"><button class="btn" onclick="saveYoutube()"'+(y.planAllowed===false?' disabled':'')+'>Salvar conexão</button>'
   +'<a class="btn ghost" style="text-decoration:none" href="'+(y.planAllowed===false?'#':'/auth/youtube?workspaceId='+encodeURIComponent(wsId))+'">Conectar canal</a>'
   +'<button class="btn ghost" onclick="youtubeAction(\\'test\\')"'+(y.planAllowed===false?' disabled':'')+'>Testar</button><button class="btn ghost" onclick="youtubeAction(\\'run\\')"'+(y.planAllowed===false?' disabled':'')+'>Verificar agora</button>'
   +(y.connected?'<button class="btn danger" onclick="youtubeAction(\\'disconnect\\')">Desconectar</button>':'')+'</div></div>';
 }
 async function saveYoutube(){
-  var rules=collectYoutubeRules();if(!rules.length){toast('Adicione ao menos uma automação com palavra-chave.');return}
-  try{await api(scoped('/api/integrations'),{method:'PUT',body:JSON.stringify({youtube:{clientId:document.getElementById('ytClientId').value,googleClientSecret:document.getElementById('ytClientSecret').value,rules:rules,dailyLimit:Number(document.getElementById('ytDaily').value),consent:document.getElementById('ytConsent').checked,enabled:document.getElementById('ytEnabled').checked}})});
-  toast('YouTube salvo.');render()}catch(e){toast(e.message)}
+  var y=state.youtubeIntegration||{};
+  try{await api(scoped('/api/integrations'),{method:'PUT',body:JSON.stringify({youtube:{clientId:document.getElementById('ytClientId').value,googleClientSecret:document.getElementById('ytClientSecret').value,rules:y.rules||[],dailyLimit:Number(y.dailyLimit||50),consent:Boolean(y.consentAt),enabled:Boolean(y.enabled)}})});
+  toast('Conexão do YouTube salva. Automações ficam em Automações → YouTube.');render()}catch(e){toast(e.message)}
 }
 async function youtubeAction(action){
   try{var d=await api(scoped('/api/integrations/youtube/'+action),{method:'POST',body:'{}'});
@@ -16053,7 +16160,8 @@ async function youtubeAction(action){
 }
 function useYoutubeMaterial(url){
   var input=document.querySelector('.ytRuleLink');if(input)input.value=url;
-  toast('Link do PDF colocado no campo. Clique em Salvar para confirmar.');
+  if(state.editingYoutube)state.editingYoutube.linkUrl=url;
+  toast('Link do PDF colocado no campo. Clique em Salvar automação para confirmar.');
 }
 async function uploadYoutubeMaterial(){
   var input=document.getElementById('ytMaterialFile');
@@ -16064,11 +16172,12 @@ async function uploadYoutubeMaterial(){
   if(file.size>25*1024*1024){toast('PDF grande demais. O limite é 25 MB.');return}
   if(status)status.textContent='Enviando '+file.name+'…';
   try{
-    var res=await fetch(scoped('/api/materials/upload?useForYoutube=1&name='+encodeURIComponent(file.name)),{method:'POST',headers:{'Content-Type':'application/pdf'},body:file});
+    var res=await fetch(scoped('/api/materials/upload?useForYoutube='+(state.editingYoutube?'0':'1')+'&name='+encodeURIComponent(file.name)),{method:'POST',headers:{'Content-Type':'application/pdf'},body:file});
     var data={};try{data=await res.json()}catch(e){}
     if(res.status===401){showLogin();throw new Error('Sua sessão expirou. Entre de novo para continuar.')}
     if(!res.ok||!data.material)throw new Error(data.error||'Não conseguimos hospedar o PDF. Tente de novo.');
-    toast(data.reused?'Esse PDF já estava hospedado; link reaproveitado.':'PDF hospedado e link configurado na automação.');
+    if(state.editingYoutube)state.editingYoutube.linkUrl=data.material.url;
+    toast(data.reused?'Esse PDF já estava hospedado; link reaproveitado.':'PDF hospedado e link colocado nesta automação. Salve para confirmar.');
     render();
   }catch(e){if(status)status.textContent=e.message;toast(e.message)}
 }
