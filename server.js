@@ -11616,6 +11616,7 @@ const PAGE = `<!doctype html>
     border:1px solid var(--line);border-radius:18px;backdrop-filter:blur(16px);
     -webkit-backdrop-filter:blur(16px);box-shadow:var(--shadow)}
   .card.hover:hover{border-color:rgba(255,85,0,.55)}
+  @media (max-width:900px){.sidebar{backdrop-filter:none!important;-webkit-backdrop-filter:none!important;background:#08080b!important}#nav{height:100dvh;max-height:100dvh}}
   .hero{background:linear-gradient(135deg,rgba(255,85,0,.20),rgba(18,18,22,.82) 55%,rgba(204,255,0,.13));
     border:1px solid rgba(255,85,0,.42);color:#F4F4F5;border-radius:20px}
   .hero p{color:#C9C9D4}
