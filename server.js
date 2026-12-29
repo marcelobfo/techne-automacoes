@@ -948,7 +948,7 @@ function publicEvent(ev, userId) {
 }
 
 function publicWorkspace(ws) {
-  ensureMultiAccounts(ws);
+  ensureMultiAccounts(ws); dedupeAccountsAcrossWorkspaces();
   const ig = ws.instagram || emptyInstagram();
   const limits = planAccountLimits(ws);
   return {
@@ -3396,7 +3396,7 @@ async function subscribeInstagramWebhooks(workspace, accountId) {
     try {
       const pages = await graphFetch('/me/accounts?fields=id,name,access_token,instagram_business_account{id,username}', { token: ig.accessToken });
       const list = (pages.data && pages.data.data) || [];
-      addFacebookPages(workspace, list.map((pg) => ({ id: pg.id, name: pg.name, accessToken: pg.access_token,
+      addFacebookPages(workspace, list.filter((pg)=>pg.instagram_business_account&&String(pg.instagram_business_account.id)===String(ig.accountId)).map((pg) => ({ id: pg.id, name: pg.name, accessToken: pg.access_token,
         instagramAccountId: pg.instagram_business_account && pg.instagram_business_account.id })));
       console.log(`[instagram] paginas vinculadas encontradas: ${list.length} (HTTP ${pages.status})`);
       for (const page of list) {
@@ -5624,7 +5624,30 @@ function ensureMultiAccounts(workspace) {
     .forEach((pg, i) => { pg.paused = i >= limits.facebook; });
   return workspace;
 }
-function instagramAccountsOf(workspace) { ensureMultiAccounts(workspace); return workspace.instagramAccounts; }
+let dedupingAccounts=false;
+function dedupeAccountsAcrossWorkspaces(){
+  if(dedupingAccounts||!db||!Array.isArray(db.workspaces))return;
+  dedupingAccounts=true;
+  try{
+    const keep=(key,getList,getId)=>{
+      const owners=new Map();
+      for(const w of db.workspaces){ensureMultiAccounts(w);for(const item of getList(w)){const id=String(getId(item));if(!owners.has(id))owners.set(id,[]);owners.get(id).push({w,item});}}
+      for(const [id,list] of owners){if(list.length<2)continue;
+        list.sort((a,b)=>Number(b.item.primary)-Number(a.item.primary)||String(a.item.connectedAt||'9999').localeCompare(String(b.item.connectedAt||'9999')));
+        const winner=list[0].w;
+        for(const {w} of list.slice(1)){w[key]=getList(w).filter(x=>String(getId(x))!==id);ensureMultiAccounts(w);}
+      }
+    };
+    keep('instagramAccounts',w=>w.instagramAccounts,a=>a.accountId);
+    keep('facebookPages',w=>w.facebookPages,pg=>pg.id);
+    // Página vinculada a Instagram de outro workspace não fica aqui
+    for(const w of db.workspaces){const mine=new Set(w.instagramAccounts.map(a=>String(a.accountId)));
+      const others=new Set(db.workspaces.filter(x=>x.id!==w.id).flatMap(x=>x.instagramAccounts.map(a=>String(a.accountId))));
+      w.facebookPages=w.facebookPages.filter(pg=>!pg.instagramAccountId||mine.has(String(pg.instagramAccountId))||!others.has(String(pg.instagramAccountId)));
+      ensureMultiAccounts(w);}
+  }finally{dedupingAccounts=false;}
+}
+function instagramAccountsOf(workspace) { ensureMultiAccounts(workspace); dedupeAccountsAcrossWorkspaces(); return workspace.instagramAccounts; }
 function instagramConflictWorkspace(workspace, accountId) {
   // Reconectar a mesma conta no workspace onde ela já está nunca é
   // conflito, mesmo que exista cópia antiga em outro workspace.
@@ -5632,7 +5655,7 @@ function instagramConflictWorkspace(workspace, accountId) {
   return db.workspaces.find((w) => w.id !== workspace.id &&
     instagramAccountsOf(w).some((a) => String(a.accountId) === String(accountId))) || null;
 }
-function facebookPagesOf(workspace) { ensureMultiAccounts(workspace); return workspace.facebookPages; }
+function facebookPagesOf(workspace) { ensureMultiAccounts(workspace); dedupeAccountsAcrossWorkspaces(); return workspace.facebookPages; }
 function instagramAccountFor(workspace, accountId) {
   const list = instagramAccountsOf(workspace);
   if (accountId) return list.find((a) => String(a.accountId) === String(accountId) && !a.paused) || null;
@@ -10286,10 +10309,11 @@ async function handleInstagramCallback(req, res, url) {
     const connectable = ordered.filter((acc) =>
       existingIds.has(String(acc.id)) || !instagramConflictWorkspace(workspace, acc.id));
     if (!connectable.length) return fail('conta-ja-conectada-a-outro-cliente');
-    const [first, ...rest] = connectable;
+    const [first, ...rest] = connectable.slice(0,1).concat(connectable.slice(1));
+    const toConnect=[first];
     const hadAccounts = instagramAccountsOf(workspace).length > 0;
     const connected = [];
-    for (const acc of connectable) {
+    for (const acc of toConnect) {
       try {
         addInstagramAccount(workspace, { ...emptyInstagram(), status: 'connected',
           accountId: String(acc.id), username: acc.username || '',
@@ -10299,7 +10323,7 @@ async function handleInstagramCallback(req, res, url) {
       } catch (err) { if (!connected.length) return fail('limite-de-contas-do-plano'); break; }
     }
     const added = connected.length;
-    workspace.instagram.availableAccounts = rest.slice(Math.max(0, added - 1))
+    workspace.instagram.availableAccounts = rest
       .map((a) => ({ id: String(a.id), username: a.username || '' }));
     for (const acc of connected) {
       await subscribeInstagramWebhooks(workspace, String(acc.id));
@@ -10308,7 +10332,7 @@ async function handleInstagramCallback(req, res, url) {
     // é sobrescrita pelo ensureMultiAccounts a cada leitura.
     const primaryAcc = workspace.instagramAccounts.find((a) => a.primary) || workspace.instagramAccounts[0];
     if (primaryAcc) {
-      primaryAcc.availableAccounts = rest.slice(Math.max(0, added - 1))
+      primaryAcc.availableAccounts = rest
         .map((a) => ({ id: String(a.id), username: a.username || '' }));
       syncPrimaryInstagram(workspace);
     }
