@@ -150,7 +150,7 @@ function emptyIntegrations() {
     crm: { url: '', provider: '' },
     asaas: { apiKey: '', environment: 'sandbox', webhookToken: '' },
     googlePlaces: { apiKey: '' },
-    youtube: { enabled:false, consentAt:null, clientId:'', googleClientSecret:'', token:'', accessToken:'', accessExpiresAt:0, channelId:'', channelTitle:'', connectedAt:null, keyword:'ABELHA', videoId:'', linkUrl:'', replyText:'Olá, {nome}! Aqui está o material que você pediu: {link}', dailyLimit:50, rules:[], processed:[], inboxInitializedAt:null, videoTitles:{}, quotaDate:'', quotaUnits:0, repliesDate:'', repliesToday:0, lastPollAt:null, lastReplyAt:null, lastError:'' },
+    youtube: { enabled:false, consentAt:null, clientId:'', googleClientSecret:'', token:'', accessToken:'', accessExpiresAt:0, channelId:'', channelTitle:'', channelHandle:'', channelThumb:'', connectedAt:null, keyword:'ABELHA', videoId:'', linkUrl:'', replyText:'Olá, {nome}! Aqui está o material que você pediu: {link}', dailyLimit:50, rules:[], processed:[], inboxInitializedAt:null, videoTitles:{}, quotaDate:'', quotaUnits:0, repliesDate:'', repliesToday:0, lastPollAt:null, lastReplyAt:null, lastError:'' },
     emailSmtp: { host: '', port: 587, secure: false, user: '', pass: '', from: '' },
     messaging: { whatsappEnabled: true },
     quickReplies: ['Olá! Como posso ajudar?', 'Obrigado pelo contato! Já te respondo.', 'Pode me passar seu WhatsApp com DDD?'],
@@ -289,7 +289,7 @@ function publicIntegrations(workspace) {
       from: it.emailSmtp.from || '', hasPass: Boolean(it.emailSmtp.pass),
       configured: Boolean(it.emailSmtp.host && it.emailSmtp.from) },
     googlePlaces: { hasApiKey: Boolean(it.googlePlaces.apiKey), configured: Boolean(it.googlePlaces.apiKey) },
-    youtube: { enabled:Boolean(it.youtube.enabled), consentAt:it.youtube.consentAt||null, clientId:it.youtube.clientId||'', hasClientSecret:Boolean(it.youtube.googleClientSecret), connected:Boolean(it.youtube.token&&it.youtube.channelId), channelId:it.youtube.channelId||'', channelTitle:it.youtube.channelTitle||'', connectedAt:it.youtube.connectedAt||null, keyword:it.youtube.keyword||'ABELHA', videoId:it.youtube.videoId||'', linkUrl:it.youtube.linkUrl||'', replyText:it.youtube.replyText||'', dailyLimit:Number(it.youtube.dailyLimit)||50, rules:normalizeYoutubeRules(it.youtube), quotaDate:it.youtube.quotaDate||'', quotaUnits:Number(it.youtube.quotaUnits)||0, repliesToday:it.youtube.repliesDate===youtubeQuotaDate()?Number(it.youtube.repliesToday)||0:0, lastPollAt:it.youtube.lastPollAt||null, lastReplyAt:it.youtube.lastReplyAt||null, lastError:it.youtube.lastError||'', redirectUri:(process.env.APP_URL||'https://automacoes.technedigital.com.br')+'/auth/youtube/callback', configured:Boolean(it.youtube.clientId&&it.youtube.googleClientSecret&&it.youtube.token), planAllowed:youtubePlanAllowed(workspace), planName:(workspacePlan(workspace)||{}).name||null, materials:publicMaterials(workspace), materialMaxBytes:MATERIAL_MAX_BYTES },
+    youtube: { enabled:Boolean(it.youtube.enabled), consentAt:it.youtube.consentAt||null, clientId:it.youtube.clientId||'', hasClientSecret:Boolean(it.youtube.googleClientSecret), connected:Boolean(it.youtube.token&&it.youtube.channelId), channelId:it.youtube.channelId||'', channelTitle:it.youtube.channelTitle||'', channelHandle:it.youtube.channelHandle||'', channelThumb:it.youtube.channelThumb||'', connectedAt:it.youtube.connectedAt||null, keyword:it.youtube.keyword||'ABELHA', videoId:it.youtube.videoId||'', linkUrl:it.youtube.linkUrl||'', replyText:it.youtube.replyText||'', dailyLimit:Number(it.youtube.dailyLimit)||50, rules:normalizeYoutubeRules(it.youtube), quotaDate:it.youtube.quotaDate||'', quotaUnits:Number(it.youtube.quotaUnits)||0, repliesToday:it.youtube.repliesDate===youtubeQuotaDate()?Number(it.youtube.repliesToday)||0:0, lastPollAt:it.youtube.lastPollAt||null, lastReplyAt:it.youtube.lastReplyAt||null, lastError:it.youtube.lastError||'', redirectUri:(process.env.APP_URL||'https://automacoes.technedigital.com.br')+'/auth/youtube/callback', configured:Boolean(it.youtube.clientId&&it.youtube.googleClientSecret&&it.youtube.token), planAllowed:youtubePlanAllowed(workspace), planName:(workspacePlan(workspace)||{}).name||null, materials:publicMaterials(workspace), materialMaxBytes:MATERIAL_MAX_BYTES },
     channelAccounts: channelAccounts(workspace),
     meetingReminders: normalizeMeetingReminderSettings(it.meetingReminders),
     calendar: { link: it.calendar.link, icalUrl: it.calendar.icalUrl || '', hasCalendlyToken: Boolean(it.calendar.calendlyToken), calendlyEventType: it.calendar.calendlyEventType || '', configured: Boolean(it.calendar.link || it.calendar.icalUrl || it.calendar.calendlyToken) },
@@ -9787,6 +9787,7 @@ async function handleApi(req, res, url) {
         instagramAccounts: publicWorkspace(workspace).instagramAccounts,
         facebookPages: publicWorkspace(workspace).facebookPages,
         accountLimits: planAccountLimits(workspace),
+        youtube: (()=>{const y=youtubeCfg(workspace);const ch={channelId:y.channelId||'',channelTitle:y.channelTitle||'',channelHandle:y.channelHandle||'',channelThumb:y.channelThumb||''};return {planAllowed:youtubePlanAllowed(workspace),connected:Boolean(y.token&&y.channelId),...ch,channels:y.channelId?[ch]:[]}})(),
       });
     }
     if (req.method === 'POST' && !parts[2]) {
@@ -9936,7 +9937,7 @@ async function handleApi(req, res, url) {
       if(parts[3]!=='disconnect'&&!youtubePlanAllowed(workspace))return sendJson(res,403,{ok:false,error:youtubePlanError()});
       try{
         if(parts[3]==='disconnect'){c.token='';c.accessToken='';c.accessExpiresAt=0;c.channelId='';c.channelTitle='';c.connectedAt=null;c.enabled=false;audit(user,'youtube.disconnected','Canal do YouTube desconectado em "'+workspace.name+'".',workspace.id);saveDb();return sendJson(res,200,{ok:true,integrations:publicIntegrations(workspace)})}
-        if(parts[3]==='test'){youtubeQuota(workspace,1);const d=await youtubeApi(workspace,'/channels?part=snippet&mine=true');const ch=(d.items||[])[0];if(!ch)throw new Error('Nenhum canal encontrado nesta conta Google.');c.channelId=ch.id;c.channelTitle=(ch.snippet&&ch.snippet.title)||c.channelTitle;c.lastError='';saveDb();return sendJson(res,200,{ok:true,channelId:ch.id,channelTitle:c.channelTitle,integrations:publicIntegrations(workspace)})}
+        if(parts[3]==='test'){youtubeQuota(workspace,1);const d=await youtubeApi(workspace,'/channels?part=snippet&mine=true');const ch=(d.items||[])[0];if(!ch)throw new Error('Nenhum canal encontrado nesta conta Google.');c.channelId=ch.id;c.channelTitle=(ch.snippet&&ch.snippet.title)||c.channelTitle;c.channelHandle=(ch.snippet&&ch.snippet.customUrl)||c.channelHandle||'';c.channelThumb=(ch.snippet&&ch.snippet.thumbnails&&((ch.snippet.thumbnails.default||{}).url||(ch.snippet.thumbnails.medium||{}).url))||c.channelThumb||'';c.lastError='';saveDb();return sendJson(res,200,{ok:true,channelId:ch.id,channelTitle:c.channelTitle,integrations:publicIntegrations(workspace)})}
         const result=await youtubePollWorkspace(workspace,true);return sendJson(res,200,{ok:true,...result,integrations:publicIntegrations(workspace)});
       }catch(e){c.lastError=String(e.message||e).slice(0,300);saveDb();return sendJson(res,422,{ok:false,error:e.message})}
     }
@@ -14715,6 +14716,7 @@ async function refreshScheduleMetrics(force){
   render();
 }
 function sortSchedules(mode){state.scheduleSort=mode;render()}
+function ytChannelHtml(y,big){y=y||{};var name=y.channelTitle||'Canal do YouTube';var handle=y.channelHandle?(y.channelHandle.charAt(0)==='@'?y.channelHandle:'@'+y.channelHandle):'';return '<span style="display:inline-flex;gap:9px;align-items:center;vertical-align:middle">'+(y.channelThumb?'<img src="'+esc(y.channelThumb)+'" alt="" style="width:'+(big?38:26)+'px;height:'+(big?38:26)+'px;border-radius:50%;object-fit:cover">':'<span style="font-size:'+(big?24:18)+'px">▶️</span>')+'<span><strong>'+esc(name)+'</strong>'+(handle?' <span class="muted">'+esc(handle)+'</span>':'')+'</span></span>'}
 async function viewSchedules(el){
   var d=await api(scoped('/api/schedules'));state.schedules=d.schedules;state.igUsername=d.instagramUsername||'';state.igProfilePictureUrl=d.instagramProfilePictureUrl||'';state.igAccounts=d.instagramAccounts||[];state.fbPages=d.facebookPages||[];state.youtubeSchedule=d.youtube||{};
   if(state.editingSchedule!==null)return viewScheduleEditor(el);
@@ -14748,6 +14750,7 @@ async function viewSchedules(el){
         ?('Story de '+(scheduleMediaKind(sch)==='video'?'vídeo':'imagem')+' · some em 24h · sem legenda/link pela API')
          :ytType(sch.type)?((sch.title||'Short')+' · '+(sch.youtubeUrl||'YouTube'))
         :(sch.caption||'').slice(0,110))+'</div>'
+      +(ytType(sch.type)?'<div style="margin:7px 0"><span class="badge neutral">▶️ YouTube</span> '+ytChannelHtml(state.youtubeSchedule)+'</div>':'<div style="margin:7px 0"><span class="badge neutral">📸 Instagram @'+esc(state.igUsername||'')+'</span></div>')
       +postMetricsHtml(sch,isTop)
       +(sch.type==='carrossel'&&Array.isArray(sch.mediaUrls)&&sch.mediaUrls.length>1
         ?'<div class="muted" style="font-size:12.5px">'+sch.mediaUrls.length+' slides</div>':'')
@@ -14772,7 +14775,7 @@ async function viewSchedules(el){
       ? '<p class="muted">Instagram conectado: <strong>@'+esc(d.instagramUsername||'')+'</strong></p>'
       : '<div class="banner err">Seu Instagram ainda não está conectado. Conecte na tela Instagram para os posts saírem.</div>')
     +((d.youtube&&d.youtube.planAllowed===false)?'<div class="banner">YouTube Shorts é dos planos <strong>IA e Pro</strong>.</div>'
-      :(d.youtube&&d.youtube.connected?'<p class="muted">YouTube conectado: <strong>'+esc(d.youtube.channelTitle||'canal')+'</strong>. Para agendar Short, escolha o tipo YouTube Shorts no novo agendamento.</p>'
+      :(d.youtube&&d.youtube.connected?'<div class="card" style="padding:12px 16px;margin:0 0 14px">▶️ <strong>YouTube conectado:</strong> '+ytChannelHtml(d.youtube,true)+'<div class="muted" style="font-size:13px;margin-top:4px">Os Shorts e vídeos longos saem neste canal — não no Instagram acima.</div></div>'
       :'<div class="banner">Para agendar <strong>YouTube Shorts</strong>, conecte o canal em Integrações → YouTube. Se já conectou antes desta atualização, reconecte para autorizar o envio de vídeos.</div>'))
     +metricsSummaryHtml(d.schedules)
     +'<p style="display:flex;gap:9px;flex-wrap:wrap;align-items:center"><button class="btn" onclick="newSchedule()">+ Novo agendamento</button>'
@@ -14870,7 +14873,8 @@ function viewScheduleEditor(el){
       return '<option value="'+t+'"'+(sch.type===t?' selected':'')+'>'+SCHEDULE_LABELS[t]+'</option>'}).join('')
     +'</select>'
     +'<div id="schYoutubeBox"'+(ytType(sch.type)?'':' style="display:none"')+'>'
-    +'<div class="banner">Shorts: vídeo em pé 9:16, até 3 minutos. Sai no canal conectado em Integrações → YouTube (planos IA e Pro). A plataforma acrescenta #Shorts na descrição se faltar.</div>'
+    +'<label>Canal do YouTube</label><select id="schYtChannel">'+(((state.youtubeSchedule&&state.youtubeSchedule.channels)||[]).length?state.youtubeSchedule.channels.map(function(c){return '<option value="'+esc(c.channelId)+'">▶️ '+esc(c.channelTitle||'Canal')+(c.channelHandle?' ('+esc(c.channelHandle.charAt(0)==='@'?c.channelHandle:'@'+c.channelHandle)+')':'')+'</option>'}).join(''):'<option value="">Nenhum canal conectado — conecte em Integrações → YouTube</option>')+'</select>'
+    +'<div class="banner">Sai no canal do YouTube acima (planos IA e Pro), não no Instagram. Shorts: vídeo em pé 9:16, até 3 minutos; a plataforma acrescenta #Shorts se faltar.</div>'
     +'<label>Título do Short</label><input id="schTitle" maxlength="100" value="'+esc(sch.title||'')+'" placeholder="Título do vídeo" oninput="updateSchedulePreview()">'
     +'<label>Descrição</label><textarea id="schDescription" rows="4" maxlength="5000" placeholder="Descrição e hashtags" oninput="updateSchedulePreview()">'+esc(sch.description||sch.caption||'')+'</textarea>'
     +'<div class="row"><div><label>Privacidade</label><select id="schPrivacy"><option value="public"'+(sch.privacyStatus!=='unlisted'&&sch.privacyStatus!=='private'?' selected':'')+'>Público</option><option value="unlisted"'+(sch.privacyStatus==='unlisted'?' selected':'')+'>Não listado</option><option value="private"'+(sch.privacyStatus==='private'?' selected':'')+'>Privado</option></select></div>'
@@ -17785,7 +17789,7 @@ async function handleRequest(req, res) {
         c.accessToken=td.access_token;c.accessExpiresAt=Date.now()+(Number(td.expires_in)||3600)*1000;
         youtubeQuota(ws,1);const chd=await youtubeApi(ws,'/channels?part=snippet&mine=true');const ch=(chd.items||[])[0];
         if(!ch)throw new Error('sem-canal');
-        c.channelId=ch.id;c.channelTitle=(ch.snippet&&ch.snippet.title)||'';c.connectedAt=now();c.lastError='';
+        c.channelId=ch.id;c.channelTitle=(ch.snippet&&ch.snippet.title)||'';c.channelHandle=(ch.snippet&&ch.snippet.customUrl)||'';c.channelThumb=(ch.snippet&&ch.snippet.thumbnails&&((ch.snippet.thumbnails.default||{}).url||(ch.snippet.thumbnails.medium||{}).url))||'';c.connectedAt=now();c.lastError='';
         audit(db.users.find(u=>u.id===state.userId)||null,'youtube.connected','Canal do YouTube conectado em "'+ws.name+'": '+c.channelTitle+'.',ws.id);saveDb();
         res.writeHead(302,{Location:'/?youtube=conectado'});return res.end();
       }catch(e){c.lastError='Falha ao conectar YouTube: '+String(e.message||e).slice(0,200);saveDb();return fail('erro')}
