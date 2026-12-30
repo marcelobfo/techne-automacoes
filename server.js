@@ -10647,7 +10647,7 @@ const PAGE = `<!doctype html>
   .btn.ghost:hover{background:#f0f9fb}
   .btn.danger{background:#fff;color:#b91c1c;border:1px solid #f0c4c4}
   .btn.small{padding:7px 12px;font-size:13px;border-radius:8px}
-  .badge{display:inline-flex;align-items:center;gap:6px;border-radius:999px;padding:3px 10px;font-size:12px;font-weight:700}
+  .badge{display:inline-flex;align-items:center;align-self:flex-start;flex:0 0 auto;height:fit-content;white-space:nowrap;line-height:1.2;gap:6px;border-radius:999px;padding:3px 10px;font-size:12px;font-weight:700}
   .badge.on{background:#dcfce7;color:var(--ok)}
   .badge.off{background:#fee2e2;color:var(--danger)}
   .badge.neutral{background:#eef2f6;color:var(--muted)}
@@ -13177,7 +13177,7 @@ async function viewCampaigns(el){
         +'<p class="muted" style="margin:0">Gatilho: '+(c.trigger.type==='comment'?(c.trigger.postId?'comentário em post específico':'comentário em qualquer post'):'direct')
         +' com <strong style="color:#fff">'+esc(c.trigger.keyword)+'</strong> · '+c.steps.length+' passos'
         +(c.trigger.postId?'<br>Post: '+esc(c.trigger.postLabel||c.trigger.postId):'')+'</p><div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:7px">'+accountBadges(c.accountKeys)+'</div></div>'
-        +'<div style="flex:0 0 auto;display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">'
+        +'<div style="flex:0 0 auto;display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;align-items:flex-start;align-self:flex-start">'
         +(c.status==='draft'
           ?'<span class="badge warn">● Rascunho</span>'
           :'<span class="badge '+(c.active?'on':'off')+'">● '+(c.active?'Ativa':'Pausada')+'</span>'
