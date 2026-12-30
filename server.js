@@ -3265,10 +3265,10 @@ async function connectWhatsAppEmbedded(workspace, user, input) {
     subscriptionOk = Boolean(sub.ok && sub.data.success !== false);
     if (!subscriptionOk) subscriptionDetail = graphErrorDetail(sub.data, sub.status);
   } catch (err) { subscriptionDetail = err.message; }
-  let displayPhone = ''; let verifiedName = '';
+  let displayPhone = ''; let verifiedName = ''; let messagingLimit = '';
   try {
-    const info = await graphFetch(`/${encodeURIComponent(phoneNumberId)}?fields=display_phone_number,verified_name`, { token });
-    if (info.ok) { displayPhone = info.data.display_phone_number || ''; verifiedName = info.data.verified_name || ''; }
+    const info = await graphFetch(`/${encodeURIComponent(phoneNumberId)}?fields=display_phone_number,verified_name,whatsapp_business_manager_messaging_limit`, { token });
+    if (info.ok) { displayPhone = info.data.display_phone_number || ''; verifiedName = info.data.verified_name || ''; messagingLimit = info.data.whatsapp_business_manager_messaging_limit || ''; }
   } catch { /* dados do número são complementares */ }
   const it = getIntegrations(workspace);
   const existingNumbers = allWhatsAppNumbers(workspace, true);
@@ -3280,11 +3280,11 @@ async function connectWhatsAppEmbedded(workspace, user, input) {
   if (!it.whatsapp.phoneNumberId || it.whatsapp.phoneNumberId === phoneNumberId) {
     it.whatsapp = { ...it.whatsapp, phoneNumberId, wabaId, token,
       label: verifiedName || displayPhone || 'WhatsApp', displayPhone, verifiedName,
-      method: 'embedded_signup', connectedAt: now() };
+      method: 'embedded_signup', connectedAt: now(), messagingLimit };
   } else {
     const extra = (it.whatsappNumbers || []).find((n) => n.phoneNumberId === phoneNumberId);
     const record = { id: extra ? extra.id : uid('wa'), label: verifiedName || displayPhone || 'WhatsApp',
-      phoneNumberId, wabaId, token, displayPhone, verifiedName, method: 'embedded_signup', connectedAt: now() };
+      phoneNumberId, wabaId, token, displayPhone, verifiedName, method: 'embedded_signup', connectedAt: now(), messagingLimit };
     if (extra) Object.assign(extra, record); else it.whatsappNumbers.push(record);
   }
   audit(user, 'whatsapp.embedded_connected',
@@ -10209,7 +10209,7 @@ async function handleApi(req, res, url) {
       }
       try {
         const { ok, status, data } = await graphFetch(
-          `/${encodeURIComponent(wa.phoneNumberId)}?fields=display_phone_number,verified_name`,
+          `/${encodeURIComponent(wa.phoneNumberId)}?fields=display_phone_number,verified_name,whatsapp_business_manager_messaging_limit`,
           { token: wa.token });
         if (!ok) {
           return sendJson(res, 502, { ok: false,
