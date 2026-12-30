@@ -69,7 +69,7 @@ const MATERIAL_MAX_FILES = 20;
 const MATERIAL_MAX_TOTAL_BYTES = 200 * 1024 * 1024;
 const MEDIA_MAX_BYTES = (() => {
   const v = Number(process.env.MEDIA_MAX_BYTES || 0);
-  return Number.isFinite(v) && v >= 1024 * 1024 ? Math.floor(v) : 100 * 1024 * 1024;
+  return Number.isFinite(v) && v >= 1024 * 1024 ? Math.floor(v) : 500 * 1024 * 1024;
 })();
 // Opcional: base pública fixa (ex.: https://automacoes.technedigital.com.br).
 // Sem ela, a URL é montada do Host da requisição (https fora de localhost).
