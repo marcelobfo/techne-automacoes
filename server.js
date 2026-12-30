@@ -13118,17 +13118,22 @@ async function deleteYoutubeAutomation(id){
   var rules=(state.youtube.rules||[]).filter(function(r){return r.id!==id});
   try{await saveYoutubeRules(rules);toast('Automação do YouTube excluída.');render()}catch(e){toast(e.message)}
 }
-function youtubeMaterialHtml(y){
+function youtubeMaterialHtml(y,r){
+  var mats=y.materials||[];
+  var link=(r&&r.linkUrl)||'';
+  var sel=mats.find(function(m){return m.url===link||link.endsWith(m.path||'__none__')})||null;
+  var opts='<option value="">Escolher outro e-book/material…</option>'+mats.map(function(m){
+    return '<option value="'+esc(m.url)+'"'+(sel&&m.id===sel.id?' selected':'')+'>'+esc(m.name)+'</option>'}).join('');
   return '<div style="border:1px solid var(--border,#333);border-radius:12px;padding:12px;margin:10px 0">'
-  +'<strong>Hospedar o PDF aqui na Techne Automações</strong>'
-  +'<p class="muted" style="line-height:1.6;margin:6px 0">Envie o e-book em PDF (até '+Math.round((y.materialMaxBytes||26214400)/1024/1024)+' MB) e use o link público nesta automação.</p>'
+  +'<strong>E-book desta automação</strong>'
+  +(sel?'<div id="ytSelectedMaterial" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;justify-content:space-between;margin-top:8px"><span>📕 <strong>'+esc(sel.name)+'</strong><br><span class="muted">'+formatFileSize(sel.size||0)+' · '+(sel.downloads||0)+' abertura(s)</span></span><a class="btn ghost small" style="text-decoration:none" href="'+esc(sel.url)+'" target="_blank" rel="noopener">Abrir PDF</a></div>'
+       :'<p id="ytSelectedMaterial" class="muted" style="margin:8px 0 0">'+(link?'Link externo selecionado.':'Nenhum e-book selecionado ainda.')+'</p>')
+  +'<details style="margin-top:10px"><summary style="cursor:pointer;font-weight:700">Trocar e-book / enviar novo PDF</summary>'
+  +'<label>Material hospedado</label><select id="ytMaterialSelect" onchange="useYoutubeMaterial(this.value)">'+opts+'</select>'
+  +'<p class="muted" style="line-height:1.6;margin:10px 0 6px">Ou envie um PDF novo (até '+Math.round((y.materialMaxBytes||26214400)/1024/1024)+' MB); ele vira o e-book desta automação.</p>'
   +'<div style="display:flex;gap:9px;flex-wrap:wrap;align-items:center"><input id="ytMaterialFile" type="file" accept="application/pdf,.pdf" style="max-width:100%">'
-  +'<button class="btn ghost" type="button" onclick="uploadYoutubeMaterial()">Hospedar PDF e usar este link</button></div>'
-  +'<p id="ytMaterialStatus" class="muted" style="margin:8px 0 0"></p>'
-  +((y.materials&&y.materials.length)?'<div style="display:grid;gap:8px;margin-top:10px">'+y.materials.map(function(m){
-      return '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;justify-content:space-between;border-top:1px solid var(--border,#333);padding-top:8px"><span><strong>'+esc(m.name)+'</strong><br><span class="muted">'+formatFileSize(m.size||0)+' · '+(m.downloads||0)+' abertura(s)</span></span><span style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn ghost small" type="button" onclick="useYoutubeMaterial(\\''+esc(m.url)+'\\')">Usar este link</button><a class="btn ghost small" style="text-decoration:none" href="'+esc(m.url)+'" target="_blank" rel="noopener">Abrir PDF</a><button class="btn danger small" type="button" onclick="deleteYoutubeMaterial(\\''+esc(m.id)+'\\')">Excluir</button></span></div>';
-    }).join('')+'</div>':'<p class="muted" style="margin:8px 0 0">Nenhum PDF hospedado neste espaço ainda.</p>')
-  +'</div>';
+  +'<button class="btn ghost" type="button" onclick="uploadYoutubeMaterial()">Hospedar PDF e usar nesta automação</button></div>'
+  +'<p id="ytMaterialStatus" class="muted" style="margin:8px 0 0"></p></details></div>';
 }
 function viewYoutubeAutomationEditor(el){
   var y=state.youtube||{};var r=state.editingYoutube;
@@ -13137,7 +13142,7 @@ function viewYoutubeAutomationEditor(el){
     +'<div class="card"><div class="automation-create" style="margin-bottom:6px"><div><label>Canal</label><select disabled><option>▶️ YouTube</option></select></div>'
     +'<div><label>Qual canal do YouTube?</label><select disabled><option>▶️ '+esc(y.channelTitle||'canal conectado')+'</option></select></div><span></span></div>'
     +'<div id="ytRules">'+youtubeRuleHtml(r,0)+'</div>'
-    +youtubeMaterialHtml(y)
+    +youtubeMaterialHtml(y,r)
     +'<label>Limite de respostas por dia (máx. 100)</label><input id="ytDaily" type="number" min="1" max="100" value="'+esc(y.dailyLimit||50)+'">'
     +'<label style="display:flex;gap:8px;align-items:flex-start;cursor:pointer;margin:12px 0"><input type="checkbox" id="ytConsent" style="width:auto;margin:3px 0 0"'+(y.consentAt?' checked':'')+'> Autorizo a plataforma a responder automaticamente, em nome do meu canal, só comentários com a palavra-chave, com o link configurado.</label>'
     +'<label style="display:flex;gap:8px;align-items:center;cursor:pointer;margin:8px 0"><input type="checkbox" id="ytEnabled" style="width:auto;margin:0"'+(y.enabled?' checked':'')+'> Automações do YouTube ligadas neste canal</label>'
@@ -16190,7 +16195,7 @@ async function youtubeAction(action){
 function useYoutubeMaterial(url){
   var input=document.querySelector('.ytRuleLink');if(input)input.value=url;
   if(state.editingYoutube)state.editingYoutube.linkUrl=url;
-  toast('Link do PDF colocado no campo. Clique em Salvar automação para confirmar.');
+  var box=document.getElementById('ytSelectedMaterial');var sel=document.getElementById('ytMaterialSelect');if(box&&sel&&sel.selectedIndex>0)box.innerHTML='📕 <strong>'+esc(sel.options[sel.selectedIndex].text)+'</strong>';toast('E-book trocado nesta automação. Clique em Salvar automação para confirmar.');
 }
 async function uploadYoutubeMaterial(){
   var input=document.getElementById('ytMaterialFile');
