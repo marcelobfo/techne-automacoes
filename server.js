@@ -11221,8 +11221,8 @@ const PAGE = `<!doctype html>
   .badge.warn{background:#fef3c7;color:#92400e}
   body.dark .badge.warn{background:#3a2c10;color:#fbbf24}
   body.dark .badge.star{background:#3a2c10;color:#fbbf24}
-  tr.top-post td{background:#fffbeb}
-  body.dark tr.top-post td{background:#2a2110}
+  tr.top-post td{background:#2a2110;color:var(--text)}
+  body:not(.dark) tr.top-post td{background:#fffbeb}
   .metrics-summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:14px;margin:0 0 18px}
   .metrics-summary .card{padding:16px 18px}
   .metrics-summary .metric{font-size:26px;line-height:1.15}
