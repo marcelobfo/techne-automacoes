@@ -1416,7 +1416,7 @@ function usageSummary(workspaceId, month) {
   const rows = (db.usage || []).filter((u) => u.workspaceId === workspaceId && monthKey(u.at) === m);
   const sum = { month: m, aiCalls: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0,
     images: 0, captions: 0, whatsappSent: 0, whatsappReceived: 0, costUsd: 0,
-    aiCostUsd: 0, whatsappCostBrl: 0,
+    aiCostUsd: 0, textCostUsd: 0, imageCostUsd: 0, whatsappCostBrl: 0,
     whatsappByCategory: { marketing: {count:0,billable:0,free:0,costBrl:0},
       utility: {count:0,billable:0,free:0,costBrl:0},
       authentication: {count:0,billable:0,free:0,costBrl:0},
@@ -1484,11 +1484,11 @@ function usageSummary(workspaceId, month) {
       if (u.kind === 'ai_caption') sum.captions += 1;
       const inp = prices[(u.provider || 'gemini') + 'InputPer1M'] || 0;
       const out = prices[(u.provider || 'gemini') + 'OutputPer1M'] || 0;
-      sum.costUsd += (u.inputTokens / 1e6) * inp + (u.outputTokens / 1e6) * out;
+      const textCost=(u.inputTokens / 1e6) * inp + (u.outputTokens / 1e6) * out; sum.textCostUsd += textCost; sum.costUsd += textCost;
     } else if (u.kind === 'ai_image') { sum.images += u.count;
       if (u.source === 'platform') sum.platformImages += u.count;
       else if (u.source === 'own') sum.ownImages += u.count;
-      sum.costUsd += u.count * (prices.imageEach || 0); }
+      const imageCost=u.count * (prices.imageEach || 0); sum.imageCostUsd += imageCost; sum.costUsd += imageCost; }
     else if (u.kind === 'whatsapp_sent') { /* contado por categoria acima, em R$ */ }
     else if (u.kind === 'whatsapp_received') { sum.whatsappReceived += u.count; }
   }
@@ -1498,6 +1498,10 @@ function usageSummary(workspaceId, month) {
   // (vale por número); padrão 2.000 p/ Techne Digital (print Meta 24/12/2026),
   // 250 p/ demais até o admin ajustar pelo Gerenciador do WhatsApp.
   const wsForTier = (db.workspaces || []).find((w) => w.id === workspaceId);
+  // Cota de respostas grátis é por número conectado: número sem uso no mês
+  // também entra, para o restante não parecer menor do que é.
+  try { for (const n of allWhatsAppNumbers(wsForTier, true)) { const key=n.phoneNumberId||'principal';
+    if (!sum.whatsappServiceFree.numbers[key]) { sum.whatsappServiceFree.numbers[key]={used:0,quota:freeQuota,remaining:freeQuota}; sum.whatsappServiceFree.remaining+=freeQuota; } } } catch {}
   const tierLimit = Math.max(0, Number(wsForTier && wsForTier.usageLimits && wsForTier.usageLimits.whatsappTierLimit) || 0)
     || (wsForTier && /techne digital/i.test(wsForTier.name || '') ? 2000 : 250);
   const since24h = Date.now() - 24 * 3600 * 1000;
@@ -1520,7 +1524,7 @@ function usageSummary(workspaceId, month) {
   }
   sum.whatsappTier.pct = tierLimit ? Math.round(sum.whatsappTier.used24h / tierLimit * 100) : 0;
   sum.whatsappTier.alert80 = sum.whatsappTier.pct >= 80;
-  sum.aiCostUsd = Math.round(sum.costUsd * 10000) / 10000;
+  sum.textCostUsd = Math.round(sum.textCostUsd * 10000) / 10000; sum.imageCostUsd = Math.round(sum.imageCostUsd * 10000) / 10000; sum.aiCostUsd = Math.round(sum.costUsd * 10000) / 10000;
   sum.costUsd = sum.aiCostUsd;
   sum.costBrl = Math.round((sum.costUsd * (prices.usdBrl || 5.4) + sum.whatsappCostBrl) * 100) / 100;
   return sum;
@@ -12464,8 +12468,7 @@ var HELP_TEXTS={
 'google-places':{t:'Google Places (prospecção)',h:'<p>Chave usada para buscar empresas por segmento e região na tela de Prospecção.</p><ol><li>No Google Cloud Console, crie ou escolha um projeto e ative a <strong>Places API</strong>.</li><li>Em APIs e serviços → Credenciais, crie uma <strong>chave de API</strong> e restrinja à Places API.</li><li>Cole a chave aqui e salve. Ela fica guardada criptografada e nunca aparece na tela.</li></ol><p>O Google cobra por busca/detalhe conforme a tabela dele, com cota gratuita mensal. Cada empresa buscada consome um detalhe.</p>'},
 'youtube-comentarios':{t:'YouTube — comentário com palavra-chave',h:'<p>Funciona pela <strong>YouTube Data API v3 oficial</strong>. O dono do canal autoriza uma vez com OAuth (permissões <code>youtube.force-ssl</code> e <code>youtube.upload</code> (esta última para agendar Shorts; quem já conectou precisa reconectar)) e a plataforma verifica comentários novos a cada 5 minutos — o YouTube não avisa comentário novo por webhook.</p><p>Quando alguém comenta a palavra-chave, a resposta sai <strong>no próprio comentário</strong>, com o link do material. Não existe direct/DM do YouTube pela API.</p><ol><li>No Google Cloud, ative a <strong>YouTube Data API v3</strong>.</li><li>Crie um cliente OAuth de aplicativo da Web e cadastre o redirecionamento mostrado no card.</li><li>Cole Client ID/Secret, salve e clique em <strong>Conectar canal</strong> com a conta dona do canal.</li><li>Crie uma automação geral (vídeo vazio) e/ou automações específicas por vídeo, cada uma com palavra-chave e link.</li><li>Para agendar Short: Agendamentos → Novo agendamento → YouTube Shorts.</li><li><strong>Hospede o PDF aqui mesmo</strong> no card (planos IA e Pro): envie o e-book/material e o link público entra sozinho no campo do link. Ou cole um link externo, se preferir.</li><li>Marque o consentimento e ligue.</li></ol><p><strong>Cota padrão:</strong> 10.000 unidades/dia por projeto; ler comentários custa 1 e cada resposta 50 — na prática, perto de 190 respostas/dia se nada mais usar a cota. Aqui o limite é menor por segurança.</p><p><strong>Anti-spam:</strong> só responde quem pediu pela palavra-chave, uma vez por pessoa em cada vídeo, com limite diário. Link repetido em volume pode ser tratado como spam pelo YouTube; use em vídeo específico e acompanhe as respostas.</p><p>Se o app OAuth estiver em modo de teste no Google, o acesso pode expirar em 7 dias e os usuários precisam estar como testadores; para clientes, publique/verifique o app e peça aumento de cota se precisar.</p>'},
 'contatos':{t:'Contatos',h:'<p>Sua base para disparos e campanhas: importe, busque e organize por tags.</p><p>Importação: CSV com colunas <code>nome;whatsapp;email;tags</code> ou cole a lista direto. Contatos repetidos são atualizados, não duplicados.</p>'},
-'uso-custos':{t:'Uso e custos',h:'<p>Consumo do mês medido pela plataforma: tokens reais que o Gemini, OpenAI ou Claude reportam a cada resposta, imagens geradas e mensagens de WhatsApp.</p><p>O custo é uma estimativa pelos preços configurados nesta tela. A fatura oficial é a do provedor de IA e da Meta.</p><p>Você pode definir limites mensais por cliente para segurar o consumo.</p>'},
-'precos-uso':{t:'Preços para estimativa',h:'<p>Preços usados só para estimar o custo na tela. Ajuste quando o provedor mudar a tabela.</p><p>Valores em dólar: tokens de entrada e saída por milhão, custo por imagem e por mensagem de WhatsApp enviada, mais a cotação do dólar para converter.</p>'},
+'uso-custos':{t:'Uso e custos',h:'<p><strong>Token, em linguagem simples:</strong> é a unidade que a IA usa para ler e escrever. Pense em pedacinhos de palavras: entrada é o que a IA lê (mensagem do cliente, instruções e base da empresa) e saída é o que ela escreve na resposta. Conversa maior consome mais tokens; não é preço fixo por mensagem.</p><p>O período é o <strong>mês do calendário</strong> (do dia 1 ao último dia) e a contagem zera sozinha no dia 1 do mês seguinte. Custo é estimativa pelos preços da tela; a fatura oficial é a do provedor de IA e da Meta.</p><p><strong>Limite manual 0 = sem limite extra da Techne</strong> (não é zero de uso). Limites do plano valem só para a IA integrada; chave própria nunca é bloqueada.</p>'},'precos-uso':{t:'Preços para estimativa',h:'<p>Preços usados só para estimar o custo na tela. Ajuste quando o provedor mudar a tabela.</p><p>Valores em dólar: tokens de entrada e saída por milhão, custo por imagem e por mensagem de WhatsApp enviada, mais a cotação do dólar para converter.</p>'},
 'clientes':{t:'Clientes da Techne',h:'<p>Cada cliente tem o próprio espaço, login e Instagram conectado. Você enxerga e gerencia todos; eles só veem os dados deles.</p><p>Ao cadastrar, o cliente recebe uma senha temporária e troca no primeiro acesso.</p>'},
 'assinatura-cliente':{t:'Minha assinatura',h:'<p>Seu plano mensal, próximo vencimento e faturas.</p><p>Você pode trocar de plano ou cancelar quando quiser, sem fidelidade. No cancelamento, o acesso continua até o fim do período já pago.</p>'},
 'favicon':{t:'Favicon do site',h:'<p>Ícone que aparece na aba do navegador, nos favoritos e ao compartilhar o link.</p><p>Envie uma imagem quadrada (PNG, JPG, WEBP, SVG ou ICO, até 2 MB), de preferência 512×512. Para voltar ao ícone padrão da Techne, use o botão de restaurar.</p>'},
@@ -16082,57 +16085,64 @@ async function viewUsage(el){
   var tot={totalTokens:0,images:0,whatsappSent:0,whatsappReceived:0,costUsd:0,costBrl:0,aiCalls:0,whatsappCostBrl:0,
     waCat:{marketing:{count:0,billable:0,free:0,costBrl:0},utility:{count:0,billable:0,free:0,costBrl:0},
       authentication:{count:0,billable:0,free:0,costBrl:0},service:{count:0,billable:0,free:0,costBrl:0}},
-    waFreeUsed:0,waFreeRemaining:0};
+    waFreeUsed:0,waFreeRemaining:0,waFreeNumbers:0,inputTokens:0,outputTokens:0,textCostUsd:0,imageCostUsd:0};
   d.workspaces.forEach(function(w){var s=w.summary;tot.totalTokens+=s.totalTokens;tot.images+=s.images;
     tot.whatsappSent+=s.whatsappSent;tot.whatsappReceived+=s.whatsappReceived;tot.costUsd+=s.costUsd;
-    tot.costBrl+=s.costBrl;tot.aiCalls+=s.aiCalls;tot.whatsappCostBrl+=s.whatsappCostBrl||0;
+    tot.costBrl+=s.costBrl;tot.aiCalls+=s.aiCalls;tot.whatsappCostBrl+=s.whatsappCostBrl||0;tot.inputTokens+=s.inputTokens||0;tot.outputTokens+=s.outputTokens||0;tot.textCostUsd+=s.textCostUsd||0;tot.imageCostUsd+=s.imageCostUsd||0;
     if(s.whatsappByCategory)Object.keys(tot.waCat).forEach(function(c){var b=s.whatsappByCategory[c]||{};
       tot.waCat[c].count+=b.count||0;tot.waCat[c].billable+=b.billable||0;tot.waCat[c].free+=b.free||0;tot.waCat[c].costBrl+=b.costBrl||0});
-    if(s.whatsappServiceFree){tot.waFreeUsed+=s.whatsappServiceFree.used||0;tot.waFreeRemaining+=s.whatsappServiceFree.remaining||0}});
-  var html='<h1 style="margin-bottom:8px">Uso e custos '+infoBtn('uso-custos')+'</h1><p class="muted" style="line-height:1.65;margin:0 0 6px;max-width:860px">Consumo do mês '+esc(d.month)+' medido pela plataforma: tokens reais que o Gemini/OpenAI/Claude reportam a cada resposta, imagens geradas e mensagens de WhatsApp. Custo é estimativa pelos preços configurados abaixo (a fatura oficial é a do provedor/Meta).</p>'
+    if(s.whatsappServiceFree){tot.waFreeUsed+=s.whatsappServiceFree.used||0;tot.waFreeRemaining+=s.whatsappServiceFree.remaining||0;tot.waFreeNumbers+=Object.keys(s.whatsappServiceFree.numbers||{}).length}});
+  var periodLabel=(function(){var parts=String(d.month||'').split('-');if(parts.length<2)return esc(d.month||'');
+    var y=Number(parts[0]),m=Number(parts[1]);var last=new Date(y,m,0).getDate();
+    var names=['janeiro','fevereiro','março','abril','maio','junho','julho','agosto','setembro','outubro','novembro','dezembro'];
+    return '1 a '+last+' de '+(names[m-1]||m)+' de '+y;})();
+  var usdBrl=(d.prices&&d.prices.usdBrl)||5.4;
+  var html='<h1 style="margin-bottom:8px">Uso e custos '+infoBtn('uso-custos')+'</h1><p class="muted" style="line-height:1.65;margin:0 0 6px;max-width:860px">Período: <strong>'+periodLabel+'</strong> (mês do calendário). A contagem <strong>zera sozinha no dia 1 do mês seguinte</strong>. Custo é estimativa pelos preços configurados abaixo; a fatura oficial é a do provedor de IA e da Meta.</p>'
+    +'<div class="card" style="margin:14px 0 0;padding:16px 18px"><strong>O que é token?</strong> <span class="muted">É a unidade que a IA usa para ler e escrever — pense em pedacinhos de palavras. <strong>Entrada</strong> = o que a IA lê (mensagem do cliente, instruções e base da empresa). <strong>Saída</strong> = o que ela escreve. Conversa maior consome mais; não é preço fixo por mensagem.</span></div>'
     +'<div class="grid" style="margin:18px 0 22px">'
-    +metric(fmtNum(tot.totalTokens),'Tokens de IA no mês',fmtNum(tot.aiCalls)+' respostas do agente/legendas')
-    +metric(fmtNum(tot.images),'Imagens geradas com IA','')
-    +metric(fmtNum(tot.whatsappSent),'WhatsApp enviadas',fmtNum(tot.whatsappReceived)+' recebidas')
-    +metric(fmtBrl(tot.costBrl),'Custo estimado no mês','IA '+fmtUsd(tot.costUsd)+' + WhatsApp '+fmtBrl(tot.whatsappCostBrl))
+    +metric(fmtNum(tot.totalTokens),'Tokens de texto da IA',fmtNum(tot.inputTokens)+' entrada (leu) + '+fmtNum(tot.outputTokens)+' saída (escreveu) · '+fmtNum(tot.aiCalls)+' respostas/legendas · custo '+fmtBrl(tot.textCostUsd*usdBrl))
+    +metric(fmtNum(tot.images),'Imagens geradas com IA','custo '+fmtBrl(tot.imageCostUsd*usdBrl)+(tot.imageCostUsd>tot.textCostUsd&&tot.images?' · é a maior parte do custo de IA':''))
+    +metric(fmtNum(tot.whatsappSent),'WhatsApp enviadas',fmtNum(tot.whatsappReceived)+' recebidas (receber é grátis) · custo '+fmtBrl(tot.whatsappCostBrl))
+    +metric(fmtBrl(tot.costBrl),'Custo estimado total','texto '+fmtBrl(tot.textCostUsd*usdBrl)+' + imagens '+fmtBrl(tot.imageCostUsd*usdBrl)+' + WhatsApp '+fmtBrl(tot.whatsappCostBrl))
     +'</div>'
-    +'<div class="card" style="margin:0 0 22px;padding:22px"><h2 style="margin:0 0 6px">WhatsApp por categoria (Meta)</h2>'
-    +'<p class="muted" style="line-height:1.65;margin:0 0 14px">Custo real estimado por mensagem entregue: marketing R$ 0,3217 · utility/autenticação R$ 0,035 · service 1.000 grátis por número/mês, depois R$ 0,035. Recebidas são grátis. Quando a Meta informa no webhook se a mensagem foi cobrável e a categoria, esse dado manda; sem ele, vale a tabela editável abaixo.</p>'
+    +'<div class="card" style="margin:0 0 22px;padding:22px"><h2 style="margin:0 0 6px">WhatsApp por tipo de mensagem (Meta)</h2>'
+    +'<p class="muted" style="line-height:1.65;margin:0 0 14px">Preço estimado por mensagem entregue: <strong>marketing</strong> (promoção) R$ 0,3217 · <strong>utilidade</strong> (lembrete/confirmação) e <strong>autenticação</strong> (código) R$ 0,035 · <strong>resposta ao cliente</strong> (dentro de 24h após ele chamar) tem cota grátis por número/mês, depois R$ 0,035. Receber é grátis. Quando a Meta avisa a plataforma (pelo aviso automático chamado <em>webhook</em>) se a mensagem foi cobrada e de que tipo ela é, esse aviso manda; sem ele, vale a tabela editável abaixo.</p>'
     +'<div class="table-wrap"><table><thead><tr><th>Categoria</th><th>Enviadas</th><th>Cobráveis</th><th>Grátis</th><th>Custo est.</th></tr></thead><tbody>'
-    +[['marketing','Marketing'],['utility','Utility (lembrete/confirmação)'],['authentication','Autenticação (código)'],['service','Service (resposta em 24h)']].map(function(r){
+    +[['marketing','Marketing (promoção)'],['utility','Utilidade (lembrete/confirmação)'],['authentication','Autenticação (código)'],['service','Resposta ao cliente (até 24h)']].map(function(r){
       var b=tot.waCat[r[0]];return '<tr><td><strong>'+r[1]+'</strong></td><td>'+fmtNum(b.count)+'</td><td>'+fmtNum(b.billable)+'</td><td>'+fmtNum(b.free)+'</td><td>'+fmtBrl(b.costBrl)+'</td></tr>'}).join('')
     +'</tbody></table></div>'
-    +'<h3 style="margin:18px 0 6px">Limite de mensagens do WhatsApp (tier da Meta)</h3>'
-    +'<p class="muted" style="line-height:1.65;margin:0 0 10px">Conversas <strong>iniciadas pela empresa</strong> em 24h contínuas (templates/disparos), estimado por destinatários únicos nas últimas 24h. Escala da Meta: 250 → 2.000 → 10.000 → 100.000 → ilimitado. Techne hoje: <strong>2.000/24h</strong>; próximo nível (10.000) exige conversas de alta qualidade com 1.000 clientes únicos em 7 dias, atualização em até 24h. Ajuste o limite de cada cliente na tabela abaixo conforme o Gerenciador do WhatsApp dele. Alerta a partir de 80%.</p>'
+    +'<h3 style="margin:18px 0 6px">Limite da Meta para iniciar conversa no WhatsApp (nível do número)</h3>'
+    +'<p class="muted" style="line-height:1.65;margin:0 0 10px">Este é o limite <strong>da Meta</strong>, não da Techne: quantas pessoas diferentes a empresa pode <strong>chamar primeiro</strong> (modelo aprovado/disparo) em 24 horas seguidas. Responder quem chamou não entra aqui. Níveis da Meta: 250 → 2.000 → 10.000 → 100.000 → sem limite. O número abaixo é o nível atual de cada cliente (confira/ajuste na tabela, conforme o Gerenciador do WhatsApp dele). Alerta a partir de 80%.<br><strong>Não confunda</strong> com a trava mensal da Techne na tabela abaixo: aquela é um freio opcional nosso, por mês; esta aqui é a regra da Meta, por 24h.</p>'
     +d.workspaces.map(function(w){var t=w.summary.whatsappTier||{limit:0,used24h:0,pct:0};
-      return '<p style="margin:4px 0">'+(t.pct>=80?'⚠️ ':'')+'<strong>'+esc(w.name)+'</strong>: '+fmtNum(t.used24h)+' / '+fmtNum(t.limit)+' conversas iniciadas (24h) — '+t.pct+'%'
-      +(t.pct>=80?' <strong style="color:#b45309">perto do limite do tier: segure disparos novos até liberar janela ou o tier subir.</strong>':'')+'</p>'}).join('')
-    +'<p class="muted">Cota service grátis do mês: <strong>'+fmtNum(tot.waFreeUsed)+'</strong> usadas · <strong>'+fmtNum(tot.waFreeRemaining)+'</strong> restantes (1.000 por número). Estourou, service passa a custar R$ 0,035 por entregue, sem parar o atendimento.</p></div>';
+      return '<p style="margin:4px 0">'+(t.pct>=80?'⚠️ ':'')+'<strong>'+esc(w.name)+'</strong>: '+fmtNum(t.used24h)+' / '+fmtNum(t.limit)+' pessoas chamadas primeiro nas últimas 24h — '+t.pct+'%'
+      +(t.pct>=80?' <strong style="color:#b45309">perto do limite da Meta: segure disparos novos até liberar janela ou o nível subir.</strong>':'')+'</p>'}).join('')
+    +'<p class="muted">Respostas grátis do mês: <strong>'+fmtNum(tot.waFreeUsed)+'</strong> usadas · <strong>'+fmtNum(tot.waFreeRemaining)+'</strong> restantes — são <strong>1.000 por número conectado</strong>'+(tot.waFreeNumbers?' ('+fmtNum(tot.waFreeNumbers)+' número(s) nesta soma = '+fmtNum(tot.waFreeNumbers*1000)+' no total)':'')+', não 1.000 no total da conta. Passou da cota, a resposta passa a custar R$ 0,035 por entregue, sem parar o atendimento.</p></div>';
   html+='<div class="card" style="margin-top:6px;padding:22px"><h2 style="margin:0 0 16px">Por cliente</h2><div class="table-wrap"><table><thead><tr>'
     +'<th>Cliente</th><th>Plano / IA integrada</th><th>Tokens (entrada/saída)</th><th>Imagens</th><th>WhatsApp env./rec.</th><th>Custo est.</th>'
-    +(isAdmin()?'<th>Limite tokens/mês</th><th>Limite imagens/mês</th><th>Limite WhatsApp/mês</th><th>Limite tier WhatsApp/24h</th>':'')
+    +(isAdmin()?'<th>Trava Techne: tokens/mês</th><th>Trava Techne: imagens/mês</th><th>Trava Techne: WhatsApp/mês</th><th>Nível Meta WhatsApp/24h</th>':'')
     +'</tr></thead><tbody>';
   d.workspaces.forEach(function(w){var s=w.summary,l=w.limits||{},u=w.aiUsage||{};
     var planCell=u.unlimited?'Sem limite de plano'
       :(!u.aiIncluded?esc(u.planName||w.planName||'—')+' · IA com chave própria'
-      :esc(u.planName||'—')+'<br>'+fmtNum(u.usedTokens)+' / '+fmtNum(u.monthlyTokens)+' tokens ('+(u.tokensPct||0)+'%)'
+      :esc(u.planName||'—')+'<br>'+fmtNum(u.usedTokens)+' / '+(u.monthlyTokens?fmtNum(u.monthlyTokens):'sem limite')+' tokens'+(u.monthlyTokens?' ('+(u.tokensPct||0)+'%)':'')
         +'<br><span class="muted">restam '+fmtNum(u.remainingTokens)+' · entrada '+fmtNum(u.platformInputTokens)+' + saída '+fmtNum(u.platformOutputTokens)+'</span>'
-        +'<br>'+fmtNum(u.usedImages)+' / '+fmtNum(u.monthlyImages)+' imagens ('+(u.imagesPct||0)+'%) · restam '+fmtNum(u.remainingImages));
+        +'<br>'+fmtNum(u.usedImages)+' / '+(u.monthlyImages?fmtNum(u.monthlyImages):'sem limite')+' imagens'+(u.monthlyImages?' ('+(u.imagesPct||0)+'%) · restam '+fmtNum(u.remainingImages):''));
     html+='<tr><td><strong>'+esc(w.name)+'</strong></td><td>'+planCell+'</td>'
       +'<td>'+fmtNum(s.totalTokens)+' <span class="muted">('+fmtNum(s.inputTokens)+' / '+fmtNum(s.outputTokens)+')</span></td>'
       +'<td>'+fmtNum(s.images)+'</td><td>'+fmtNum(s.whatsappSent)+' / '+fmtNum(s.whatsappReceived)
-      +(s.whatsappByCategory?'<br><span class="muted">mkt '+fmtNum(s.whatsappByCategory.marketing.count)+' · util '+fmtNum(s.whatsappByCategory.utility.count)+' · auth '+fmtNum(s.whatsappByCategory.authentication.count)+' · service '+fmtNum(s.whatsappByCategory.service.count)+'<br>WhatsApp '+fmtBrl(s.whatsappCostBrl||0)+' · grátis service '+(s.whatsappServiceFree?fmtNum(s.whatsappServiceFree.used)+' usadas, '+fmtNum(s.whatsappServiceFree.remaining)+' restam':'—')+'</span>':'')+'</td>'
-      +'<td>'+fmtBrl(s.costBrl)+'<br><span class="muted">'+fmtUsd(s.costUsd)+'</span></td>';
+      +(s.whatsappByCategory?'<br><span class="muted">promoção '+fmtNum(s.whatsappByCategory.marketing.count)+' · utilidade '+fmtNum(s.whatsappByCategory.utility.count)+' · código '+fmtNum(s.whatsappByCategory.authentication.count)+' · resposta '+fmtNum(s.whatsappByCategory.service.count)+'<br>WhatsApp '+fmtBrl(s.whatsappCostBrl||0)+' · respostas grátis '+(s.whatsappServiceFree?fmtNum(s.whatsappServiceFree.used)+' usadas, '+fmtNum(s.whatsappServiceFree.remaining)+' restam (1.000 por número)':'—')+'</span>':'')+'</td>'
+      +'<td>'+fmtBrl(s.costBrl)+'<br><span class="muted">texto '+fmtBrl((s.textCostUsd||0)*usdBrl)+' · imagens '+fmtBrl((s.imageCostUsd||0)*usdBrl)+' · WhatsApp '+fmtBrl(s.whatsappCostBrl||0)+'</span></td>';
     if(isAdmin()){
-      html+='<td><input data-limit="'+esc(w.id)+':monthlyTokens" type="number" min="0" value="'+(l.monthlyTokens||0)+'" style="width:110px"></td>'
-        +'<td><input data-limit="'+esc(w.id)+':monthlyImages" type="number" min="0" value="'+(l.monthlyImages||0)+'" style="width:90px"></td>'
-        +'<td><input data-limit="'+esc(w.id)+':monthlyWhatsapp" type="number" min="0" value="'+(l.monthlyWhatsapp||0)+'" style="width:100px"></td>'
-        +'<td><input data-limit="'+esc(w.id)+':whatsappTierLimit" type="number" min="0" value="'+(l.whatsappTierLimit||(s.whatsappTier?s.whatsappTier.limit:0))+'" style="width:100px"></td>';
+      var limCell=function(field,val){return '<td><input data-limit="'+esc(w.id)+':'+field+'" type="number" min="0" value="'+(val||0)+'" style="width:100px">'
+        +'<div class="muted" style="font-size:12px;margin-top:3px">'+(val?fmtNum(val)+' no mês':'<strong>Sem limite</strong> (0)')+'</div></td>'};
+      html+=limCell('monthlyTokens',l.monthlyTokens)+limCell('monthlyImages',l.monthlyImages)+limCell('monthlyWhatsapp',l.monthlyWhatsapp)
+        +'<td><input data-limit="'+esc(w.id)+':whatsappTierLimit" type="number" min="0" value="'+(l.whatsappTierLimit||(s.whatsappTier?s.whatsappTier.limit:0))+'" style="width:100px">'
+        +'<div class="muted" style="font-size:12px;margin-top:3px">'+fmtNum(s.whatsappTier?s.whatsappTier.limit:0)+' pessoas/24h (Meta)</div></td>';
     }
     html+='</tr>'});
   html+='</tbody></table></div>'
-    +'<p class="muted">Limites de tokens/imagens valem só para a IA integrada do plano. Quem usa a própria chave de IA não é bloqueado. Contatos ilimitados, sem custo por contato.</p>'
-    +(isAdmin()?'<p class="muted">Limite manual 0 = sem limite extra. Ao atingir, a IA integrada/WhatsApp daquele cliente param até o mês seguinte.</p>':'')
+    +'<p class="muted">Travas de tokens/imagens valem só para a IA integrada do plano. Quem usa a própria chave de IA não é bloqueado. Contatos sem limite, sem custo por contato.</p>'
+    +(isAdmin()?'<p class="muted"><strong>Trava manual 0 = sem limite extra da Techne</strong> (não significa zero de uso). Se você preencher um número e o cliente atingir, a IA integrada/WhatsApp dele param até o dia 1 do mês seguinte, quando zera. O nível Meta/24h é outra coisa: é a regra da Meta para iniciar conversa, não uma trava nossa.</p>':'')
     +'</div>';
   if(isAdmin()){
     var p=d.prices;
@@ -16141,10 +16151,10 @@ async function viewUsage(el){
       +'<div><label>Gemini saída / 1M tokens</label><input id="priceGeminiOut" type="number" step="0.01" value="'+p.geminiOutputPer1M+'"></div>'
       +'<div><label>Imagem gerada (cada)</label><input id="priceImage" type="number" step="0.001" value="'+p.imageEach+'"></div>'
       +'<div><label>WhatsApp marketing (R$/entregue)</label><input id="priceWaMarketing" type="number" step="0.0001" value="'+(p.waMarketingBrl!=null?p.waMarketingBrl:0.3217)+'"></div>'
-      +'<div><label>WhatsApp utility (R$/entregue)</label><input id="priceWaUtility" type="number" step="0.0001" value="'+(p.waUtilityBrl!=null?p.waUtilityBrl:0.035)+'"></div>'
+      +'<div><label>WhatsApp utilidade (R$/entregue)</label><input id="priceWaUtility" type="number" step="0.0001" value="'+(p.waUtilityBrl!=null?p.waUtilityBrl:0.035)+'"></div>'
       +'<div><label>WhatsApp autenticação (R$/entregue)</label><input id="priceWaAuth" type="number" step="0.0001" value="'+(p.waAuthBrl!=null?p.waAuthBrl:0.035)+'"></div>'
-      +'<div><label>WhatsApp service (R$/entregue)</label><input id="priceWaService" type="number" step="0.0001" value="'+(p.waServiceBrl!=null?p.waServiceBrl:0.035)+'"></div>'
-      +'<div><label>Service grátis por número/mês</label><input id="priceWaFree" type="number" step="1" value="'+(p.waServiceFreePerNumber!=null?p.waServiceFreePerNumber:1000)+'"></div>'
+      +'<div><label>WhatsApp resposta ao cliente (R$/entregue)</label><input id="priceWaService" type="number" step="0.0001" value="'+(p.waServiceBrl!=null?p.waServiceBrl:0.035)+'"></div>'
+      +'<div><label>Respostas grátis por número/mês</label><input id="priceWaFree" type="number" step="1" value="'+(p.waServiceFreePerNumber!=null?p.waServiceFreePerNumber:1000)+'"></div>'
       +'<div><label>Dólar (R$)</label><input id="priceUsdBrl" type="number" step="0.01" value="'+p.usdBrl+'"></div>'
       +'</div><button class="btn" onclick="saveUsage()">Salvar preços e limites</button></div>';
   }
