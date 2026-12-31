@@ -12017,7 +12017,8 @@ const PAGE = `<!doctype html>
     .shell code{white-space:normal;overflow-wrap:anywhere;word-break:break-all}
     .shell input,.shell select,.shell textarea,.shell button{max-width:100%}
     .shell .btn{white-space:normal}
-    .shell .row,.shell .row3{grid-template-columns:minmax(0,1fr)!important}
+    .shell .row,.shell .row3{grid-template-columns:minmax(0,1fr)!important;flex-direction:column!important;flex-wrap:nowrap!important}
+    .shell .row>*,.shell .row3>*{flex:0 0 auto!important;width:100%!important;max-width:100%!important;min-width:0!important}
   }
 </style>
 </head>
