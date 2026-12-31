@@ -996,6 +996,7 @@ function publicUser(user) {
     mustSetup2fa: mustSetup2fa(user),
     createdAt: user.createdAt, lastLoginAt: user.lastLoginAt,
     consent: user.consent || null,
+    phone: user.phone || '', avatarDataUrl: user.avatarDataUrl || '',
   };
 }
 
@@ -7450,7 +7451,7 @@ async function handleApi(req, res, url) {
   ensureStateShape();
   if (user.role !== 'admin') {
     const role = clientRoleOf(user);
-    const ownAccount = ['me', 'security', 'change-password'].includes(resource);
+    const ownAccount = ['me', 'security', 'change-password', 'profile'].includes(resource);
     if (role === 'viewer' && !ownAccount && req.method !== 'GET') {
       return sendJson(res, 403, { ok: false,
         error: 'Seu acesso é somente leitura. Fale com o dono da conta para fazer alterações.' });
@@ -7475,7 +7476,7 @@ async function handleApi(req, res, url) {
       return sendJson(res, 403, { ok: false, error: 'Financeiro fica com o dono da conta.' });
     }
   }
-  if (mustSetup2fa(user) && !['me', 'security', 'change-password'].includes(resource)) {
+  if (mustSetup2fa(user) && !['me', 'security', 'change-password', 'profile'].includes(resource)) {
     return sendJson(res, 403, { ok: false, mustSetup2fa: true,
       error: 'Ative a verificação em duas etapas em Minha conta para continuar (exigência de segurança do admin).' });
   }
@@ -8875,6 +8876,29 @@ async function handleApi(req, res, url) {
       billingBlock: user.role === 'admin' ? null : workspaceBlockInfo(workspace),
       mustSetup2fa: mustSetup2fa(user),
     });
+  }
+
+
+  if (resource === 'profile' && req.method === 'PUT') {
+    const body = await readBody(req);
+    const name = String(body.name || '').trim().slice(0, 80);
+    if (name.length < 2) return sendJson(res, 400, { ok: false, error: 'Informe seu nome (pelo menos 2 caracteres).' });
+    const phone = String(body.phone || '').trim().slice(0, 24);
+    if (phone && !/^[+()\-.\s\d]{8,24}$/.test(phone)) {
+      return sendJson(res, 400, { ok: false, error: 'Telefone inválido. Use DDD + número.' });
+    }
+    if (body.removeAvatar) user.avatarDataUrl = '';
+    else if (body.avatarDataUrl) {
+      const dataUrl = String(body.avatarDataUrl);
+      if (!/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(dataUrl) || dataUrl.length > 900000) {
+        return sendJson(res, 400, { ok: false, error: 'Foto inválida ou muito grande. Envie PNG, JPG ou WEBP de até 2 MB.' });
+      }
+      user.avatarDataUrl = dataUrl;
+    }
+    user.name = name; user.phone = phone;
+    audit(user, 'auth.profile_updated', `${user.email} atualizou o próprio perfil.`);
+    saveDb();
+    return sendJson(res, 200, { ok: true, user: publicUser(user) });
   }
 
   if (resource === 'change-password' && req.method === 'POST') {
@@ -11773,6 +11797,179 @@ const PAGE = `<!doctype html>
     .kanban-col{flex-basis:82vw;padding:11px}
     .kanban-card{padding:11px}
   }
+  /* ===== Interno estilo Chatwoot (31/12/2026, pedido do Marcelo) =====
+     Claro limpo, sidebar cinza-azulada, azul primário, leitura fácil.
+     Escopado no painel (.shell); homepage pública (#login) mantém identidade. */
+  :root{
+    --bg:#f8f9fb;--panel:#ffffff;--ink:#1f2d3d;--text:#344054;--muted:#667085;
+    --line:#e4e7ec;--accent:#1f93ff;--accent-dark:#1476d6;--accent-soft:#e8f3ff;
+    --ok:#12805c;--warn:#b54708;--danger:#d92d20;--radius:12px;
+    --surface:#ffffff;--surface-2:#f2f4f7;--border:#e4e7ec;
+    --sidebar-bg:#f3f6f9;--sidebar-text:#344054;--sidebar-muted:#667085;
+    --shadow:0 1px 2px rgba(16,24,40,.06),0 1px 3px rgba(16,24,40,.05);
+  }
+  body.dark{
+    --bg:#151b23;--panel:#1e2732;--ink:#f2f6fa;--text:#dbe4ec;--muted:#9aa7b4;
+    --line:#2d3a47;--accent:#2f9eff;--accent-dark:#1f93ff;--accent-soft:rgba(47,158,255,.14);
+    --ok:#32d583;--warn:#fdb022;--danger:#f97066;
+    --surface:#1e2732;--surface-2:#26313e;--border:#2d3a47;
+    --sidebar-bg:#171f29;--sidebar-text:#dbe4ec;--sidebar-muted:#9aa7b4;
+    --shadow:0 1px 2px rgba(0,0,0,.35);
+  }
+  body{background:var(--bg);color:var(--text);
+    font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif}
+  .shell{color:var(--text)}
+  .shell h1,.shell h2,.shell h3{font-family:inherit;color:var(--ink);letter-spacing:-.01em}
+  .shell h1 .grad{background:none;-webkit-text-fill-color:currentColor;color:var(--accent-dark)}
+  .shell a{color:var(--accent-dark)}
+  body.dark .shell a{color:#7cc4ff}
+  ::selection{background:#bfe1ff;color:#0b2a4a}
+  .sidebar{background:var(--sidebar-bg)!important;color:var(--sidebar-text);
+    backdrop-filter:none!important;-webkit-backdrop-filter:none!important;
+    border-right:1px solid var(--line);padding:18px 12px}
+  .brand .logo{font-family:inherit;color:var(--ink);letter-spacing:.04em}
+  .brand .logo span{background:none;-webkit-text-fill-color:currentColor;color:var(--accent-dark)}
+  .brand small,.side-foot{color:var(--sidebar-muted)}
+  .side-foot{border-top-color:var(--line)}
+  .side-foot strong{color:var(--ink)!important}
+  #menuBtn{color:var(--ink)}
+  /* menu categorizado (dropdown/accordion) */
+  #nav{display:flex;flex-direction:column;gap:2px}
+  .nav-group{margin-top:10px}
+  .nav-group:first-child{margin-top:2px}
+  .nav-group-head{display:flex;align-items:center;justify-content:space-between;width:100%;
+    background:transparent;border:0;cursor:pointer;padding:8px 10px;border-radius:8px;
+    color:var(--sidebar-muted);font-size:11px;font-weight:800;letter-spacing:.09em;text-transform:uppercase}
+  .nav-group-head:hover{background:var(--accent-soft);color:var(--ink)}
+  .nav-group-head .chev{font-size:11px;transition:transform .18s ease}
+  .nav-group.open .nav-group-head .chev{transform:rotate(180deg)}
+  .nav-group-items{display:none;flex-direction:column;gap:2px;margin-top:2px}
+  .nav-group.open .nav-group-items{display:flex}
+  .nav-item{color:var(--sidebar-text);border-radius:8px;min-height:40px;font-weight:600;font-size:14px;padding:9px 10px}
+  .nav-item:hover{background:var(--accent-soft);color:var(--ink)}
+  .nav-item.active{background:var(--accent-soft);color:var(--accent-dark);font-weight:750;box-shadow:inset 3px 0 0 var(--accent)}
+  body.dark .nav-item.active{color:#7cc4ff}
+  .collapse-btn{background:var(--panel);border:1px solid var(--line);color:var(--text);border-radius:8px}
+  .collapse-btn:hover{background:var(--accent-soft)}
+  .shell.collapsed .nav-group-head{display:none}
+  .shell.collapsed .nav-group{margin-top:4px}
+  .shell.collapsed .nav-group-items{display:flex!important}
+  .main .topbar{background:var(--panel);color:var(--text);backdrop-filter:none;-webkit-backdrop-filter:none;
+    border-bottom:1px solid var(--line)}
+  .main .topbar .crumb,.user-email,.ws-picker-text small{color:var(--muted)}
+  .ws-picker-btn,.bell-btn,.user-chip{background:var(--panel);border:1px solid var(--line);color:var(--text);box-shadow:none}
+  .ws-picker-btn:hover,.bell-btn:hover{background:var(--surface-2)}
+  .ws-current .ws-picker-text b{color:var(--ink)}
+  #wsMenu{background:var(--panel)!important;border:1px solid var(--line)!important;box-shadow:0 12px 32px rgba(16,24,40,.16)!important}
+  #wsMenu button{color:var(--text)!important}
+  #wsMenu button:hover{background:var(--accent-soft)!important}
+  #wsMenu small{color:var(--muted)!important}
+  .bell-badge{background:var(--danger);color:#fff;border-color:var(--panel)}
+  .shell .avatar{background:var(--accent);color:#fff}
+  .card,.bell-panel,#helpPop,.alert-card{background:var(--panel);color:var(--text);
+    border:1px solid var(--line);border-radius:12px;backdrop-filter:none;-webkit-backdrop-filter:none;box-shadow:var(--shadow)}
+  .card.hover:hover{border-color:#bcd9f7}
+  body.dark .card.hover:hover{border-color:#3d5a76}
+  .hero{background:var(--accent-soft);border:1px solid var(--line);color:var(--text);border-radius:12px}
+  .hero h1{color:var(--ink)} .hero p{color:var(--muted)}
+  .shell .btn{background:var(--accent);color:#fff;border:1px solid var(--accent);border-radius:8px;
+    font-weight:650;min-height:40px;box-shadow:none}
+  .shell .btn:hover{background:var(--accent-dark);border-color:var(--accent-dark);color:#fff}
+  .shell .btn.ghost,body.dark .shell .btn.ghost{background:var(--panel);color:var(--text);border:1px solid var(--line)}
+  .shell .btn.ghost:hover,body.dark .shell .btn.ghost:hover{background:var(--surface-2);border-color:var(--line);color:var(--ink)}
+  .shell .btn.danger,body.dark .shell .btn.danger{background:var(--panel);color:var(--danger);border:1px solid #f3c6c2}
+  body.dark .shell .btn.danger{border-color:#5c3532}
+  .shell .btn.danger:hover,body.dark .shell .btn.danger:hover{background:#fef3f2;color:var(--danger)}
+  body.dark .shell .btn.danger:hover{background:#2c1d1d}
+  .shell .btn.small{min-height:34px;border-radius:8px}
+  .badge.on,body.dark .badge.on{background:#dcfae6;color:#067647}
+  body.dark .badge.on{background:rgba(50,213,131,.14);color:#32d583}
+  .badge.off,body.dark .badge.off{background:#fee4e2;color:#b42318}
+  body.dark .badge.off{background:rgba(249,112,102,.14);color:#f97066}
+  .badge.neutral,body.dark .badge.neutral{background:var(--surface-2);color:var(--muted)}
+  .badge.warn,.badge.star{background:#fef0c7;color:#b54708}
+  body.dark .badge.warn,body.dark .badge.star{background:rgba(253,176,34,.15);color:#fdb022}
+  tr.top-post td{background:#fff8e6;color:var(--text)}
+  body.dark tr.top-post td{background:#2e2a1c;color:var(--text)}
+  .tag,body.dark .tag{background:var(--accent-soft);border:1px solid var(--line);color:var(--accent-dark)}
+  body.dark .tag{color:#7cc4ff}
+  .shell input,.shell select,.shell textarea,
+  body.dark .shell input,body.dark .shell select,body.dark .shell textarea,
+  .shell .rich-editor,body.dark .shell .rich-editor{background:var(--panel);color:var(--text);
+    border:1px solid var(--line);border-radius:8px}
+  .shell input::placeholder,.shell textarea::placeholder{color:var(--muted)}
+  .shell input:focus,.shell select:focus,.shell textarea:focus{border-color:var(--accent);
+    box-shadow:0 0 0 3px rgba(31,147,255,.18);outline:none}
+  .shell label{color:var(--text)}
+  .shell code,body.dark .shell code{background:var(--surface-2);color:var(--text);border:1px solid var(--line)}
+  th,body.dark th{color:var(--muted)} td{color:var(--text)}
+  .conv:hover td{background:var(--surface-2)}
+  .muted,.subtitle,.metric-label,.empty,.recent-lead span,.bar-label{color:var(--muted)}
+  .empty h2,.recent-lead b,.bar-value{color:var(--ink)}
+  .step{background:var(--surface-2);color:var(--text);border-color:var(--line)}
+  .banner{background:#fffaeb;border:1px solid #fedf89;color:#93370d}
+  body.dark .banner{background:rgba(253,176,34,.12);border-color:rgba(253,176,34,.4);color:#fec84b}
+  .banner.ok{background:#ecfdf3;border-color:#abefc6;color:#067647}
+  body.dark .banner.ok{background:rgba(50,213,131,.12);border-color:rgba(50,213,131,.4);color:#32d583}
+  .banner.err{background:#fef3f2;border-color:#fecdca;color:#b42318}
+  body.dark .banner.err{background:rgba(249,112,102,.12);border-color:rgba(249,112,102,.4);color:#f97066}
+  .info-btn{border-color:var(--line);color:var(--muted);background:var(--panel)}
+  .info-btn:hover,.info-btn:focus-visible{background:var(--accent);color:#fff}
+  #toast{background:#1f2d3d;color:#fff;border:1px solid #1f2d3d}
+  .alert-card{border-left:4px solid var(--accent)}
+  .bell-item{color:var(--text)} .bell-item b{color:var(--ink)}
+  .bell-item:hover{background:var(--surface-2)}
+  .bell-item.unread{background:var(--accent-soft)}
+  .bar{background:var(--accent)}
+  .chat{background:var(--panel);color:var(--text);border-color:var(--line)}
+  .msg.bot{background:var(--surface-2);color:var(--text)}
+  .msg.user{background:var(--accent);color:#fff}
+  .quick button,body.dark .quick button{background:var(--panel);border:1px solid var(--line);color:var(--text)}
+  .quick button:hover{background:var(--accent-soft)}
+  .flow-canvas,body.dark .flow-canvas{background:radial-gradient(circle,var(--line) 1px,transparent 1px);
+    background-size:22px 22px;background-color:var(--surface-2)}
+  .flow-node{background:var(--panel);border-color:var(--line);color:var(--text)}
+  .flow-node.selected{border-color:var(--accent)}
+  .flow-node .connect{background:var(--panel);border-color:var(--accent);color:var(--accent-dark)}
+  .flow-node .connect.armed{background:var(--accent);color:#fff;border-color:var(--accent)}
+  .flow-palette button,body.dark .flow-palette button{background:var(--panel);border-color:var(--line);color:var(--text)}
+  .flow-palette button:hover{border-color:var(--accent);color:var(--accent-dark)}
+  .rich-toolbar,body.dark .rich-toolbar{background:var(--surface-2);border-color:var(--line)}
+  .rich-pop{background:var(--panel);color:var(--text);border-color:var(--line)}
+  .rich-pop button{color:var(--text)}
+  .upload-box,body.dark .upload-box{background:var(--surface-2);border-color:var(--line)}
+  .upload-bar{background:var(--line)} .upload-status{color:var(--muted)}
+  .upload-status.ok{color:var(--ok)} .upload-status.err{color:var(--danger)}
+  .sch-slide{background:var(--surface-2)} .sch-slide .sch-slide-bar{color:var(--muted)}
+  .sch-slide .sch-slide-bar b{color:var(--ink)} .sch-slide button{color:var(--muted)}
+  .sch-slide button:hover{color:var(--ink);background:var(--accent-soft)}
+  .meet-day{background:var(--panel);color:var(--text);border-color:var(--line)}
+  .meet-day.today{border:2px solid var(--accent);background:var(--accent-soft)}
+  .meet-day>strong{color:var(--ink)}
+  .kanban-col{background:var(--surface-2);color:var(--text);border:1px solid var(--line);
+    border-top:3px solid var(--stage,var(--accent));backdrop-filter:none;-webkit-backdrop-filter:none;box-shadow:none}
+  body:not(.dark) .kanban-col{background:var(--surface-2)}
+  .kanban-col-title{color:var(--ink)} .kanban-dot{background:var(--stage,var(--accent));box-shadow:none}
+  .kanban-count{background:var(--panel);color:var(--muted);border:1px solid var(--line)}
+  .kanban-card{background:var(--panel);border:1px solid var(--line);color:var(--text);box-shadow:var(--shadow)}
+  .kanban-card:hover{border-color:var(--accent)}
+  .kanban-card-name{color:var(--ink)} .kanban-card .muted{color:var(--muted)}
+  .kanban-phone{color:var(--accent-dark)} body.dark .kanban-phone{color:#7cc4ff}
+  .kanban-email{color:var(--muted)} .kanban-empty{color:var(--muted);border-color:var(--line)}
+  ::-webkit-scrollbar-thumb{background:#c4cdd6;border-radius:8px}
+  body.dark ::-webkit-scrollbar-thumb{background:#3a4756}
+  html{scrollbar-color:#c4cdd6 transparent}
+  @media (max-width:900px){
+    .sidebar{background:var(--sidebar-bg)!important}
+    #nav{background:var(--sidebar-bg);color:var(--sidebar-text)}
+    .nav-item{color:var(--sidebar-text);min-height:48px}
+    .nav-item:hover{background:var(--accent-soft);color:var(--ink)}
+    .nav-item.active{background:var(--accent-soft);color:var(--accent-dark)}
+    .shell.collapsed .nav-group-head{display:flex}
+    .shell.collapsed .nav-group-items{display:none}
+    .shell.collapsed .nav-group.open .nav-group-items{display:flex}
+    .shell.collapsed .nav-item{justify-content:flex-start;font-size:15px;padding:12px}
+  }
 </style>
 </head>
 <body>
@@ -12158,8 +12355,23 @@ var SECTIONS=[
   ['schedules','Agendamentos','▤'],['prospecting','Prospecção','◎'],['broadcasts','Disparos','➤'],['contacts','Contatos','☎'],
   ['integrations','Integrações','⇄'],
   ['clients','Clientes','♟',true],['billing','Financeiro','$',true],['usage','Uso e custos','◔'],['audit','Auditoria','☰',true],
-  ['subscription','Minha assinatura','$'],['settings','Minha conta','⚙']
+  ['subscription','Minha assinatura','$'],['settings','Configuração de perfil','⚙']
 ];
+var NAV_GROUPS=[
+  ['inicio','Início',['dashboard']],
+  ['atendimento','Atendimento',['inbox','team','meetings','simulator']],
+  ['automacao','Automação',['campaigns','broadcasts']],
+  ['conteudo','Conteúdo',['schedules']],
+  ['vendas','Vendas e leads',['leads','sales','prospecting','contacts']],
+  ['configuracoes','Configurações',['settings','integrations','instagram','subscription','usage']],
+  ['admin','Admin',['clients','billing','audit']]
+];
+function navGroupStored(){try{return JSON.parse(localStorage.getItem('techne-nav-groups')||'{}')}catch(e){return{}}}
+function toggleNavGroup(id,currentlyOpen){
+  var stored=navGroupStored();stored[id]=!currentlyOpen;
+  try{localStorage.setItem('techne-nav-groups',JSON.stringify(stored))}catch(e){}
+  renderChrome();
+}
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){
   return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
 
@@ -12884,13 +13096,23 @@ function renderChrome(){
   var clientRole=state.me.user.clientRole||'owner';
   var roleSections={attendant:['dashboard','inbox','team','leads','simulator','settings'],
     viewer:['dashboard','campaigns','inbox','leads','schedules','subscription','settings']};
-  document.getElementById('nav').innerHTML=SECTIONS
+  var visibleSections=SECTIONS
     .filter(function(s){return !s[3]||isAdmin})
-    .filter(function(s){return isAdmin||!roleSections[clientRole]||roleSections[clientRole].indexOf(s[0])>=0})
-    .map(function(s){
-      return '<button class="nav-item '+(state.section===s[0]?'active':'')+'" onclick="go(\\''+s[0]+'\\')">'
-        +'<span class="ico">'+s[2]+'</span>'+s[1]+'</button>';
-    }).join('');
+    .filter(function(s){return isAdmin||!roleSections[clientRole]||roleSections[clientRole].indexOf(s[0])>=0});
+  var storedGroups=navGroupStored();
+  document.getElementById('nav').innerHTML=NAV_GROUPS.map(function(g){
+    var items=visibleSections.filter(function(s){return g[2].indexOf(s[0])>=0});
+    if(!items.length)return '';
+    var containsActive=items.some(function(s){return s[0]===state.section});
+    var open=containsActive||(Object.prototype.hasOwnProperty.call(storedGroups,g[0])?!!storedGroups[g[0]]:g[0]==='inicio');
+    return '<div class="nav-group'+(open?' open':'')+'">'
+      +'<button type="button" class="nav-group-head" aria-expanded="'+open+'" onclick="toggleNavGroup(\\''+g[0]+'\\','+open+')">'
+      +'<span>'+g[1]+'</span><span class="chev">▾</span></button>'
+      +'<div class="nav-group-items">'+items.map(function(s){
+        return '<button class="nav-item '+(state.section===s[0]?'active':'')+'" title="'+s[1]+'" onclick="go(\\''+s[0]+'\\')">'
+          +'<span class="ico">'+s[2]+'</span>'+s[1]+'</button>';
+      }).join('')+'</div></div>';
+  }).join('');
   var ws=state.me.workspace;
   document.getElementById('crumb').textContent=isAdmin?'Painel do super admin (Techne)':'Sua conta';
   var cur=state.me.workspaces?state.me.workspaces.find(function(w){return w.id===state.workspaceId}):ws;
@@ -12916,7 +13138,7 @@ function renderChrome(){
   document.getElementById('userChip').innerHTML=
     '<div class="user-meta"><div class="user-name">'+esc(state.me.user.name)+'</div>'
     +'<div class="user-email">'+esc(state.me.user.email)+'</div></div>'
-    +'<div class="avatar">'+esc(initials(state.me.user.name))+'</div>'
+    +'<div class="avatar" style="position:relative;overflow:hidden">'+esc(initials(state.me.user.name))+(state.me.user.avatarDataUrl?'<img src="'+esc(state.me.user.avatarDataUrl)+'" alt="" onerror="this.remove()" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover">':'')+'</div>'
     +'<button class="btn ghost small" onclick="toggleTheme()" title="Modo escuro/claro">◐</button>'
     +'<button class="btn ghost small" onclick="logout()">Sair</button>';
 }
@@ -16700,27 +16922,92 @@ async function viewAudit(el){
       :'<div class="empty"><div class="big">☰</div><p>Nenhum registro ainda.</p></div>')
     +'</div>';
 }
+var pendingAvatarDataUrl=null;
+function profileAvatarHtml(u,size){
+  return '<span class="avatar" style="width:'+size+'px;height:'+size+'px;font-size:'+Math.round(size/3)+'px;position:relative;overflow:hidden;flex:none">'
+    +esc(initials(u.name))
+    +(u.avatarDataUrl?'<img id="profileAvatarImg" src="'+esc(u.avatarDataUrl)+'" alt="Foto de perfil" onerror="this.remove()" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover">':'<img id="profileAvatarImg" alt="Foto de perfil" style="display:none;position:absolute;inset:0;width:100%;height:100%;object-fit:cover">')
+    +'</span>';
+}
 function viewSettings(el){
-  var u=state.me.user;
-  el.innerHTML='<h1>Minha <span class="grad">conta</span></h1>'
-    +'<p class="subtitle">Seus dados de acesso à plataforma.</p>'
-    +'<div class="row"><div class="card"><h2>Perfil</h2>'
-    +'<p><strong>'+esc(u.name)+'</strong><br><span class="muted">'+esc(u.email)+'</span></p>'
-    +'<p><span class="badge neutral">'+(u.role==='admin'?'Super admin Techne'
+  var u=state.me.user;pendingAvatarDataUrl=null;
+  el.innerHTML='<h1>Configuração de <span class="grad">perfil</span></h1>'
+    +'<p class="subtitle">Sua foto, seus dados e a segurança da sua conta, agrupados por sessão.</p>'
+    +'<div class="card" style="margin-bottom:16px"><h2>Foto e dados pessoais</h2>'
+    +'<div style="display:flex;gap:16px;align-items:center;flex-wrap:wrap;margin:10px 0 16px">'
+    +profileAvatarHtml(u,84)
+    +'<div style="flex:1;min-width:220px"><strong style="font-size:17px">'+esc(u.name)+'</strong><br>'
+    +'<span class="muted">'+esc(u.email)+'</span><br>'
+    +'<span class="badge neutral" style="margin-top:6px">'+(u.role==='admin'?'Super admin Techne'
       :({owner:'Dono da conta',attendant:'Atendente',viewer:'Somente leitura'}[u.clientRole||'owner']))+'</span> '
-    +'<span class="badge neutral">'+esc(state.me.workspace.name)+'</span></p>'
-    +'<p class="muted">Último acesso: '+fmtDate(u.lastLoginAt)+'</p></div>'
-    +'<div class="card"><h2>Trocar senha</h2>'
+    +'<span class="badge neutral">'+esc(state.me.workspace.name)+'</span>'
+    +'<p class="muted" style="margin:8px 0 0">Último acesso: '+fmtDate(u.lastLoginAt)+'</p></div></div>'
+    +'<label>Foto de perfil (PNG, JPG ou WEBP, até 2 MB — recortamos em quadrado)</label>'
+    +'<input type="file" id="profilePhoto" accept="image/png,image/jpeg,image/webp" onchange="previewProfilePhoto(this)">'
+    +'<div class="row"><div><label>Nome</label><input id="profileName" value="'+esc(u.name)+'" autocomplete="name"></div>'
+    +'<div><label>Telefone / WhatsApp</label><input id="profilePhone" value="'+esc(u.phone||'')+'" autocomplete="tel" placeholder="(31) 99999-9999"></div></div>'
+    +'<label>E-mail de acesso</label><input value="'+esc(u.email)+'" disabled>'
+    +'<p class="muted" style="line-height:1.6">O e-mail é seu login e não muda por aqui. Para trocar, fale com o suporte da Techne.</p>'
+    +'<div style="display:flex;gap:9px;flex-wrap:wrap"><button class="btn" onclick="saveProfile()">Salvar perfil</button>'
+    +(u.avatarDataUrl?'<button class="btn ghost" onclick="removeProfilePhoto()">Remover foto</button>':'')
+    +'</div><p class="muted" id="profileMsg"></p></div>'
+    +'<div class="card" style="margin-bottom:16px"><h2>Senha</h2>'
     +(u.mustChangePassword?'<p class="warn">Você está com senha temporária. Troque agora.</p>':'')
     +'<label>Senha atual</label><input type="password" id="curPassword" autocomplete="current-password">'
-    +'<label>Nova senha</label><input type="password" id="newPassword" autocomplete="new-password" placeholder="Mínimo 10 caracteres, com letra e número">'
-    +'<button class="btn" onclick="changePassword()">Salvar nova senha</button></div></div>'
-    +'<div id="securityCard" style="margin-top:16px"></div>'
-    +'<div id="privacyCard" style="margin-top:16px"></div>'
-    +(u.role==='admin'?'<div id="faviconCard" style="margin-top:16px"></div><div id="systemCard" style="margin-top:16px"></div><div id="smtpCard" style="margin-top:16px"></div><div id="emailTemplatesCard" style="margin-top:16px"></div><div id="platformWaCard" style="margin-top:16px"></div>':'');
+    +'<div class="row"><div><label>Nova senha</label><input type="password" id="newPassword" autocomplete="new-password" placeholder="Mínimo 10 caracteres, com letra e número"></div>'
+    +'<div><label>Confirmar nova senha</label><input type="password" id="newPassword2" autocomplete="new-password"></div></div>'
+    +'<button class="btn" onclick="changePassword()">Salvar nova senha</button>'
+    +'<p class="muted" style="line-height:1.6">Ao trocar, as outras sessões são encerradas por segurança.</p></div>'
+    +'<h2 style="margin:22px 0 10px">Segurança e sessões</h2>'
+    +'<div id="securityCard"></div>'
+    +'<h2 style="margin:22px 0 10px">Privacidade e dados</h2>'
+    +'<div id="privacyCard"></div>'
+    +(u.role==='admin'?'<h2 style="margin:22px 0 10px">Administração da plataforma</h2>'
+      +'<div id="faviconCard"></div><div id="systemCard" style="margin-top:16px"></div>'
+      +'<div id="smtpCard" style="margin-top:16px"></div><div id="emailTemplatesCard" style="margin-top:16px"></div>'
+      +'<div id="platformWaCard" style="margin-top:16px"></div>':'');
   loadSecurityCard();
   loadPrivacyCard();
   if(u.role==='admin'){loadFaviconCard();loadSystemCard();loadSmtpCard();loadEmailTemplatesCard();loadPlatformWaCard();}
+}
+function previewProfilePhoto(input){
+  var file=input&&input.files&&input.files[0],msg=document.getElementById('profileMsg');
+  if(!file)return;
+  if(file.size>2*1024*1024){msg.textContent='Foto maior que 2 MB. Escolha uma menor.';input.value='';return}
+  var reader=new FileReader();
+  reader.onload=function(){
+    var img=new Image();
+    img.onload=function(){
+      var size=Math.min(img.width,img.height),canvas=document.createElement('canvas');
+      canvas.width=256;canvas.height=256;
+      canvas.getContext('2d').drawImage(img,(img.width-size)/2,(img.height-size)/2,size,size,0,0,256,256);
+      pendingAvatarDataUrl=canvas.toDataURL('image/jpeg',0.85);
+      var preview=document.getElementById('profileAvatarImg');
+      if(preview){preview.src=pendingAvatarDataUrl;preview.style.display='block'}
+      msg.textContent='Foto pronta. Clique em Salvar perfil para aplicar.';
+    };
+    img.onerror=function(){msg.textContent='Não consegui ler essa imagem.'};
+    img.src=String(reader.result||'');
+  };
+  reader.readAsDataURL(file);
+}
+async function saveProfile(){
+  var msg=document.getElementById('profileMsg');
+  try{
+    var body={name:document.getElementById('profileName').value,
+      phone:document.getElementById('profilePhone').value};
+    if(pendingAvatarDataUrl)body.avatarDataUrl=pendingAvatarDataUrl;
+    var d=await api('/api/profile',{method:'PUT',body:JSON.stringify(body)});
+    state.me.user=d.user;toast('Perfil salvo.');render();
+  }catch(e){msg.textContent=e.message}
+}
+async function removeProfilePhoto(){
+  try{
+    var d=await api('/api/profile',{method:'PUT',body:JSON.stringify({
+      name:document.getElementById('profileName').value,
+      phone:document.getElementById('profilePhone').value,removeAvatar:true})});
+    state.me.user=d.user;toast('Foto removida.');render();
+  }catch(e){toast(e.message)}
 }
 
 async function loadFaviconCard(){
@@ -16925,6 +17212,8 @@ async function testSmtp(){
   catch(e){toast(e.message)}
 }
 async function changePassword(){
+  var confirmEl=document.getElementById('newPassword2');
+  if(confirmEl&&confirmEl.value!==document.getElementById('newPassword').value){toast('A confirmação não bate com a nova senha.');return}
   try{
     await api('/api/change-password',{method:'POST',body:JSON.stringify({
       currentPassword:document.getElementById('curPassword').value,
