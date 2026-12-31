@@ -11924,6 +11924,13 @@ const PAGE = `<!doctype html>
   .chat{background:var(--panel);color:var(--text);border-color:var(--line)}
   .msg.bot{background:var(--surface-2);color:var(--text)}
   .msg.user{background:var(--accent);color:#fff}
+  .conv-msg{max-width:82%;padding:10px 13px;border-radius:14px;white-space:pre-wrap;word-break:break-word;line-height:1.5}
+  .conv-msg.mine{align-self:flex-end;background:#e8f4ff;color:#123a5c;border:1px solid #b9dcff;border-bottom-right-radius:4px}
+  .conv-msg.theirs{align-self:flex-start;background:#f2f4f7;color:#1f2d3d;border:1px solid var(--line);border-bottom-left-radius:4px}
+  .conv-msg .conv-time{font-size:11px;opacity:.72;margin-top:4px}
+  body.dark .conv-msg.mine{background:#173a5c;color:#eaf4ff;border-color:#2a5a8a}
+  body.dark .conv-msg.theirs{background:#26313f;color:#e6edf5;border-color:#3a4756}
+  .msg.bot .conv-time,.msg.user .conv-time{font-size:11px;opacity:.75;margin-top:4px}
   .quick button,body.dark .quick button{background:var(--panel);border:1px solid var(--line);color:var(--text)}
   .quick button:hover{background:var(--accent-soft)}
   .flow-canvas,body.dark .flow-canvas{background:radial-gradient(circle,var(--line) 1px,transparent 1px);
@@ -13541,7 +13548,7 @@ function stepFields(step,i){
       +'</select>'
       +(state.waTemplatesError?'<p class="warn">'+esc(state.waTemplatesError)+'</p>':'')
       +(!tpls.length&&state.waTemplatesLoaded?'<p class="muted">Nenhum modelo aprovado ainda. Crie em Disparos → Ver templates (modelos padrão Techne, Biblioteca Meta ou criar novo).</p>':'')
-      +(sel?'<div style="background:rgba(204,255,0,.10);border:1px solid rgba(204,255,0,.38);border-radius:12px;padding:12px 14px;margin:10px 0;line-height:1.55;color:#EDEDF0">'+esc(((sel.components||[]).filter(function(c){return c.type==='BODY'})[0]||{}).text||'')+'</div>':'')
+      +(sel?'<div style="background:var(--accent-soft);border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin:10px 0;line-height:1.55;color:var(--text)">'+esc(((sel.components||[]).filter(function(c){return c.type==='BODY'})[0]||{}).text||'')+'</div>':'')
       +'<label>Variáveis do modelo (uma por linha, na ordem {{1}}, {{2}}...)</label>'
       +'<textarea rows="4" oninput="state.editing.steps['+i+'].params=this.value.split(String.fromCharCode(10))" placeholder="{nome}">'
       +esc((step.params&&step.params.length?step.params:['{nome}']).join(String.fromCharCode(10)))+'</textarea>'
@@ -13903,9 +13910,7 @@ async function openConversation(id){
     +'<div style="display:flex;flex-direction:column;gap:8px;max-height:420px;overflow-y:auto;padding:6px 2px">'
     +c.messages.map(function(m){
       var mine=m.from==='bot';
-      return '<div style="align-self:'+(mine?'flex-end':'flex-start')+';max-width:82%;padding:10px 13px;border-radius:14px;'
-        +(mine?'background:rgba(204,255,0,.13);color:#F4F4F5;border:1px solid rgba(204,255,0,.40);border-bottom-right-radius:4px':'background:rgba(255,255,255,.06);color:#F4F4F5;border:1px solid var(--line);border-bottom-left-radius:4px')+'">'
-        +esc(m.text)+'<div style="font-size:11px;opacity:.65;margin-top:4px">'+fmtDate(m.at)+'</div></div>'}).join('')
+      return '<div class="conv-msg '+(mine?'mine':'theirs')+'">'+esc(m.text)+'<div class="conv-time">'+fmtDate(m.at)+'</div></div>'}).join('')
     +'</div>'
     +(qr.length?'<div style="display:flex;gap:7px;flex-wrap:wrap;margin:12px 0 4px">'
       +qr.map(function(q,i){return '<button class="btn ghost small" onclick="useQuickReply('+i+')">'+esc(q.slice(0,42))+'</button>'}).join('')+'</div>':'')
@@ -14098,9 +14103,7 @@ async function openConversation(id,silent){
   +'<div id="convMsgs" style="display:flex;flex-direction:column;gap:8px;max-height:460px;overflow-y:auto;padding:6px 2px">'
   +c.messages.map(function(m){
     var mineMsg=m.from==='bot';
-    return '<div style="align-self:'+(mineMsg?'flex-end':'flex-start')+';max-width:82%;padding:10px 13px;border-radius:14px;white-space:pre-wrap;word-break:break-word;'
-     +(mineMsg?'background:rgba(204,255,0,.13);color:#F4F4F5;border:1px solid rgba(204,255,0,.40);border-bottom-right-radius:4px':'background:rgba(255,255,255,.06);color:#F4F4F5;border:1px solid var(--line);border-bottom-left-radius:4px')+'">'
-     +esc(m.text)+'<div style="font-size:11px;opacity:.65;margin-top:4px">'+(m.byUserName?esc(m.byUserName)+' · ':'')+fmtDate(m.at)+'</div></div>'}).join('')
+    return '<div class="conv-msg '+(mineMsg?'mine':'theirs')+'">'+esc(m.text)+'<div class="conv-time">'+(m.byUserName?esc(m.byUserName)+' · ':'')+fmtDate(m.at)+'</div></div>'}).join('')
   +'</div>'
   +(qr.length?'<div style="display:flex;gap:7px;flex-wrap:wrap;margin:12px 0 4px">'
     +qr.map(function(q,i){return '<button class="btn ghost small" onclick="useQuickReply('+i+')">'+esc(q.slice(0,42))+'</button>'}).join('')+'</div>':'')
@@ -14471,11 +14474,7 @@ function openLead(id){
     +(l.whatsapp?'<button class="btn ghost small" data-lead-id="'+l.id+'" data-lead-name="'+esc(l.nome||'')+'" onclick="sendLeadWhatsapp(this,'+(state.waConfigured?'true':'false')+')">Enviar WhatsApp</button>':'')
     +'<button class="btn danger small" onclick="deleteLead(\\''+l.id+'\\')">Excluir lead e conversa</button></div>'
     +(msgs.length?'<h3 style="margin:20px 0 8px">Histórico da conversa</h3><div style="display:flex;flex-direction:column;gap:8px;max-height:320px;overflow:auto">'
-      +msgs.map(function(m){return '<div style="align-self:'+(m.from==='user'?'flex-start':'flex-end')
-        +';max-width:85%;background:'+(m.from==='user'?'rgba(255,255,255,.07)':'rgba(204,255,0,.13)')
-        +';color:#F4F4F5;border:1px solid '+(m.from==='user'?'rgba(255,255,255,.14)':'rgba(204,255,0,.40)')
-        +';border-radius:12px;padding:9px 12px;font-size:13.5px;line-height:1.45">'
-        +esc(m.text)+'<div style="font-size:11px;opacity:.65;margin-top:4px">'+fmtDate(m.at)+'</div></div>'}).join('')
+      +msgs.map(function(m){return '<div class="conv-msg '+(m.from==='user'?'theirs':'mine')+'" style="max-width:85%;font-size:13.5px">'+esc(m.text)+'<div class="conv-time">'+fmtDate(m.at)+'</div></div>'}).join('')
       +'</div>':'')
     +'</div></div>';
   document.getElementById('leadModal').innerHTML=html;
@@ -16676,7 +16675,7 @@ async function openTemplates(){
         +'<div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap">'
         +'<strong>'+esc(t.name)+'</strong>'
         +'<span class="badge '+(approved?'on':'neutral')+'">● '+esc(t.status)+' · '+esc(t.category)+'</span></div>'
-        +'<div style="background:rgba(204,255,0,.10);border:1px solid rgba(204,255,0,.38);border-radius:12px;padding:12px 14px;margin:10px 0;line-height:1.55;color:#EDEDF0">'
+        +'<div style="background:var(--accent-soft);border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin:10px 0;line-height:1.55;color:var(--text)">'
         +esc(body?body.text:'').replace(/\{\{1\}\}/g,'<strong>Maria</strong>')
         +(btns&&btns.buttons?btns.buttons.map(function(b){
             return '<div style="text-align:center;border-top:1px solid #cfe6d6;margin-top:10px;padding-top:8px;color:#0e7490;font-weight:800">'+esc(b.text)+'</div>';
@@ -16742,7 +16741,7 @@ async function loadTemplateLibrary(){
       return '<div class="card" style="box-shadow:none;margin-bottom:10px;padding:16px">'
       +'<div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap"><strong>'+esc(t.name)+'</strong>'
       +'<span class="badge neutral">'+esc(t.category)+' · '+esc(t.language)+'</span></div>'
-      +'<div style="background:rgba(204,255,0,.10);border:1px solid rgba(204,255,0,.38);border-radius:12px;padding:12px 14px;margin:10px 0;line-height:1.55;color:#EDEDF0;white-space:pre-wrap">'
+      +'<div style="background:var(--accent-soft);border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin:10px 0;line-height:1.55;color:var(--text);white-space:pre-wrap">'
       +(t.header?'<strong>'+esc(t.header)+'</strong><br>':'')+body
       +(t.footer?'<br><span style="color:#667">'+esc(t.footer)+'</span>':'')
       +((t.buttons||[]).map(function(b){return '<div style="text-align:center;border-top:1px solid #cfe6d6;margin-top:10px;padding-top:8px;color:#0e7490;font-weight:800">'+esc(b.text||b.type)+'</div>'}).join(''))
