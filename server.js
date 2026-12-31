@@ -4977,7 +4977,7 @@ async function runScheduler() {
     const due = db.schedules
       .filter((sch) => sch.status === 'agendado' && new Date(sch.scheduledAt).getTime() <= Date.now() &&
         !automationsBlocked(db.workspaces.find((w) => w.id === sch.workspaceId)))
-      .sort((a, b) => a.scheduledAt.localeCompare(b.scheduledAt));
+      .sort((a, b) => String(a.status==='publicado'&&a.publishedAt?a.publishedAt:a.scheduledAt).localeCompare(String(b.status==='publicado'&&b.publishedAt?b.publishedAt:b.scheduledAt)));
     for (const sch of due) {
       if (sch.status !== 'agendado') continue; // já tratado em paralelo
       await publishSchedule(sch, null);
@@ -9825,7 +9825,7 @@ async function handleApi(req, res, url) {
     if (req.method === 'GET' && !parts[2]) {
       const list = db.schedules
         .filter((sch) => sch.workspaceId === workspace.id)
-        .sort((a, b) => a.scheduledAt.localeCompare(b.scheduledAt))
+        .sort((a, b) => String(a.status==='publicado'&&a.publishedAt?a.publishedAt:a.scheduledAt).localeCompare(String(b.status==='publicado'&&b.publishedAt?b.publishedAt:b.scheduledAt)))
         .map(publicSchedule);
       const ig = normalizeInstagram(workspace.instagram);
       return sendJson(res, 200, {
@@ -9859,7 +9859,7 @@ async function handleApi(req, res, url) {
       const result = await refreshWorkspaceMetrics(workspace, { force });
       const list = db.schedules
         .filter((sch) => sch.workspaceId === workspace.id)
-        .sort((a, b) => a.scheduledAt.localeCompare(b.scheduledAt))
+        .sort((a, b) => String(a.status==='publicado'&&a.publishedAt?a.publishedAt:a.scheduledAt).localeCompare(String(b.status==='publicado'&&b.publishedAt?b.publishedAt:b.scheduledAt)))
         .map(publicSchedule);
       return sendJson(res, 200, { ok: true, ...result, schedules: list });
     }
@@ -12550,15 +12550,15 @@ document.addEventListener('keydown',function(ev){
 });
 window.addEventListener('resize',function(){closeHelp()});
 
-function fmtDate(s){if(!s)return'';return new Date(s).toLocaleString('pt-BR')}
+function fmtDate(s){if(!s)return'';var d=new Date(s);if(isNaN(d))return'';return d.toLocaleString('pt-BR',{timeZone:'America/Sao_Paulo'})}
 function fmtPhoneBR(v){var d=String(v||'').replace(/\\D/g,'');
   if((d.length===12||d.length===13)&&d.slice(0,2)==='55')d=d.slice(2);
   if(d.length===11)return d.slice(0,2)+' '+d.slice(2,7)+'-'+d.slice(7);
   if(d.length===10)return d.slice(0,2)+' '+d.slice(2,6)+'-'+d.slice(6);
   return String(v||'')}
 function fmtDateShort(s){if(!s)return'';var d=new Date(s);if(isNaN(d))return'';
-  return d.toLocaleDateString('pt-BR',{day:'2-digit',month:'2-digit',year:'numeric'})
-    +' às '+d.toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'})}
+  return d.toLocaleDateString('pt-BR',{day:'2-digit',month:'2-digit',year:'numeric',timeZone:'America/Sao_Paulo'})
+    +' às '+d.toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit',timeZone:'America/Sao_Paulo'})}
 function initials(name){return String(name||'?').trim().split(/\\s+/).slice(0,2)
   .map(function(p){return p[0]}).join('').toUpperCase()}
 function isAdmin(){return !!(state.me&&state.me.user.role==='admin')}
@@ -14707,7 +14707,7 @@ function igPreview(sch){
       +'onerror="this.style.display=\\'none\\';this.nextElementSibling.style.display=\\'grid\\'">'
       +'<div class="ig-placeholder">Não conseguimos carregar essa imagem.<br>Confira se o link está público.</div>';
   }
-  var when=sch.scheduledAt?fmtDate(sch.scheduledAt):'';
+  var when=(sch.status==='publicado'&&sch.publishedAt)?('Publicado em '+fmtDate(sch.publishedAt)):(sch.scheduledAt?('Programado para '+fmtDate(sch.scheduledAt)):'');
   var curWs=(state.me.workspaces||[]).find(function(w){return w.id===state.workspaceId})||state.me.workspace||{};
   var pic=state.igProfilePictureUrl||(curWs.instagram&&curWs.instagram.profilePictureUrl)||'';
   var avatar='<div class="ig-avatar" style="position:relative;overflow:hidden">'+esc(initials(user.replace(/[._]/g,' ')))
@@ -14735,7 +14735,7 @@ function igPreview(sch){
     +igIcon('<path d="M6 3h12v18l-6-4.5L6 21z"/>')
     +'</div>'
     +'<div class="ig-caption"><b>'+esc(user)+'</b> '+esc(richStrip(sch.caption||'')||'Sua legenda aparece aqui…')+'</div>')
-    +(when?'<div class="ig-when">Programado para '+esc(when)+'</div>':'')
+    +(when?'<div class="ig-when">'+esc(when)+'</div>':'')
     +'</div>';
 }
 function uploadAccept(type){
@@ -15050,8 +15050,12 @@ async function viewSchedules(el){
       +(sch.type==='reel'&&(sch.coverUrl||sch.thumbOffsetSeconds!=null)
         ?'<div class="muted" style="font-size:12.5px">capa '+(sch.coverUrl?'personalizada':'no segundo '+sch.thumbOffsetSeconds)+'</div>':'')
       +'<div style="font-size:12px">'+(sch.youtubeUrl?'<a href="'+esc(sch.youtubeUrl)+'" target="_blank" rel="noopener">ver no YouTube</a> · ':'')+'<a href="'+esc(sch.mediaUrl)+'" target="_blank" rel="noopener">ver mídia</a></div></td>'
-      +'<td>'+esc(fmtDate(sch.scheduledAt))
-      +(sch.publishedAt?'<div class="muted" style="font-size:12.5px">publicado em '+esc(fmtDate(sch.publishedAt))+'</div>':'')+'</td>'
+      +'<td>'+(sch.status==='publicado'&&sch.publishedAt
+        ? esc(fmtDate(sch.publishedAt))+'<div class="muted" style="font-size:12.5px">publicado</div>'
+          +(sch.scheduledAt&&Math.abs(new Date(sch.scheduledAt)-new Date(sch.publishedAt))>36e5
+            ?'<div class="muted" style="font-size:12px">era agendado para '+esc(fmtDate(sch.scheduledAt))+'</div>':'')
+        : esc(fmtDate(sch.scheduledAt))
+          +(sch.publishedAt?'<div class="muted" style="font-size:12.5px">publicado em '+esc(fmtDate(sch.publishedAt))+'</div>':''))+'</td>'
       +'<td><span class="badge '+st[1]+'">'+st[0]+'</span>'
       +(sch.error?'<div class="warn" style="font-size:12.5px;margin-top:6px;max-width:300px">'+esc(friendly(sch.error))+'</div>':'')+'</td>'
       +'<td style="white-space:nowrap">'+actions+'</td></tr>';
