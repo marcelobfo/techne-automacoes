@@ -11970,6 +11970,35 @@ const PAGE = `<!doctype html>
     .shell.collapsed .nav-group.open .nav-group-items{display:flex}
     .shell.collapsed .nav-item{justify-content:flex-start;font-size:15px;padding:12px}
   }
+  /* Correção 31/12 print Marcelo: claro coerente (vence body:not(.dark) antigo) */
+  body:not(.dark){--bg:#f8f9fb;--panel:#ffffff;--ink:#1f2d3d;--text:#344054;--muted:#667085;
+    --line:#e4e7ec;--accent:#1f93ff;--accent-dark:#1476d6;--accent-soft:#e8f3ff;
+    --surface:#ffffff;--surface-2:#f2f4f7;--border:#e4e7ec;
+    --sidebar-bg:#f3f6f9;--sidebar-text:#344054;--sidebar-muted:#667085}
+  body.dark{--bg:#151b23;--panel:#1e2732;--ink:#f2f6fa;--text:#dbe4ec;--muted:#9aa7b4;
+    --line:#2d3a47;--accent:#2f9eff;--accent-dark:#1f93ff;--accent-soft:rgba(47,158,255,.14);
+    --surface:#1e2732;--surface-2:#26313e;--border:#2d3a47;
+    --sidebar-bg:#171f29;--sidebar-text:#dbe4ec;--sidebar-muted:#9aa7b4}
+  body{background:var(--bg)!important;background-image:none!important;color:var(--text)}
+  .shell,.shell .main{background:var(--bg);color:var(--text)}
+  .shell .card,.shell .hero{background:var(--panel);color:var(--text);border-color:var(--line)}
+  .shell .hero{background:var(--accent-soft)}
+  .shell .metric,.shell h1,.shell h2,.shell h3{color:var(--ink)}
+  .shell .main .topbar{background:var(--panel)!important;color:var(--text)}
+  .shell .ws-picker-btn,.shell .bell-btn,.shell .user-chip,.shell .btn.ghost{
+    background:var(--panel)!important;color:var(--text)!important;border:1px solid var(--line)!important}
+  .shell .ws-picker-text b{color:var(--ink)!important}
+  .shell .ws-picker-text small,.shell .user-email{color:var(--muted)!important}
+  #wsMenu{background:var(--panel)!important}
+  #wsMenu button{background:transparent!important;color:var(--text)!important}
+  #wsMenu button:hover{background:var(--accent-soft)!important}
+  .nav-group-head{min-height:40px}
+  .nav-group:not(.open) .nav-group-items{display:none!important}
+  .nav-group.open .nav-group-items{display:flex!important}
+  @media (max-width:900px){
+    .sidebar,#nav{background:var(--sidebar-bg)!important;color:var(--sidebar-text)}
+    .shell .main .topbar{background:var(--panel)!important}
+  }
 </style>
 </head>
 <body>
@@ -13104,7 +13133,7 @@ function renderChrome(){
     var items=visibleSections.filter(function(s){return g[2].indexOf(s[0])>=0});
     if(!items.length)return '';
     var containsActive=items.some(function(s){return s[0]===state.section});
-    var open=containsActive||(Object.prototype.hasOwnProperty.call(storedGroups,g[0])?!!storedGroups[g[0]]:g[0]==='inicio');
+    var open=Object.prototype.hasOwnProperty.call(storedGroups,g[0])?!!storedGroups[g[0]]:(containsActive||g[0]==='inicio');
     return '<div class="nav-group'+(open?' open':'')+'">'
       +'<button type="button" class="nav-group-head" aria-expanded="'+open+'" onclick="toggleNavGroup(\\''+g[0]+'\\','+open+')">'
       +'<span>'+g[1]+'</span><span class="chev">▾</span></button>'
