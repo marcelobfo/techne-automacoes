@@ -12006,6 +12006,19 @@ const PAGE = `<!doctype html>
     .sidebar,#nav{background:var(--sidebar-bg)!important;color:var(--sidebar-text)}
     .shell .main .topbar{background:var(--panel)!important}
   }
+  /* Responsivo mobile 31/12: cada container em uma coluna */
+  @media (max-width:700px){
+    html,body{overflow-x:hidden}
+    .shell .main{min-width:0;max-width:100vw}
+    .shell .grid,.shell .metrics-summary,.shell .dash-panels,.shell .flow-wrap,
+    .shell .sch-layout,.shell .automation-create{grid-template-columns:minmax(0,1fr)!important}
+    .shell .grid>*,.shell .metrics-summary>*,.shell .dash-panels>*{min-width:0;width:100%;max-width:100%}
+    .shell .card{max-width:100%;overflow-wrap:anywhere}
+    .shell code{white-space:normal;overflow-wrap:anywhere;word-break:break-all}
+    .shell input,.shell select,.shell textarea,.shell button{max-width:100%}
+    .shell .btn{white-space:normal}
+    .shell .row,.shell .row3{grid-template-columns:minmax(0,1fr)!important}
+  }
 </style>
 </head>
 <body>
