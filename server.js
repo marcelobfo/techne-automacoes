@@ -2674,7 +2674,7 @@ function findCampaign(workspaceId, triggerType, text, accountKey, postId) {
   const matches = db.campaigns.filter(
     (c) => c.workspaceId === workspaceId && isLiveCampaign(c) && c.trigger.type === triggerType &&
       accountKeysAllow(c.accountKeys, accountKey) && campaignPostAllows(c, postId) &&
-      c.trigger.keyword && t.includes(normalize(c.trigger.keyword))
+      c.trigger.keyword && (' '+t.replace(/[^A-Z0-9]+/g,' ')+' ').includes(' '+normalize(c.trigger.keyword).replace(/[^A-Z0-9]+/g,' ').trim()+' ')
   );
   // Specific-post automation wins over the general one for the same keyword.
   return matches.find((c) => String(c.trigger.postId || '').trim()) || matches[0];
@@ -3035,17 +3035,17 @@ async function startCampaignIfMatches(workspace, conv, triggerType, text, postId
           : 'Você está respondendo no Messenger da empresa. Seja breve e acolhedor.', conv);
       return aiText ? [{ text: await processAiActions(workspace, conv, aiText, text), buttons: [] }] : [];
     }
-    if (channels.instagram === false || !aiAccountAllowed(workspace, accountKey)) return [];
+    // Sem palavra-chave casada, silêncio: saudação automática para qualquer
+    // mensagem criava loop entre contas conectadas (a saudação citava a
+    // palavra-chave e disparava a automação da outra conta).
+    if (!aiOn || channels.instagram === false) return [];
     const aiText = await aiReply(workspace, text, '', conv);
     if (aiText) return [{ text: await processAiActions(workspace, conv, aiText, text), buttons: [] }];
-    const fallback = db.campaigns.find((c) => c.workspaceId === workspace.id && isLiveCampaign(c) &&
-      c.trigger.type === 'direct' && accountKeysAllow(c.accountKeys, accountKey));
-    const keyword = fallback ? fallback.trigger.keyword : 'AGENTE';
-    return [{
-      text: `Olá! 👋 Sou o atendimento automático da ${workspace.name}. Manda ${keyword} que eu te mostro como funciona.`,
-      buttons: [keyword],
-    }];
+    return [];
   }
+  const guard = conv.autoGuard || (conv.autoGuard = {});
+  if (guard.campaignId === campaign.id && Date.now() - (guard.at || 0) < 10 * 60 * 1000) return [];
+  guard.campaignId = campaign.id; guard.at = Date.now();
   conv.state = { campaignId: campaign.id, stepIndex: 0, awaiting: null, data: {}, tags: [] };
   return runFlow(conv);
 }
@@ -3056,7 +3056,12 @@ async function startCampaignIfMatches(workspace, conv, triggerType, text, postId
  */
 async function handleUserMessage(workspace, { userId, username, channel, triggerType, text, accountKey, accountLabel, postId }) {
   const conv = getOrCreateConversation(workspace.id, { userId, username, channel, accountKey, accountLabel });
+  const recentBot = (conv.messages || []).filter((m) => m.from === 'bot' && Date.now() - new Date(m.at).getTime() < 5 * 60 * 1000);
+  const lastUser = [...(conv.messages || [])].reverse().find((m) => m.from === 'user');
+  const duplicate = lastUser && normalize(lastUser.text) === normalize(text) &&
+    Date.now() - new Date(lastUser.at).getTime() < 60 * 1000;
   pushMessage(conv, 'user', text);
+  if (channel !== 'simulador' && (duplicate || recentBot.length >= 10)) { saveDb(); return { conversation: conv, replies: [] }; }
   if (channel !== 'simulador') {
     recordEvent(workspace.id, triggerType === 'comment' ? 'comment' : 'message',
       triggerType === 'comment' ? '💬 Novo comentário no Instagram' : '✉ Nova mensagem no ' + (channel === 'whatsapp' ? 'WhatsApp' : channel === 'messenger' ? 'Messenger' : 'Instagram'),
@@ -3561,6 +3566,15 @@ function webhookEventSeen(key) {
   seenWebhookEvents.set(key, t);
   return false;
 }
+function connectedMetaIds() {
+  const ids = new Set();
+  for (const w of db.workspaces || []) {
+    for (const a of (w.instagramAccounts || [])) if (a.accountId) ids.add(String(a.accountId));
+    if (w.instagram && w.instagram.accountId) ids.add(String(w.instagram.accountId));
+    for (const pg of (w.facebookPages || [])) if (pg.id) ids.add(String(pg.id));
+  }
+  return ids;
+}
 async function handleWebhook(req, res, url) {
   if (req.method === 'GET') {
     const mode = url.searchParams.get('hub.mode');
@@ -3596,6 +3610,7 @@ async function handleWebhook(req, res, url) {
           (event.message.quick_reply && event.message.quick_reply.payload))) ||
           (event.postback && (event.postback.payload || event.postback.title));
         if (!senderId || !text || (event.message && event.message.is_echo)) continue;
+        if (String(senderId) === String(accountId) || connectedMetaIds().has(String(senderId))) continue; // eco/conta conectada: nunca responder automação
         const mid = (event.message && event.message.mid) || '';
         if (webhookEventSeen(mid ? 'ig-mid:' + mid : '')) continue;
         const { replies } = await handleUserMessage(workspace, {
@@ -3616,7 +3631,7 @@ async function handleWebhook(req, res, url) {
         const value = change.value || {};
         const from = value.from || {};
         if (!value.text || !from.id) continue;
-        if (String(from.id) === String(entry.id)) continue; // próprio comentário
+        if (String(from.id) === String(entry.id) || connectedMetaIds().has(String(from.id))) continue; // próprio/comentário de conta conectada
         if (webhookEventSeen(value.id ? 'ig-comment:' + value.id : '')) continue;
         const postId = String((value.media && value.media.id) || value.media_id || '');
         const { replies } = await handleUserMessage(workspace, {
@@ -6648,6 +6663,7 @@ async function handleMessengerWebhook(payload) {
         const text = event.message && event.message.text;
         const senderId = event.sender && event.sender.id;
         if (!text || !senderId || (event.message && event.message.is_echo)) continue;
+        if (connectedMetaIds().has(String(senderId))) continue; // conta/Página conectada
         const pageId = entry.id || (event.recipient && event.recipient.id);
         const ws = db.workspaces.find((w) => {
           const pages = facebookPagesOf(w).filter((pg) => !pg.paused);
