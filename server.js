@@ -3406,7 +3406,7 @@ async function subscribeInstagramWebhooks(workspace, accountId) {
       console.log(`[instagram] paginas vinculadas encontradas: ${list.length} (HTTP ${pages.status})`);
       for (const page of list) {
         const linkedId = page.instagram_business_account && String(page.instagram_business_account.id);
-        if (linkedId && linkedId !== String(ig.accountId)) continue;
+        if (!linkedId || linkedId !== String(ig.accountId)) continue;
         const sub = await graphFetch(`/${encodeURIComponent(page.id)}/subscribed_apps`, {
           method: 'POST', token: page.access_token || ig.accessToken,
           form: { subscribed_fields: 'messages,messaging_postbacks,standby' },
@@ -3434,15 +3434,16 @@ async function subscribeInstagramWebhooks(workspace, accountId) {
 /*
  * Autocura na subida: contas conectadas cujo selo não está 'ok' (ex.:
  * status perdido pela sobrescrita antiga) reassina+confirma sozinho,
- * sem Marcelo precisar clicar. Conta já 'ok' não gera chamada à Meta.
+ * sem Marcelo precisar clicar. Com force, reassina mesmo com selo 'ok'
+ * (a assinatura pode ter caído na Meta sem o selo saber).
  */
-async function refreshInstagramWebhookSubscriptions() {
+async function refreshInstagramWebhookSubscriptions(force) {
   let changed = false;
   for (const workspace of db.workspaces) {
     if (!workspace.active) continue;
     for (const account of instagramAccountsOf(workspace)) {
       if (account.status !== 'connected' || !account.accessToken || account.paused) continue;
-      if (account.webhookSubscription && account.webhookSubscription.status === 'ok') continue;
+      if (!force && account.webhookSubscription && account.webhookSubscription.status === 'ok') continue;
       try {
         await subscribeInstagramWebhooks(workspace, account.accountId);
         changed = true;
@@ -3537,6 +3538,7 @@ async function handleWebhook(req, res, url) {
   try { body = rawBody.length ? JSON.parse(rawBody.toString('utf8')) : {}; } catch { body = {}; }
   sendJson(res, 200, { ok: true }); // responde rápido para a Meta
   console.log(`[webhook] evento recebido: object=${body.object || '?'} entries=${(body.entry || []).length}`);
+  if (body.object === 'page') { await handleMessengerWebhook(body); return; }
   try {
     for (const entry of body.entry || []) {
       for (const event of [...(entry.messaging || []), ...(entry.standby || [])]) {
@@ -3574,6 +3576,7 @@ async function handleWebhook(req, res, url) {
           channel: 'instagram', triggerType: 'comment', text: value.text,
           accountKey: accountKeyOf('instagram', entry.id), postId,
         });
+        console.log(`[webhook] comentario processado workspace=${workspace.slug} respostas=${replies.length}`);
         for (let i = 0; i < replies.length; i++) {
           const recipient = i === 0 && value.id ? { comment_id: value.id } : { id: from.id };
           await sendInstagramMessage(workspace, recipient, { ...replies[i], accountId: entry.id });
@@ -6596,7 +6599,7 @@ async function handleMessengerWebhook(payload) {
             : Boolean(w.instagram && w.instagram.accessToken);
         });
         const messengerPage = ws ? facebookPagesOf(ws).find((pg) => String(pg.id) === String(pageId) && !pg.paused) : null;
-        if (!ws) continue;
+        if (!ws) { console.log('[messenger] pagina nao encontrada em nenhum workspace: ' + (pageId || '?')); continue; }
         const { conversation: conv, replies } = await handleUserMessage(ws, {
           userId: senderId, username: '', channel: 'messenger', triggerType: 'direct', text,
           accountKey: accountKeyOf('messenger', pageId || (messengerPage && messengerPage.id) || ''),
@@ -6607,7 +6610,7 @@ async function handleMessengerWebhook(payload) {
           (ws.instagram && ws.instagram.accessToken);
         for (const reply of replies) {
           if (!token) break;
-          const res = await fetch(`https://graph.facebook.com/${GRAPH_API_VERSION}/me/messages`, {
+          const res = await fetch(`${META_GRAPH_BASE}/${GRAPH_API_VERSION}/me/messages`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
             body: JSON.stringify({ recipient: { id: senderId }, message: { text: reply.text.slice(0, 1000) } }),
@@ -10369,7 +10372,7 @@ async function handleInstagramCallback(req, res, url) {
       (rest.length ? ` (+${rest.length} conta(s) disponível(is) para seleção)` : '') +
       `. Webhook: ${workspace.instagram.webhookSubscription.status}.`, workspace.id);
     saveDb();
-    res.writeHead(302, { Location: '/?instagram=conectado' });
+    res.writeHead(302, { Location: '/?instagram=conectado&workspaceId=' + encodeURIComponent(workspace.id) });
     res.end();
   } catch (err) {
     console.error('[instagram] falha no callback OAuth:', err.message);
@@ -12917,8 +12920,10 @@ async function boot(){
   document.getElementById('login').classList.add('hidden');
   document.getElementById('shell').classList.remove('hidden');
   applySidebar();
-  if(state.me.user.role==='admin'&&!state.workspaceId)state.workspaceId=state.me.workspace.id;
   var params=new URLSearchParams(location.search);
+  var wsParam=params.get('workspaceId');
+  if(wsParam&&(state.me.workspaces||[]).some(function(w){return w.id===wsParam}))state.workspaceId=wsParam;
+  if(state.me.user.role==='admin'&&!state.workspaceId)state.workspaceId=state.me.workspace.id;
   var ig=params.get('instagram');
   var banner=document.getElementById('banner');
   if(ig==='conectado')banner.innerHTML='<div class="banner ok">Pronto! Seu Instagram foi conectado. Suas automações e agendamentos já podem funcionar por essa conta.</div>';
@@ -18273,7 +18278,8 @@ dbReady.then(() => server.listen(PORT, () => {
   maybeDailyBackup();
   setInterval(maybeDailyBackup, 6 * 3600 * 1000).unref();
   setTimeout(() => { void syncBillingSubscriptions('startup', true); }, 20 * 1000).unref();
-  setTimeout(() => { void refreshInstagramWebhookSubscriptions(); }, 15 * 1000).unref();
+  setTimeout(() => { void refreshInstagramWebhookSubscriptions(true); }, 15 * 1000).unref();
+  setInterval(() => { void refreshInstagramWebhookSubscriptions(true); }, 6 * 3600 * 1000).unref();
   setInterval(() => { void syncBillingSubscriptions('auto'); }, 3 * 60 * 1000).unref();
   console.log(`Techne Automações ouvindo na porta ${PORT} (dados em ${DATA_DIR}, banco: ${databaseKind()})`);
   if (!ADMIN_EMAIL || !ADMIN_PASSWORD) {
