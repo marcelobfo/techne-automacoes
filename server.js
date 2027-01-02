@@ -94,12 +94,12 @@ function starterCampaigns(workspaceId, brand) {
       id: uid('camp'), workspaceId, name: 'AGENTE no direct', active: true,
       trigger: { type: 'direct', keyword: 'AGENTE' }, createdAt: now(), updatedAt: now(),
       steps: [
-        { type: 'message', text: `Olá! 👋 Você chamou a ${brand}. O que você quer automatizar na sua empresa?`, buttons: ['Agente de IA', 'Site que vende', 'Aplicação sob medida'] },
+        { type: 'message', text: `Olá! 👋 Você chamou a ${brand}. Como posso te ajudar?`, buttons: ['Quero saber mais', 'Falar com a equipe', 'Ver opções'] },
         { type: 'message', text: 'Perfeito! Para te passar os próximos passos, me conta rapidinho:', buttons: [] },
         { type: 'collect', field: 'nome', prompt: 'Qual é o seu nome?' },
         { type: 'collect', field: 'whatsapp', prompt: 'E o seu WhatsApp com DDD? É por lá que a gente continua a conversa.' },
         { type: 'tag', tag: 'lead-agente' },
-        { type: 'link', text: 'Pronto, {nome}! Recebemos seus dados e já te chamamos no WhatsApp. Enquanto isso, conheça a Techne:', url: 'https://technedigital.com.br' },
+        { type: 'message', text: 'Pronto, {nome}! Recebemos seus dados e já te chamamos no WhatsApp. Obrigado pelo contato! 😊', buttons: [] },
       ],
     },
     {
@@ -109,7 +109,7 @@ function starterCampaigns(workspaceId, brand) {
         { type: 'message', text: `Oi! Vi seu comentário no post da ${brand} 😊 Quer receber os detalhes por aqui mesmo?`, buttons: ['Quero saber mais', 'Agora não'] },
         { type: 'collect', field: 'email', prompt: 'Show! Me passa seu melhor e-mail que enviamos o material completo.' },
         { type: 'tag', tag: 'lead-comentario' },
-        { type: 'link', text: 'Feito! O material vai para {email}. E se quiser automatizar o atendimento da sua empresa, fala com a gente:', url: 'https://technedigital.com.br' },
+        { type: 'message', text: 'Feito! O material vai para {email}. Obrigado pelo contato! 😊', buttons: [] },
       ],
     },
   ];
@@ -560,6 +560,29 @@ function ensureStateShape() {
   pw.templates.payment = pw.templates.payment || 'pagamento_confirmado';
   pw.templates.reminder = pw.templates.reminder || 'lembrete_reuniao';
   ensureEmailTemplates();
+  // Correção 02/01/2027: campanhas iniciais nasciam com textos/botões/link
+  // da Techne em qualquer cliente (ex.: Empresa Revisão Meta respondeu como
+  // se fosse a Techne). Reescreve só os passos exatos do modelo antigo em
+  // workspaces que não são o da Techne; campanha editada pelo cliente fica.
+  for (const c of db.campaigns || []) {
+    if (!c || c.workspaceId === TECHNE_WORKSPACE_ID || !Array.isArray(c.steps)) continue;
+    const ws = (db.workspaces || []).find((w) => w.id === c.workspaceId);
+    const brand = ws ? ws.name : 'nossa empresa';
+    for (const step of c.steps) {
+      if (step.type === 'message' && Array.isArray(step.buttons) &&
+          step.buttons.join('|') === 'Agente de IA|Site que vende|Aplicação sob medida') {
+        step.buttons = ['Quero saber mais', 'Falar com a equipe', 'Ver opções'];
+        if (/O que você quer automatizar/.test(step.text || ''))
+          step.text = `Olá! 👋 Você chamou a ${brand}. Como posso te ajudar?`;
+      }
+      if (step.type === 'link' && step.url === 'https://technedigital.com.br') {
+        step.type = 'message'; step.buttons = []; delete step.url;
+        step.text = /material vai para/.test(step.text || '')
+          ? 'Feito! O material vai para {email}. Obrigado pelo contato! 😊'
+          : 'Pronto, {nome}! Recebemos seus dados e já te chamamos no WhatsApp. Obrigado pelo contato! 😊';
+      }
+    }
+  }
   for (const u of db.users || []) {
     if (u.role === 'client' && !['owner', 'attendant', 'viewer'].includes(u.clientRole)) u.clientRole = 'owner';
   }
@@ -3460,7 +3483,10 @@ async function refreshInstagramWebhookSubscriptions(force) {
  * host do login unificado. Sem token, registra em modo simulação.
  */
 async function sendInstagramMessage(workspace, recipient, { text, buttons, accountId }) {
-  const ig = instagramAccountFor(workspace, accountId) || normalizeInstagram(workspace.instagram);
+  const ig = instagramAccountFor(workspace, accountId) ||
+    (accountId ? emptyInstagram() : normalizeInstagram(workspace.instagram));
+  if (accountId && !ig.accountId)
+    console.error(`[instagram] conta ${accountId} nao esta no workspace ${workspace.slug}; envio recusado (sem cair para outra conta).`);
   const token = ig.accessToken;
   if (!token || !ig.accountId) {
     console.log(`[instagram:simulado] workspace=${workspace.slug} ->`, text,
@@ -3490,8 +3516,18 @@ async function sendInstagramMessage(workspace, recipient, { text, buttons, accou
 
 function workspaceByInstagramAccount(accountId) {
   if (!accountId) return null;
-  return db.workspaces.find((w) => w.active && instagramAccountsOf(w)
-    .some((a) => String(a.accountId) === String(accountId) && !a.paused)) || null;
+  const matches = [];
+  for (const w of db.workspaces) {
+    if (!w.active) continue;
+    const acc = instagramAccountsOf(w)
+      .find((a) => String(a.accountId) === String(accountId) && !a.paused);
+    if (acc) matches.push({ w, acc });
+  }
+  matches.sort((a, b) => Number(b.acc.primary) - Number(a.acc.primary) ||
+    String(b.acc.connectedAt || '').localeCompare(String(a.acc.connectedAt || '')));
+  if (matches.length > 1)
+    console.error(`[webhook] conta ${accountId} em ${matches.length} workspaces; usando ${matches[0].w.slug}`);
+  return matches.length ? matches[0].w : null;
 }
 
 function readRawBody(req) {
@@ -3516,6 +3552,15 @@ function validWebhookSignature(req, rawBody) {
     crypto.timingSafeEqual(Buffer.from(given), Buffer.from(expected));
 }
 
+const seenWebhookEvents = new Map();
+function webhookEventSeen(key) {
+  if (!key) return false;
+  const t = Date.now();
+  for (const [k, at] of seenWebhookEvents) if (t - at > 10 * 60 * 1000) seenWebhookEvents.delete(k);
+  if (seenWebhookEvents.has(key)) return true;
+  seenWebhookEvents.set(key, t);
+  return false;
+}
 async function handleWebhook(req, res, url) {
   if (req.method === 'GET') {
     const mode = url.searchParams.get('hub.mode');
@@ -3551,6 +3596,8 @@ async function handleWebhook(req, res, url) {
           (event.message.quick_reply && event.message.quick_reply.payload))) ||
           (event.postback && (event.postback.payload || event.postback.title));
         if (!senderId || !text || (event.message && event.message.is_echo)) continue;
+        const mid = (event.message && event.message.mid) || '';
+        if (webhookEventSeen(mid ? 'ig-mid:' + mid : '')) continue;
         const { replies } = await handleUserMessage(workspace, {
           userId: 'ig:' + senderId, username: '', channel: 'instagram', triggerType: 'direct', text,
           accountKey: accountKeyOf('instagram', accountId),
@@ -3570,6 +3617,7 @@ async function handleWebhook(req, res, url) {
         const from = value.from || {};
         if (!value.text || !from.id) continue;
         if (String(from.id) === String(entry.id)) continue; // próprio comentário
+        if (webhookEventSeen(value.id ? 'ig-comment:' + value.id : '')) continue;
         const postId = String((value.media && value.media.id) || value.media_id || '');
         const { replies } = await handleUserMessage(workspace, {
           userId: 'ig:' + from.id, username: from.username || '',
@@ -5641,9 +5689,17 @@ function dedupeAccountsAcrossWorkspaces(){
       const owners=new Map();
       for(const w of db.workspaces){ensureMultiAccounts(w);for(const item of getList(w)){const id=String(getId(item));if(!owners.has(id))owners.set(id,[]);owners.get(id).push({w,item});}}
       for(const [id,list] of owners){if(list.length<2)continue;
-        list.sort((a,b)=>Number(b.item.primary)-Number(a.item.primary)||String(a.item.connectedAt||'9999').localeCompare(String(b.item.connectedAt||'9999')));
+        list.sort((a,b)=>Number(b.item.primary)-Number(a.item.primary)||String(b.item.connectedAt||'').localeCompare(String(a.item.connectedAt||'')));
         const winner=list[0].w;
-        for(const {w} of list.slice(1)){w[key]=getList(w).filter(x=>String(getId(x))!==id);ensureMultiAccounts(w);}
+        for(const {w} of list.slice(1)){w[key]=getList(w).filter(x=>String(getId(x))!==id);
+          // Sem limpar a cópia legada, ensureMultiAccounts ressuscitava a
+          // conta removida como principal neste workspace e o webhook
+          // roteava para o cliente errado (fluxo da Techne na @metadeteste).
+          if(key==='instagramAccounts'&&w.instagram&&String(w.instagram.accountId||'')===id){
+            const rest=w.instagramAccounts.find(a=>a.primary)||w.instagramAccounts[0];
+            w.instagram=rest?{...rest}:emptyInstagram();
+          }
+          ensureMultiAccounts(w);}
       }
     };
     keep('instagramAccounts',w=>w.instagramAccounts,a=>a.accountId);
@@ -9757,6 +9813,10 @@ async function handleApi(req, res, url) {
     if (req.method === 'DELETE' && parts[2]) {
       workspace.instagramAccounts = instagramAccountsOf(workspace)
         .filter((a) => String(a.accountId) !== String(parts[2]));
+      if (workspace.instagram && String(workspace.instagram.accountId || '') === String(parts[2])) {
+        const rest = workspace.instagramAccounts.find((a) => a.primary) || workspace.instagramAccounts[0];
+        workspace.instagram = rest ? { ...rest } : emptyInstagram();
+      }
       if (workspace.instagramAccounts.length && !workspace.instagramAccounts.some((a) => a.primary)) {
         workspace.instagramAccounts[0].primary = true;
       }
